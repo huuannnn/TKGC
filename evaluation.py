@@ -92,17 +92,20 @@ def build_filter_answers_from_datasets(*datasets, add_inverse: bool = True):
 
 
 def compute_raw_ranks(scores: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-    _, indices = torch.sort(scores, dim=1, descending=True)
-    matches = torch.nonzero(indices == targets.unsqueeze(1), as_tuple=False)
-
-    if matches.size(0) != targets.size(0):
-        missing = targets.size(0) - matches.size(0)
-        raise RuntimeError(
-            f"Could not find {missing} target ids in sorted score indices. Check score shape and target ids."
-        )
-
-    ranks = torch.empty(targets.size(0), device=scores.device, dtype=torch.long)
-    ranks[matches[:, 0]] = matches[:, 1] + 1
+    """Exact O(Q * N) rank computation (matches stable descending sort tie-breaking without allocating [Q, N] sort indices)."""
+    if scores.size(0) == 0:
+        return scores.new_empty(0, dtype=torch.float32)
+    targets = targets.to(device=scores.device, dtype=torch.long)
+    target_scores = scores.gather(1, targets.unsqueeze(1))
+    strictly_greater = (scores > target_scores).sum(dim=1)
+    # Exact tie-breaking matching stable sort (smaller candidate index ranks ahead on ties)
+    ties = scores == target_scores
+    if ties.any():
+        col_ids = torch.arange(scores.size(1), device=scores.device).unsqueeze(0)
+        ties_before = (ties & (col_ids < targets.unsqueeze(1))).sum(dim=1)
+        ranks = strictly_greater + ties_before + 1
+    else:
+        ranks = strictly_greater + 1
     return ranks.float()
 
 
@@ -117,21 +120,30 @@ def mask_filtered_scores(
 
     filtered_scores = scores.clone()
     num_candidates = filtered_scores.size(1)
+    target_list = targets.detach().cpu().tolist()
 
+    rows: list[int] = []
+    cols: list[int] = []
     for i, answers in enumerate(filter_answers):
         if not answers:
             continue
-        target = int(targets[i].item())
+        target = int(target_list[i])
         for ans in answers:
             ans = int(ans)
             if ans == target:
                 continue
             if 0 <= ans < num_candidates:
-                filtered_scores[i, ans] = float("-inf")
+                rows.append(i)
+                cols.append(ans)
             elif strict:
                 raise ValueError(
                     f"Filter answer id {ans} out of range [0, {num_candidates}) at sample {i}."
                 )
+
+    if rows:
+        row_t = torch.tensor(rows, device=scores.device, dtype=torch.long)
+        col_t = torch.tensor(cols, device=scores.device, dtype=torch.long)
+        filtered_scores[row_t, col_t] = float("-inf")
 
     return filtered_scores
 
