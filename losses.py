@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 from typing import Optional
 import torch
 import torch.nn as nn
@@ -8,6 +9,50 @@ import torch.nn.functional as F
 
 class TrueAnswerMasker:
     """Sparse masking of other true answers sharing the same query within a snapshot."""
+
+    _MASK_CACHE: OrderedDict = OrderedDict()
+    _MAX_CACHE_SIZE: int = 1024
+
+    @classmethod
+    def clear_cache(cls) -> None:
+        cls._MASK_CACHE.clear()
+
+    @classmethod
+    def cached_snapshot_masks(
+        cls, quads: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        batch_size = quads.size(0)
+        if batch_size == 0:
+            empty = torch.empty(0, device=quads.device, dtype=torch.long)
+            return empty, empty, empty, empty
+
+        cacheable = (
+            not torch.is_inference_mode_enabled()
+            and not torch.is_inference(quads)
+        )
+        key = None
+        if cacheable:
+            t_val = int(quads[0, 3].item())
+            h0 = int(quads[0, 0].item()) * 1000003 + int(quads[0, 2].item())
+            h1 = int(quads[-1, 0].item()) * 1000003 + int(quads[-1, 2].item())
+            key = (str(quads.device), batch_size, t_val, h0, h1)
+            hit = cls._MASK_CACHE.get(key)
+            if hit is not None and torch.equal(hit[0], quads):
+                cls._MASK_CACHE.move_to_end(key)
+                return hit[1]
+
+        ent_rows, ent_cols = cls.grouped_true_mask_indices(
+            quads, query_columns=(0, 1, 3), answer_column=2
+        )
+        rel_rows, rel_cols = cls.grouped_true_mask_indices(
+            quads, query_columns=(0, 2, 3), answer_column=1
+        )
+        res = (ent_rows, ent_cols, rel_rows, rel_cols)
+        if cacheable and key is not None:
+            cls._MASK_CACHE[key] = (quads.detach().clone(), res)
+            while len(cls._MASK_CACHE) > cls._MAX_CACHE_SIZE:
+                cls._MASK_CACHE.popitem(last=False)
+        return res
 
     @staticmethod
     def grouped_true_mask_indices(
@@ -149,9 +194,9 @@ class TKGLossComposer(nn.Module):
         sans_weight: Optional[float] = None,
         use_sans: bool = True,
         sans_num_neg: int = 256,
-        sans_alpha: float = 1.0,
+        sans_alpha: float = 2.0,
         sans_margin: float = 0.5,
-        use_topk: bool = True,
+        use_topk: bool = False,
         topk_k: int = 5,
         topk_margin: float = 1.0,
         topk_weight: float = 0.1,
@@ -207,9 +252,9 @@ class TKGLossComposer(nn.Module):
             sans_weight=train_config.get("sans_weight", None),
             use_sans=bool(train_config.get("use_sans", True)),
             sans_num_neg=int(train_config.get("sans_num_neg", 256)),
-            sans_alpha=float(train_config.get("sans_alpha", 1.0)),
+            sans_alpha=float(train_config.get("sans_alpha", 2.0)),
             sans_margin=float(train_config.get("sans_margin", 0.5)),
-            use_topk=bool(train_config.get("use_topk", True)),
+            use_topk=bool(train_config.get("use_topk", False)),
             topk_k=int(train_config.get("topk_k", 5)),
             topk_margin=float(train_config.get("topk_margin", 1.0)),
             topk_weight=float(train_config.get("topk_weight", 0.1)),
@@ -229,8 +274,8 @@ class TKGLossComposer(nn.Module):
         comp_ent_score = aux.get("comp_ent_score", None)
 
         if self.mask_true_answers:
-            ent_rows, ent_cols = TrueAnswerMasker.grouped_true_mask_indices(
-                target_quads, query_columns=(0, 1, 3), answer_column=2
+            ent_rows, ent_cols, rel_rows, rel_cols = TrueAnswerMasker.cached_snapshot_masks(
+                target_quads
             )
             ent_score = ent_score.clone()
             ent_score[ent_rows, ent_cols] = -torch.inf
@@ -239,7 +284,8 @@ class TKGLossComposer(nn.Module):
                 masked_comp[ent_rows, ent_cols] = -torch.inf
             else:
                 masked_comp = None
-            rel_score = TrueAnswerMasker.mask_relations(rel_score, target_quads, inplace=False)
+            rel_score = rel_score.clone()
+            rel_score[rel_rows, rel_cols] = -torch.inf
         else:
             masked_comp = comp_ent_score if torch.is_tensor(comp_ent_score) else None
 

@@ -65,6 +65,7 @@ class Trainer:
         self._last_auxiliary: Optional[dict] = None
         self._loss_component_values: dict[str, Any] = {}
         self._loss_component_cache: Optional[dict[str, float]] = None
+        self._quads_device_cache: dict[int, tuple[Any, int, torch.Tensor]] = {}
 
         self.optimizer = self._build_optimizer()
         self.scheduler = self._build_scheduler()
@@ -130,7 +131,23 @@ class Trainer:
             raise ValueError("Snapshot-level training requires batch_size=1.")
 
         history_graphs = history_graph_batches[0]
-        raw_target_quads = target_quad_batches[0].to(self.device).long()
+        src_quads = target_quad_batches[0]
+        q_id = id(src_quads)
+        cached_q = self._quads_device_cache.get(q_id)
+        if (
+            cached_q is not None
+            and cached_q[0] is src_quads
+            and cached_q[1] == src_quads._version
+        ):
+            raw_target_quads = cached_q[2]
+        else:
+            raw_target_quads = src_quads.to(device=self.device, dtype=torch.long)
+            if len(self._quads_device_cache) < 2048:
+                self._quads_device_cache[q_id] = (
+                    src_quads,
+                    src_quads._version,
+                    raw_target_quads,
+                )
         history_triples = raw_target_quads[:0]
 
         history_times = history_time_batches[0] if history_time_batches is not None else None
