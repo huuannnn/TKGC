@@ -1,9 +1,48 @@
 import csv
+import logging
 import sys
 from pathlib import Path
 from typing import Optional, Union
 
-from loguru import logger as _logger
+try:
+    from loguru import logger as _logger
+    _HAS_LOGURU = True
+except ImportError:
+    _logger = None
+    _HAS_LOGURU = False
+
+
+class _StdlibFallbackLogger:
+    """Minimal fallback logger with loguru-compatible interface."""
+
+    def __init__(self, log_path: str, cons_log: bool = True):
+        self._py_logger = logging.getLogger(f"tkgc.{log_path}")
+        self._py_logger.setLevel(logging.INFO)
+        self._py_logger.handlers.clear()
+        self._py_logger.propagate = False
+        fmt = logging.Formatter("[%(asctime)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+
+        if cons_log:
+            sh = logging.StreamHandler(sys.stdout)
+            sh.setFormatter(fmt)
+            self._py_logger.addHandler(sh)
+
+        fh = logging.FileHandler(log_path, encoding="utf-8")
+        fh.setFormatter(fmt)
+        self._py_logger.addHandler(fh)
+
+    def log(self, level_name: str, message: str) -> None:
+        self._py_logger.info(f"{level_name:<6}: {message}")
+
+    def info(self, message: str) -> None:
+        self._py_logger.info(f"{'INFO':<6}: {message}")
+
+    def complete(self) -> None:
+        for h in list(self._py_logger.handlers):
+            h.flush()
+            if isinstance(h, logging.FileHandler):
+                h.close()
+        self._py_logger.handlers.clear()
 
 
 class Logger:
@@ -59,6 +98,9 @@ class Logger:
         return str(self.log_dir)
 
     def _configure_logger(self, log_path: str):
+        if not _HAS_LOGURU:
+            return _StdlibFallbackLogger(log_path=log_path, cons_log=self._cons_log)
+
         _logger.remove()
 
         levels = {

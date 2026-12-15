@@ -58,7 +58,10 @@ venv.bak/
 .DS_Store
 
 # ============================================
-# Jupyter Notebooks - Cache only
+# Jupyter Notebooks - Cache & Checkpoints
 # ============================================
 .ipynb_checkpoints/
 **/.ipynb_checkpoints/
+SAVE/
+error_analysis/
+*.png

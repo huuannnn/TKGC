@@ -1,0 +1,252 @@
+from __future__ import annotations
+
+from typing import Optional
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+class TrueAnswerMasker:
+    """Sparse masking of other true answers sharing the same query within a snapshot."""
+
+    @staticmethod
+    def grouped_true_mask_indices(
+        quads: torch.Tensor,
+        query_columns: tuple[int, ...],
+        answer_column: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        batch_size = quads.size(0)
+        if batch_size == 0:
+            empty = torch.empty(0, device=quads.device, dtype=torch.long)
+            return empty, empty
+
+        groups, group_ids = torch.unique(
+            quads[:, list(query_columns)], dim=0, sorted=True, return_inverse=True
+        )
+        answers = quads[:, answer_column]
+        group_answers = torch.unique(
+            torch.stack((group_ids, answers), dim=1), dim=0, sorted=True
+        )
+        counts = torch.bincount(group_answers[:, 0], minlength=groups.size(0))
+        offsets = counts.cumsum(0) - counts
+        row_counts = counts[group_ids]
+        row_counts = torch.where(row_counts > 1, row_counts, torch.zeros_like(row_counts))
+        row_offsets = row_counts.cumsum(0) - row_counts
+        rows = torch.repeat_interleave(
+            torch.arange(batch_size, device=quads.device), row_counts
+        )
+        positions = (
+            offsets[group_ids[rows]]
+            + torch.arange(rows.numel(), device=quads.device)
+            - row_offsets[rows]
+        )
+        candidates = group_answers[positions, 1]
+        other_true = candidates != answers[rows]
+        return rows[other_true], candidates[other_true]
+
+    @classmethod
+    def mask_entities(cls, scores: torch.Tensor, quads: torch.Tensor, inplace: bool = False) -> torch.Tensor:
+        out = scores if inplace else scores.clone()
+        rows, candidates = cls.grouped_true_mask_indices(
+            quads, query_columns=(0, 1, 3), answer_column=2
+        )
+        out[rows, candidates] = -torch.inf
+        return out
+
+    @classmethod
+    def mask_relations(cls, scores: torch.Tensor, quads: torch.Tensor, inplace: bool = False) -> torch.Tensor:
+        out = scores if inplace else scores.clone()
+        rows, candidates = cls.grouped_true_mask_indices(
+            quads, query_columns=(0, 2, 3), answer_column=1
+        )
+        out[rows, candidates] = -torch.inf
+        return out
+
+
+class SelfAdversarialLoss(nn.Module):
+    """Self-adversarial negative sampling pairwise margin loss."""
+
+    def __init__(self, num_neg: int = 256, alpha: float = 1.0, margin: float = 0.5):
+        super().__init__()
+        self.num_neg = int(num_neg)
+        self.alpha = float(alpha)
+        self.margin = float(margin)
+
+    def forward(
+        self,
+        scores: torch.Tensor,
+        targets: torch.Tensor,
+        generator: Optional[torch.Generator] = None,
+    ) -> torch.Tensor:
+        batch_size, num_candidates = scores.shape
+        if num_candidates <= 1 or self.num_neg <= 0:
+            return scores.new_zeros(())
+
+        k = min(self.num_neg, num_candidates - 1)
+        negative_ids = torch.randint(
+            0,
+            num_candidates - 1,
+            size=(batch_size, k),
+            device=scores.device,
+            generator=generator,
+        )
+        negative_ids += (negative_ids >= targets.unsqueeze(1)).long()
+
+        positive_score = scores.gather(1, targets.unsqueeze(1))
+        negative_score = scores.gather(1, negative_ids)
+        valid_negative = torch.isfinite(negative_score)
+        has_negative = valid_negative.any(dim=1, keepdim=True)
+
+        weight_logits = (self.alpha * negative_score.detach()).masked_fill(
+            ~valid_negative, -torch.inf
+        )
+        weight_logits = torch.where(
+            has_negative, weight_logits, torch.zeros_like(weight_logits)
+        )
+        adversarial_weight = (
+            F.softmax(weight_logits, dim=1) * valid_negative.to(scores.dtype)
+        )
+        safe_negative_score = torch.where(
+            valid_negative, negative_score, torch.zeros_like(negative_score)
+        )
+        pairwise_loss = F.relu(self.margin + safe_negative_score - positive_score)
+        return (adversarial_weight * pairwise_loss).sum(dim=1).mean()
+
+
+class TopKRankingLoss(nn.Module):
+    """Hard-negative top-k margin ranking surrogate."""
+
+    def __init__(self, k: int = 10, margin: float = 1.0):
+        super().__init__()
+        self.k = int(k)
+        self.margin = float(margin)
+
+    def forward(self, scores: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        positive = scores.gather(1, targets[:, None]).squeeze(1)
+        with torch.no_grad():
+            negatives = scores.detach().clone()
+            negatives.scatter_(1, targets[:, None], -torch.inf)
+            k = min(self.k, negatives.size(1) - 1)
+            hard_indices = negatives.topk(k, dim=1).indices
+        topk_negatives = scores.gather(1, hard_indices)
+        topk_negatives = topk_negatives.masked_fill(
+            hard_indices == targets[:, None], -torch.inf
+        )
+        losses = F.relu(self.margin + topk_negatives - positive.unsqueeze(1))
+        return losses.mean()
+
+
+class TKGLossComposer(nn.Module):
+    """Modular composite loss for TKG entity/relation prediction and model auxiliary losses."""
+
+    def __init__(
+        self,
+        ent_weight: float = 0.7,
+        rel_weight: float = 0.2,
+        sans_weight: Optional[float] = None,
+        use_sans: bool = True,
+        sans_num_neg: int = 256,
+        sans_alpha: float = 1.0,
+        sans_margin: float = 0.5,
+        auxiliary_weights: Optional[dict[str, float]] = None,
+        mask_true_answers: bool = True,
+    ):
+        super().__init__()
+        self.ent_weight = float(ent_weight)
+        self.rel_weight = float(rel_weight)
+        self.sans_weight = (
+            float(sans_weight)
+            if sans_weight is not None
+            else max(0.0, 1.0 - self.ent_weight - self.rel_weight)
+        )
+        self.use_sans = bool(use_sans)
+        self.mask_true_answers = bool(mask_true_answers)
+
+        self.ent_loss_fn = nn.CrossEntropyLoss()
+        self.rel_loss_fn = nn.CrossEntropyLoss()
+        self.sans_loss_fn = SelfAdversarialLoss(
+            num_neg=sans_num_neg,
+            alpha=sans_alpha,
+            margin=sans_margin,
+        )
+        self.auxiliary_weights = dict(
+            auxiliary_weights
+            if auxiliary_weights is not None
+            else {
+                "evidence_kernel_loss": 0.1,
+                "dynamics_loss": 0.1,
+            }
+        )
+
+    @classmethod
+    def from_config(cls, train_config: dict) -> "TKGLossComposer":
+        aux_weights = {
+            "evidence_kernel_loss": float(train_config.get("evidence_kernel_weight", 0.1)),
+            "dynamics_loss": float(train_config.get("dynamics_weight", 0.1)),
+        }
+        extra_aux = train_config.get("auxiliary_weights")
+        if isinstance(extra_aux, dict):
+            for key, weight in extra_aux.items():
+                aux_weights[str(key)] = float(weight)
+
+        return cls(
+            ent_weight=float(train_config.get("ent_weight", 0.7)),
+            rel_weight=float(train_config.get("rel_weight", 0.2)),
+            sans_weight=train_config.get("sans_weight", None),
+            use_sans=bool(train_config.get("use_sans", True)),
+            sans_num_neg=int(train_config.get("sans_num_neg", 256)),
+            sans_alpha=float(train_config.get("sans_alpha", 1.0)),
+            sans_margin=float(train_config.get("sans_margin", 0.5)),
+            auxiliary_weights=aux_weights,
+            mask_true_answers=bool(train_config.get("mask_true_answers", True)),
+        )
+
+    def forward(
+        self,
+        ent_score: torch.Tensor,
+        rel_score: torch.Tensor,
+        target_quads: torch.Tensor,
+        auxiliary: Optional[dict] = None,
+        sans_generator: Optional[torch.Generator] = None,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        if self.mask_true_answers:
+            ent_score = TrueAnswerMasker.mask_entities(ent_score, target_quads, inplace=False)
+            rel_score = TrueAnswerMasker.mask_relations(rel_score, target_quads, inplace=False)
+
+        target_ent = target_quads[:, 2]
+        target_rel = target_quads[:, 1]
+
+        ent_loss = self.ent_loss_fn(ent_score, target_ent)
+        rel_loss = self.rel_loss_fn(rel_score, target_rel)
+
+        if self.use_sans and self.sans_weight > 0.0:
+            sans_loss = self.sans_loss_fn(ent_score, target_ent, generator=sans_generator)
+        else:
+            sans_loss = ent_score.new_zeros(())
+
+        total_loss = (
+            self.ent_weight * ent_loss
+            + self.rel_weight * rel_loss
+            + self.sans_weight * sans_loss
+        )
+
+        zero = total_loss.new_zeros(())
+        aux = auxiliary if isinstance(auxiliary, dict) else {}
+
+        components: dict[str, torch.Tensor] = {
+            "entity_ce": ent_loss.detach(),
+            "relation_ce": rel_loss.detach(),
+            "entity_adversarial": sans_loss.detach(),
+        }
+
+        for aux_key, weight in self.auxiliary_weights.items():
+            term = aux.get(aux_key, zero)
+            if not torch.is_tensor(term):
+                term = total_loss.new_tensor(float(term))
+            if weight != 0.0:
+                total_loss = total_loss + float(weight) * term
+            short_name = aux_key[:-5] if aux_key.endswith("_loss") else aux_key
+            components[short_name] = term.detach()
+
+        components["total"] = total_loss.detach()
+        return total_loss, components

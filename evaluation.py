@@ -1,0 +1,477 @@
+from __future__ import annotations
+
+import bisect
+from collections import defaultdict
+import sys
+from typing import Any, Callable, Iterable, Optional
+
+import numpy as np
+import torch
+from tqdm import tqdm
+
+
+def as_quad_tuples(quadruples: Iterable) -> Iterable[tuple[int, int, int, int]]:
+    if torch.is_tensor(quadruples):
+        for row in quadruples.detach().cpu().tolist():
+            yield tuple(map(int, row[:4]))
+        return
+
+    for quad in quadruples:
+        if hasattr(quad, "sub") and hasattr(quad, "rel") and hasattr(quad, "obj") and hasattr(quad, "tim"):
+            yield int(quad.sub), int(quad.rel), int(quad.obj), int(quad.tim)
+        elif hasattr(quad, "src") and hasattr(quad, "rel") and hasattr(quad, "dst") and hasattr(quad, "tim"):
+            yield int(quad.src), int(quad.rel), int(quad.dst), int(quad.tim)
+        else:
+            yield int(quad[0]), int(quad[1]), int(quad[2]), int(quad[3])
+
+
+def infer_raw_num_rels(dataset: Any, add_inverse: bool) -> int:
+    raw_num_rels = getattr(dataset, "raw_num_rels", None)
+    if raw_num_rels is not None:
+        return int(raw_num_rels)
+    num_rels = int(getattr(dataset, "num_rels"))
+    return num_rels // 2 if add_inverse else num_rels
+
+
+class FilterAnswerBuilder:
+    """Build filtered-ranking ground-truth answer sets from TKG splits."""
+
+    @staticmethod
+    def from_quads(
+        *quad_sources,
+        raw_num_rels: int | None = None,
+        add_inverse: bool = False,
+    ) -> tuple[dict[tuple[int, int, int], set[int]], dict[tuple[int, int, int], set[int]]]:
+        ent_answers: dict[tuple[int, int, int], set[int]] = defaultdict(set)
+        rel_answers: dict[tuple[int, int, int], set[int]] = defaultdict(set)
+
+        for quadruples in quad_sources:
+            for s, r, o, t in as_quad_tuples(quadruples):
+                ent_answers[(s, r, t)].add(o)
+                rel_answers[(s, o, t)].add(r)
+                if add_inverse:
+                    if raw_num_rels is None:
+                        raise ValueError("raw_num_rels is required when add_inverse=True")
+                    inv_r = int(r) + int(raw_num_rels)
+                    ent_answers[(o, inv_r, t)].add(s)
+                    rel_answers[(o, s, t)].add(inv_r)
+
+        return ent_answers, rel_answers
+
+    @classmethod
+    def from_datasets(cls, *datasets, add_inverse: bool = True):
+        ent_answers: dict[tuple[int, int, int], set[int]] = defaultdict(set)
+        rel_answers: dict[tuple[int, int, int], set[int]] = defaultdict(set)
+
+        for dataset in datasets:
+            raw_num_rels = infer_raw_num_rels(dataset, add_inverse=add_inverse)
+            graph_or_ds = getattr(dataset, "graph", dataset)
+            quadruples = graph_or_ds.quadruples if hasattr(graph_or_ds, "quadruples") else dataset
+            quad_list = list(as_quad_tuples(quadruples))
+            already_has_inverse = add_inverse and any(r >= raw_num_rels for _, r, _, _ in quad_list)
+
+            for s, r, o, t in quad_list:
+                ent_answers[(s, r, t)].add(o)
+                rel_answers[(s, o, t)].add(r)
+                if add_inverse and (not already_has_inverse) and r < raw_num_rels:
+                    inv_r = r + raw_num_rels
+                    ent_answers[(o, inv_r, t)].add(s)
+                    rel_answers[(o, s, t)].add(inv_r)
+
+        return ent_answers, rel_answers
+
+
+def build_filter_answers_from_quads(*quad_sources, raw_num_rels: int | None = None, add_inverse: bool = False):
+    return FilterAnswerBuilder.from_quads(
+        *quad_sources, raw_num_rels=raw_num_rels, add_inverse=add_inverse
+    )
+
+
+def build_filter_answers_from_datasets(*datasets, add_inverse: bool = True):
+    return FilterAnswerBuilder.from_datasets(*datasets, add_inverse=add_inverse)
+
+
+def compute_raw_ranks(scores: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+    _, indices = torch.sort(scores, dim=1, descending=True)
+    matches = torch.nonzero(indices == targets.unsqueeze(1), as_tuple=False)
+
+    if matches.size(0) != targets.size(0):
+        missing = targets.size(0) - matches.size(0)
+        raise RuntimeError(
+            f"Could not find {missing} target ids in sorted score indices. Check score shape and target ids."
+        )
+
+    ranks = torch.empty(targets.size(0), device=scores.device, dtype=torch.long)
+    ranks[matches[:, 0]] = matches[:, 1] + 1
+    return ranks.float()
+
+
+def mask_filtered_scores(
+    scores: torch.Tensor,
+    targets: torch.Tensor,
+    filter_answers: list[set[int]] | None = None,
+    strict: bool = True,
+) -> torch.Tensor:
+    if filter_answers is None:
+        return scores
+
+    filtered_scores = scores.clone()
+    num_candidates = filtered_scores.size(1)
+
+    for i, answers in enumerate(filter_answers):
+        if not answers:
+            continue
+        target = int(targets[i].item())
+        for ans in answers:
+            ans = int(ans)
+            if ans == target:
+                continue
+            if 0 <= ans < num_candidates:
+                filtered_scores[i, ans] = float("-inf")
+            elif strict:
+                raise ValueError(
+                    f"Filter answer id {ans} out of range [0, {num_candidates}) at sample {i}."
+                )
+
+    return filtered_scores
+
+
+def compute_filtered_ranks(
+    scores: torch.Tensor,
+    targets: torch.Tensor,
+    filter_answers: list[set[int]] | None = None,
+    strict: bool = True,
+) -> torch.Tensor:
+    if filter_answers is None:
+        return compute_raw_ranks(scores, targets)
+    filtered_scores = mask_filtered_scores(scores, targets, filter_answers, strict=strict)
+    return compute_raw_ranks(filtered_scores, targets)
+
+
+def compute_mrr(ranks: torch.Tensor) -> float:
+    if ranks.numel() == 0:
+        return 0.0
+    return torch.mean(1.0 / ranks.float()).item()
+
+
+def compute_hits_at_k(ranks: torch.Tensor, k: int) -> float:
+    if ranks.numel() == 0:
+        return 0.0
+    return torch.mean((ranks <= k).float()).item()
+
+
+def compute_ranking_metrics(ranks: torch.Tensor, ks: tuple[int, ...] = (1, 3, 10)) -> dict[str, float]:
+    metrics = {"mrr": compute_mrr(ranks)}
+    for k in ks:
+        metrics[f"hits@{k}"] = compute_hits_at_k(ranks, k)
+    return metrics
+
+
+class RankingEvaluator:
+    """OOP evaluator for raw and filtered entity/relation ranking on TKG snapshot batches."""
+
+    def __init__(self, ks: tuple[int, ...] = (1, 3, 10), strict_filter: bool = True):
+        self.ks = tuple(int(k) for k in ks)
+        self.strict_filter = bool(strict_filter)
+
+    @staticmethod
+    def lookup_entity_answers(quads: torch.Tensor, ent_answers: dict) -> list[set[int]]:
+        quads_list = quads.detach().cpu().tolist()
+        return [ent_answers.get((s, r, t), set()) for s, r, _, t in quads_list]
+
+    @staticmethod
+    def lookup_relation_answers(quads: torch.Tensor, rel_answers: dict) -> list[set[int]]:
+        quads_list = quads.detach().cpu().tolist()
+        return [rel_answers.get((s, o, t), set()) for s, _, o, t in quads_list]
+
+    def rank_batch(
+        self,
+        ent_score: torch.Tensor,
+        rel_score: torch.Tensor,
+        target_quads: torch.Tensor,
+        ent_answers: Optional[dict] = None,
+        rel_answers: Optional[dict] = None,
+    ) -> dict[str, torch.Tensor]:
+        ent_targets = target_quads[:, 2]
+        rel_targets = target_quads[:, 1]
+
+        ent_filter = (
+            self.lookup_entity_answers(target_quads, ent_answers)
+            if ent_answers is not None
+            else None
+        )
+        rel_filter = (
+            self.lookup_relation_answers(target_quads, rel_answers)
+            if rel_answers is not None
+            else None
+        )
+
+        ent_raw = compute_raw_ranks(ent_score, ent_targets)
+        ent_flt = (
+            compute_filtered_ranks(ent_score, ent_targets, ent_filter, strict=self.strict_filter)
+            if ent_filter is not None
+            else ent_raw
+        )
+
+        rel_raw = compute_raw_ranks(rel_score, rel_targets)
+        rel_flt = (
+            compute_filtered_ranks(rel_score, rel_targets, rel_filter, strict=self.strict_filter)
+            if rel_filter is not None
+            else rel_raw
+        )
+
+        return {
+            "ent_raw": ent_raw.detach().cpu(),
+            "ent_filter": ent_flt.detach().cpu(),
+            "rel_raw": rel_raw.detach().cpu(),
+            "rel_filter": rel_flt.detach().cpu(),
+        }
+
+    def collect_ranks(
+        self,
+        loader,
+        forward_batch_fn: Callable,
+        ent_answers: Optional[dict] = None,
+        rel_answers: Optional[dict] = None,
+        show_progress: bool = True,
+    ) -> dict[str, torch.Tensor]:
+        buffers: dict[str, list[torch.Tensor]] = {
+            "ent_raw": [],
+            "ent_filter": [],
+            "rel_raw": [],
+            "rel_filter": [],
+        }
+        iterator = (
+            tqdm(loader, desc="Test Ranking", leave=False, file=sys.stdout)
+            if show_progress
+            else loader
+        )
+        with torch.no_grad():
+            for batch in iterator:
+                ent_score, rel_score, target_quads = forward_batch_fn(batch)
+                ranks = self.rank_batch(
+                    ent_score=ent_score,
+                    rel_score=rel_score,
+                    target_quads=target_quads,
+                    ent_answers=ent_answers,
+                    rel_answers=rel_answers,
+                )
+                for key in buffers:
+                    buffers[key].append(ranks[key])
+
+        return {key: torch.cat(values) if values else torch.empty(0) for key, values in buffers.items()}
+
+    def summarize_ranks(self, ranks: dict[str, torch.Tensor]) -> dict[str, dict[str, dict[str, float]]]:
+        return {
+            "entity": {
+                "raw": compute_ranking_metrics(ranks["ent_raw"], self.ks),
+                "filter": compute_ranking_metrics(ranks["ent_filter"], self.ks),
+            },
+            "relation": {
+                "raw": compute_ranking_metrics(ranks["rel_raw"], self.ks),
+                "filter": compute_ranking_metrics(ranks["rel_filter"], self.ks),
+            },
+        }
+
+
+class HistoricalRegimeEvaluator:
+    """Evaluate entity prediction broken down by causal historical regimes (< t).
+
+    Regimes (mutually exclusive, ordered from pure extraction to pure induction):
+      1. `repeat_in_window`  : exact `(s, r, o)` occurred inside `[window_start, t)`
+      2. `repeat_out_window` : exact `(s, r, o)` occurred strictly `< window_start`
+      3. `cross_relation`    : `(s, r, o)` never occurred `< t`, but `(s, r', o)` occurred `< t`
+      4. `new_tail`          : `(s, r)` occurred `< t`, and `(s, o)` never interacted `< t`
+      5. `unseen_pair`       : neither `(s, r)` nor `(s, o)` ever occurred `< t`
+                               (sub-tagged into `seen_subject` vs `unseen_subject`)
+    """
+
+    REGIME_ORDER = (
+        "repeat_in_window",
+        "repeat_out_window",
+        "cross_relation",
+        "new_tail",
+        "unseen_pair",
+    )
+
+    def __init__(self, dataset: Any, ks: tuple[int, ...] = (1, 3, 10)):
+        self.dataset = dataset
+        self.ks = tuple(int(k) for k in ks)
+        self._index = self._build_causal_index(dataset)
+
+    @staticmethod
+    def _build_causal_index(dataset: Any) -> dict[str, Any]:
+        raw_r = int(dataset.raw_num_rels)
+        all_quads = (
+            list(getattr(dataset, "train_quads", []))
+            + list(getattr(dataset, "valid_quads", []))
+            + list(getattr(dataset, "test_quads", []))
+        )
+        sro_times: dict[tuple[int, int, int], list[int]] = defaultdict(list)
+        so_first: dict[tuple[int, int], int] = {}
+        sr_first: dict[tuple[int, int], int] = {}
+        ro_first: dict[tuple[int, int], int] = {}
+        ent_first: dict[int, int] = {}
+
+        for q in all_quads:
+            s, r, o, t = q.as_tuple() if hasattr(q, "as_tuple") else tuple(q)
+            s, r, o, t = int(s), int(r), int(o), int(t)
+            for a, rel, b in ((s, r, o), (o, r + raw_r, s)):
+                sro_times[(a, rel, b)].append(t)
+                so_first[(a, b)] = min(so_first.get((a, b), t), t)
+                sr_first[(a, rel)] = min(sr_first.get((a, rel), t), t)
+                ro_first[(rel, b)] = min(ro_first.get((rel, b), t), t)
+            for e in (s, o):
+                ent_first[e] = min(ent_first.get(e, t), t)
+
+        for ts in sro_times.values():
+            ts.sort()
+
+        return {
+            "sro_times": sro_times,
+            "so_first": so_first,
+            "sr_first": sr_first,
+            "ro_first": ro_first,
+            "ent_first": ent_first,
+        }
+
+    @staticmethod
+    def _has_event_in(times: list[int], lo: int, hi: int) -> bool:
+        return bisect.bisect_left(times, hi) > bisect.bisect_left(times, lo)
+
+    def classify_query(self, s: int, r: int, o: int, t: int, window_start: int) -> dict[str, Any]:
+        idx = self._index
+        times_sro = idx["sro_times"].get((s, r, o), [])
+        inf = 10**15
+
+        if times_sro and self._has_event_in(times_sro, window_start, t):
+            regime = "repeat_in_window"
+        elif times_sro and times_sro[0] < t:
+            regime = "repeat_out_window"
+        elif idx["so_first"].get((s, o), inf) < t:
+            regime = "cross_relation"
+        elif idx["sr_first"].get((s, r), inf) < t:
+            regime = "new_tail"
+        else:
+            regime = "unseen_pair"
+
+        return {
+            "regime": regime,
+            "is_repeat": regime in {"repeat_in_window", "repeat_out_window"},
+            "subject_seen": idx["ent_first"].get(s, inf) < t,
+            "object_seen": idx["ent_first"].get(o, inf) < t,
+            "object_in_rel_range": idx["ro_first"].get((r, o), inf) < t,
+        }
+
+    @torch.no_grad()
+    def evaluate(
+        self,
+        trainer: Any,
+        loader: Any,
+        ent_answers: Optional[dict] = None,
+        show_progress: bool = False,
+    ) -> dict[str, Any]:
+        trainer.model.eval()
+        records: list[dict[str, Any]] = []
+        iterator = (
+            tqdm(loader, desc="Regime Evaluation", leave=False, file=sys.stdout)
+            if show_progress
+            else loader
+        )
+
+        for batch in iterator:
+            (
+                history_graphs,
+                target_quads,
+                _history_triples,
+                history_times,
+                _target_time,
+                global_history,
+                global_history_times,
+            ) = trainer._prepare_batch(batch)
+            ent_score, _rel_score, target_quads = trainer._forward_batch(batch)
+
+            targets = target_quads[:, 2]
+            ent_filter = (
+                RankingEvaluator.lookup_entity_answers(target_quads, ent_answers)
+                if ent_answers is not None
+                else None
+            )
+            ranks = compute_filtered_ranks(ent_score, targets, ent_filter).detach().cpu().numpy()
+
+            times_ref = global_history_times if global_history_times else history_times
+            t_val = int(target_quads[0, 3].item())
+            window_start = int(min(times_ref)) if times_ref else t_val
+
+            for (s, r, o, t), rk in zip(target_quads.detach().cpu().tolist(), ranks.tolist()):
+                info = self.classify_query(int(s), int(r), int(o), int(t), window_start)
+                info["rank"] = float(rk)
+                info["relation_id"] = int(r)
+                records.append(info)
+
+        return self._summarize_records(records)
+
+    def _metrics_for_subset(self, subset: list[dict[str, Any]], total: int) -> dict[str, float]:
+        n = len(subset)
+        if n == 0:
+            base = {"count": 0, "share": 0.0, "mrr": 0.0}
+            for k in self.ks:
+                base[f"hits@{k}"] = 0.0
+            return base
+
+        arr = np.asarray([row["rank"] for row in subset], dtype=np.float64)
+        out: dict[str, float] = {
+            "count": n,
+            "share": n / max(total, 1),
+            "mrr": float(np.mean(1.0 / arr)),
+        }
+        for k in self.ks:
+            out[f"hits@{k}"] = float(np.mean(arr <= k))
+        return out
+
+    def _summarize_records(self, records: list[dict[str, Any]]) -> dict[str, Any]:
+        total = len(records)
+        by_regime: dict[str, dict[str, float]] = {}
+        for reg in self.REGIME_ORDER:
+            subset = [r for r in records if r["regime"] == reg]
+            by_regime[reg] = self._metrics_for_subset(subset, total)
+
+        repeats = [r for r in records if r["is_repeat"]]
+        inductive = [r for r in records if not r["is_repeat"]]
+        unseen_subj = [r for r in records if r["regime"] == "unseen_pair" and not r["subject_seen"]]
+        unseen_seen_subj = [r for r in records if r["regime"] == "unseen_pair" and r["subject_seen"]]
+
+        macro_groups = {
+            "all": self._metrics_for_subset(records, total),
+            "repeat_all": self._metrics_for_subset(repeats, total),
+            "inductive_all (non-repeat)": self._metrics_for_subset(inductive, total),
+            "unseen_pair (seen_subject)": self._metrics_for_subset(unseen_seen_subj, total),
+            "unseen_pair (cold_subject)": self._metrics_for_subset(unseen_subj, total),
+        }
+
+        return {
+            "by_regime": by_regime,
+            "groups": macro_groups,
+            "records": records,
+        }
+
+    @staticmethod
+    def format_report(report: dict[str, Any]) -> str:
+        lines = [
+            f"{'Regime / Group':<28} | {'Count':>7} | {'Share':>7} | {'MRR':>8} | {'H@1':>8} | {'H@3':>8} | {'H@10':>8}",
+            "-" * 90,
+        ]
+        for reg, m in report["by_regime"].items():
+            lines.append(
+                f"{reg:<28} | {int(m['count']):>7d} | {m['share']*100:>6.2f}% | "
+                f"{m['mrr']:>8.4f} | {m.get('hits@1', 0.0):>8.4f} | "
+                f"{m.get('hits@3', 0.0):>8.4f} | {m.get('hits@10', 0.0):>8.4f}"
+            )
+        lines.append("-" * 90)
+        for grp, m in report["groups"].items():
+            lines.append(
+                f"{grp:<28} | {int(m['count']):>7d} | {m['share']*100:>6.2f}% | "
+                f"{m['mrr']:>8.4f} | {m.get('hits@1', 0.0):>8.4f} | "
+                f"{m.get('hits@3', 0.0):>8.4f} | {m.get('hits@10', 0.0):>8.4f}"
+            )
+        return "\n".join(lines)
