@@ -143,7 +143,7 @@ class TKGLossComposer(nn.Module):
         self,
         ent_weight: float = 0.7,
         rel_weight: float = 0.2,
-        base_ent_weight: float = 0.1,
+        comp_ent_ratio: float = 0.5,
         sans_weight: Optional[float] = None,
         use_sans: bool = True,
         sans_num_neg: int = 256,
@@ -155,7 +155,7 @@ class TKGLossComposer(nn.Module):
         super().__init__()
         self.ent_weight = float(ent_weight)
         self.rel_weight = float(rel_weight)
-        self.base_ent_weight = float(base_ent_weight)
+        self.comp_ent_ratio = min(max(float(comp_ent_ratio), 0.0), 1.0)
         self.sans_weight = (
             float(sans_weight)
             if sans_weight is not None
@@ -194,7 +194,7 @@ class TKGLossComposer(nn.Module):
         return cls(
             ent_weight=float(train_config.get("ent_weight", 0.7)),
             rel_weight=float(train_config.get("rel_weight", 0.2)),
-            base_ent_weight=float(train_config.get("base_ent_weight", 0.1)),
+            comp_ent_ratio=float(train_config.get("comp_ent_ratio", 0.5)),
             sans_weight=train_config.get("sans_weight", None),
             use_sans=bool(train_config.get("use_sans", True)),
             sans_num_neg=int(train_config.get("sans_num_neg", 256)),
@@ -218,12 +218,31 @@ class TKGLossComposer(nn.Module):
 
         target_ent = target_quads[:, 2]
         target_rel = target_quads[:, 1]
+        aux = auxiliary if isinstance(auxiliary, dict) else {}
 
-        ent_loss = self.ent_loss_fn(ent_score, target_ent)
+        full_ent_loss = self.ent_loss_fn(ent_score, target_ent)
         rel_loss = self.rel_loss_fn(rel_score, target_rel)
 
+        comp_ent_score = aux.get("comp_ent_score", None)
+        if torch.is_tensor(comp_ent_score):
+            masked_comp = (
+                TrueAnswerMasker.mask_entities(comp_ent_score, target_quads, inplace=False)
+                if self.mask_true_answers
+                else comp_ent_score
+            )
+            comp_ent_loss = self.ent_loss_fn(masked_comp, target_ent)
+            ent_loss = (
+                (1.0 - self.comp_ent_ratio) * full_ent_loss
+                + self.comp_ent_ratio * comp_ent_loss
+            )
+            sans_source = masked_comp
+        else:
+            comp_ent_loss = full_ent_loss.detach() * 0.0
+            ent_loss = full_ent_loss
+            sans_source = ent_score
+
         if self.use_sans and self.sans_weight > 0.0:
-            sans_loss = self.sans_loss_fn(ent_score, target_ent, generator=sans_generator)
+            sans_loss = self.sans_loss_fn(sans_source, target_ent, generator=sans_generator)
         else:
             sans_loss = ent_score.new_zeros(())
 
@@ -233,26 +252,12 @@ class TKGLossComposer(nn.Module):
             + self.sans_weight * sans_loss
         )
         total_loss = predictive_loss
-
         zero = total_loss.new_zeros(())
-        aux = auxiliary if isinstance(auxiliary, dict) else {}
-
-        base_ent_score = aux.get("base_ent_score", None)
-        if torch.is_tensor(base_ent_score) and self.base_ent_weight > 0.0:
-            masked_base = (
-                TrueAnswerMasker.mask_entities(base_ent_score, target_quads, inplace=False)
-                if self.mask_true_answers
-                else base_ent_score
-            )
-            base_ent_loss = self.ent_loss_fn(masked_base, target_ent)
-            total_loss = total_loss + self.base_ent_weight * base_ent_loss
-        else:
-            base_ent_loss = zero
 
         components: dict[str, torch.Tensor] = {
             "predictive": predictive_loss.detach(),
-            "entity_ce": ent_loss.detach(),
-            "base_entity_ce": base_ent_loss.detach(),
+            "entity_ce": full_ent_loss.detach(),
+            "comp_entity_ce": comp_ent_loss.detach(),
             "relation_ce": rel_loss.detach(),
             "entity_adversarial": sans_loss.detach(),
         }
