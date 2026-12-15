@@ -114,31 +114,27 @@ class SelfAdversarialLoss(nn.Module):
 
 
 class TopKRankingLoss(nn.Module):
-    """Hard-negative top-k margin ranking surrogate directly targeting Top-1 competitors."""
+    """Zero-clone hard-negative top-k margin ranking surrogate targeting Top-1 competitors."""
 
     def __init__(self, k: int = 5, margin: float = 1.0):
         super().__init__()
         self.k = int(k)
         self.margin = float(margin)
 
-    def forward(self, scores: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        batch_size, num_candidates = scores.shape
+    def forward(self, masked_scores: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        batch_size, num_candidates = masked_scores.shape
         if batch_size == 0 or num_candidates <= 1 or self.k <= 0:
-            return scores.new_zeros(())
+            return masked_scores.new_zeros(())
 
-        positive = scores.gather(1, targets[:, None])
+        positive = masked_scores.gather(1, targets[:, None])
         with torch.no_grad():
-            negatives = scores.detach().clone()
-            negatives.scatter_(1, targets[:, None], -torch.inf)
-            k = min(self.k, num_candidates - 1)
-            hard_indices = negatives.topk(k, dim=1).indices
-        topk_negatives = scores.gather(1, hard_indices)
-        valid_neg = torch.isfinite(topk_negatives) & (hard_indices != targets[:, None])
-        if not valid_neg.any():
-            return scores.new_zeros(())
-        safe_neg = torch.where(valid_neg, topk_negatives, torch.zeros_like(topk_negatives))
-        losses = F.relu(self.margin + safe_neg - positive) * valid_neg.to(scores.dtype)
-        denom = valid_neg.to(scores.dtype).sum(dim=1).clamp_min(1.0)
+            k_pull = min(self.k + 1, num_candidates)
+            hard_indices = masked_scores.detach().topk(k_pull, dim=1).indices
+        topk_scores = masked_scores.gather(1, hard_indices)
+        valid_neg = torch.isfinite(topk_scores) & (hard_indices != targets[:, None])
+        safe_neg = torch.where(valid_neg, topk_scores, torch.zeros_like(topk_scores))
+        losses = F.relu(self.margin + safe_neg - positive) * valid_neg.to(masked_scores.dtype)
+        denom = valid_neg.to(masked_scores.dtype).sum(dim=1).clamp_min(1.0)
         return (losses.sum(dim=1) / denom).mean()
 
 
@@ -229,24 +225,31 @@ class TKGLossComposer(nn.Module):
         auxiliary: Optional[dict] = None,
         sans_generator: Optional[torch.Generator] = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        aux = auxiliary if isinstance(auxiliary, dict) else {}
+        comp_ent_score = aux.get("comp_ent_score", None)
+
         if self.mask_true_answers:
-            ent_score = TrueAnswerMasker.mask_entities(ent_score, target_quads, inplace=False)
+            ent_rows, ent_cols = TrueAnswerMasker.grouped_true_mask_indices(
+                target_quads, query_columns=(0, 1, 3), answer_column=2
+            )
+            ent_score = ent_score.clone()
+            ent_score[ent_rows, ent_cols] = -torch.inf
+            if torch.is_tensor(comp_ent_score):
+                masked_comp = comp_ent_score.clone()
+                masked_comp[ent_rows, ent_cols] = -torch.inf
+            else:
+                masked_comp = None
             rel_score = TrueAnswerMasker.mask_relations(rel_score, target_quads, inplace=False)
+        else:
+            masked_comp = comp_ent_score if torch.is_tensor(comp_ent_score) else None
 
         target_ent = target_quads[:, 2]
         target_rel = target_quads[:, 1]
-        aux = auxiliary if isinstance(auxiliary, dict) else {}
 
         full_ent_loss = self.ent_loss_fn(ent_score, target_ent)
         rel_loss = self.rel_loss_fn(rel_score, target_rel)
 
-        comp_ent_score = aux.get("comp_ent_score", None)
-        if torch.is_tensor(comp_ent_score):
-            masked_comp = (
-                TrueAnswerMasker.mask_entities(comp_ent_score, target_quads, inplace=False)
-                if self.mask_true_answers
-                else comp_ent_score
-            )
+        if masked_comp is not None:
             comp_ent_loss = self.ent_loss_fn(masked_comp, target_ent)
             ent_loss = (
                 (1.0 - self.comp_ent_ratio) * full_ent_loss
@@ -264,15 +267,7 @@ class TKGLossComposer(nn.Module):
             sans_loss = ent_score.new_zeros(())
 
         if self.use_topk and self.topk_weight > 0.0:
-            full_topk = self.topk_loss_fn(ent_score, target_ent)
-            if torch.is_tensor(comp_ent_score):
-                comp_topk = self.topk_loss_fn(sans_source, target_ent)
-                topk_loss = (
-                    (1.0 - self.comp_ent_ratio) * full_topk
-                    + self.comp_ent_ratio * comp_topk
-                )
-            else:
-                topk_loss = full_topk
+            topk_loss = self.topk_loss_fn(ent_score, target_ent)
         else:
             topk_loss = ent_score.new_zeros(())
 
