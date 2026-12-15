@@ -114,26 +114,32 @@ class SelfAdversarialLoss(nn.Module):
 
 
 class TopKRankingLoss(nn.Module):
-    """Hard-negative top-k margin ranking surrogate."""
+    """Hard-negative top-k margin ranking surrogate directly targeting Top-1 competitors."""
 
-    def __init__(self, k: int = 10, margin: float = 1.0):
+    def __init__(self, k: int = 5, margin: float = 1.0):
         super().__init__()
         self.k = int(k)
         self.margin = float(margin)
 
     def forward(self, scores: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        positive = scores.gather(1, targets[:, None]).squeeze(1)
+        batch_size, num_candidates = scores.shape
+        if batch_size == 0 or num_candidates <= 1 or self.k <= 0:
+            return scores.new_zeros(())
+
+        positive = scores.gather(1, targets[:, None])
         with torch.no_grad():
             negatives = scores.detach().clone()
             negatives.scatter_(1, targets[:, None], -torch.inf)
-            k = min(self.k, negatives.size(1) - 1)
+            k = min(self.k, num_candidates - 1)
             hard_indices = negatives.topk(k, dim=1).indices
         topk_negatives = scores.gather(1, hard_indices)
-        topk_negatives = topk_negatives.masked_fill(
-            hard_indices == targets[:, None], -torch.inf
-        )
-        losses = F.relu(self.margin + topk_negatives - positive.unsqueeze(1))
-        return losses.mean()
+        valid_neg = torch.isfinite(topk_negatives) & (hard_indices != targets[:, None])
+        if not valid_neg.any():
+            return scores.new_zeros(())
+        safe_neg = torch.where(valid_neg, topk_negatives, torch.zeros_like(topk_negatives))
+        losses = F.relu(self.margin + safe_neg - positive) * valid_neg.to(scores.dtype)
+        denom = valid_neg.to(scores.dtype).sum(dim=1).clamp_min(1.0)
+        return (losses.sum(dim=1) / denom).mean()
 
 
 class TKGLossComposer(nn.Module):
@@ -149,6 +155,10 @@ class TKGLossComposer(nn.Module):
         sans_num_neg: int = 256,
         sans_alpha: float = 1.0,
         sans_margin: float = 0.5,
+        use_topk: bool = True,
+        topk_k: int = 5,
+        topk_margin: float = 1.0,
+        topk_weight: float = 0.1,
         auxiliary_weights: Optional[dict[str, float]] = None,
         mask_true_answers: bool = True,
     ):
@@ -162,6 +172,8 @@ class TKGLossComposer(nn.Module):
             else max(0.0, 1.0 - self.ent_weight - self.rel_weight)
         )
         self.use_sans = bool(use_sans)
+        self.use_topk = bool(use_topk)
+        self.topk_weight = float(topk_weight)
         self.mask_true_answers = bool(mask_true_answers)
 
         self.ent_loss_fn = nn.CrossEntropyLoss()
@@ -171,6 +183,7 @@ class TKGLossComposer(nn.Module):
             alpha=sans_alpha,
             margin=sans_margin,
         )
+        self.topk_loss_fn = TopKRankingLoss(k=topk_k, margin=topk_margin)
         self.auxiliary_weights = dict(
             auxiliary_weights
             if auxiliary_weights is not None
@@ -200,6 +213,10 @@ class TKGLossComposer(nn.Module):
             sans_num_neg=int(train_config.get("sans_num_neg", 256)),
             sans_alpha=float(train_config.get("sans_alpha", 1.0)),
             sans_margin=float(train_config.get("sans_margin", 0.5)),
+            use_topk=bool(train_config.get("use_topk", True)),
+            topk_k=int(train_config.get("topk_k", 5)),
+            topk_margin=float(train_config.get("topk_margin", 1.0)),
+            topk_weight=float(train_config.get("topk_weight", 0.1)),
             auxiliary_weights=aux_weights,
             mask_true_answers=bool(train_config.get("mask_true_answers", True)),
         )
@@ -246,10 +263,24 @@ class TKGLossComposer(nn.Module):
         else:
             sans_loss = ent_score.new_zeros(())
 
+        if self.use_topk and self.topk_weight > 0.0:
+            full_topk = self.topk_loss_fn(ent_score, target_ent)
+            if torch.is_tensor(comp_ent_score):
+                comp_topk = self.topk_loss_fn(sans_source, target_ent)
+                topk_loss = (
+                    (1.0 - self.comp_ent_ratio) * full_topk
+                    + self.comp_ent_ratio * comp_topk
+                )
+            else:
+                topk_loss = full_topk
+        else:
+            topk_loss = ent_score.new_zeros(())
+
         predictive_loss = (
             self.ent_weight * ent_loss
             + self.rel_weight * rel_loss
             + self.sans_weight * sans_loss
+            + self.topk_weight * topk_loss
         )
         total_loss = predictive_loss
         zero = total_loss.new_zeros(())
@@ -260,6 +291,7 @@ class TKGLossComposer(nn.Module):
             "comp_entity_ce": comp_ent_loss.detach(),
             "relation_ce": rel_loss.detach(),
             "entity_adversarial": sans_loss.detach(),
+            "entity_topk": topk_loss.detach(),
         }
 
         for aux_key, weight in self.auxiliary_weights.items():
