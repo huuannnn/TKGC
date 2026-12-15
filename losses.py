@@ -143,6 +143,7 @@ class TKGLossComposer(nn.Module):
         self,
         ent_weight: float = 0.7,
         rel_weight: float = 0.2,
+        base_ent_weight: Optional[float] = None,
         sans_weight: Optional[float] = None,
         use_sans: bool = True,
         sans_num_neg: int = 256,
@@ -154,6 +155,9 @@ class TKGLossComposer(nn.Module):
         super().__init__()
         self.ent_weight = float(ent_weight)
         self.rel_weight = float(rel_weight)
+        self.base_ent_weight = (
+            float(base_ent_weight) if base_ent_weight is not None else self.ent_weight
+        )
         self.sans_weight = (
             float(sans_weight)
             if sans_weight is not None
@@ -192,6 +196,7 @@ class TKGLossComposer(nn.Module):
         return cls(
             ent_weight=float(train_config.get("ent_weight", 0.7)),
             rel_weight=float(train_config.get("rel_weight", 0.2)),
+            base_ent_weight=train_config.get("base_ent_weight", None),
             sans_weight=train_config.get("sans_weight", None),
             use_sans=bool(train_config.get("use_sans", True)),
             sans_num_neg=int(train_config.get("sans_num_neg", 256)),
@@ -233,10 +238,32 @@ class TKGLossComposer(nn.Module):
         zero = total_loss.new_zeros(())
         aux = auxiliary if isinstance(auxiliary, dict) else {}
 
+        base_ent_score = aux.get("base_ent_score", None)
+        if torch.is_tensor(base_ent_score) and self.base_ent_weight > 0.0:
+            masked_base = (
+                TrueAnswerMasker.mask_entities(base_ent_score, target_quads, inplace=False)
+                if self.mask_true_answers
+                else base_ent_score
+            )
+            base_ent_loss = self.ent_loss_fn(masked_base, target_ent)
+            total_loss = total_loss + self.base_ent_weight * base_ent_loss
+            if self.use_sans and self.sans_weight > 0.0:
+                base_sans_loss = self.sans_loss_fn(
+                    masked_base, target_ent, generator=sans_generator
+                )
+                total_loss = total_loss + self.sans_weight * base_sans_loss
+            else:
+                base_sans_loss = zero
+        else:
+            base_ent_loss = zero
+            base_sans_loss = zero
+
         components: dict[str, torch.Tensor] = {
             "entity_ce": ent_loss.detach(),
+            "base_entity_ce": base_ent_loss.detach(),
             "relation_ce": rel_loss.detach(),
             "entity_adversarial": sans_loss.detach(),
+            "base_entity_adversarial": base_sans_loss.detach(),
         }
 
         for aux_key, weight in self.auxiliary_weights.items():
