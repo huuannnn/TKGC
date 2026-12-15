@@ -216,8 +216,11 @@ class Trainer:
             if self.grad_norm and self.grad_norm > 0:
                 torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_norm)
             self.optimizer.step()
+            reported = loss.detach()
+        else:
+            reported = components.get("predictive", loss.detach())
 
-        return loss.detach() if _return_tensor else loss.item()
+        return reported if _return_tensor else reported.item()
 
     def _run_epoch(self, loader, desc: str, train: bool) -> float:
         self.model.train(train)
