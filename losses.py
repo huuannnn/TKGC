@@ -272,6 +272,7 @@ class TKGLossComposer(nn.Module):
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         aux = auxiliary if isinstance(auxiliary, dict) else {}
         comp_ent_score = aux.get("comp_ent_score", None)
+        comp_is_novel = aux.get("comp_is_novel", None)
 
         if self.mask_true_answers:
             ent_rows, ent_cols, rel_rows, rel_cols = TrueAnswerMasker.cached_snapshot_masks(
@@ -296,7 +297,20 @@ class TKGLossComposer(nn.Module):
         rel_loss = self.rel_loss_fn(rel_score, target_rel)
 
         if masked_comp is not None:
-            comp_ent_loss = self.ent_loss_fn(masked_comp, target_ent)
+            if torch.is_tensor(comp_is_novel) and comp_is_novel.numel() == target_ent.numel():
+                per_q_comp = F.cross_entropy(masked_comp, target_ent, reduction="none")
+                novel_f = comp_is_novel.to(per_q_comp.dtype)
+                rep_f = 1.0 - novel_f
+                has_nov = novel_f.sum() > 0
+                has_rep = rep_f.sum() > 0
+                if bool(has_nov.item()) and bool(has_rep.item()):
+                    nov_mean = (per_q_comp * novel_f).sum() / novel_f.sum().clamp_min(1.0)
+                    rep_mean = (per_q_comp * rep_f).sum() / rep_f.sum().clamp_min(1.0)
+                    comp_ent_loss = 0.5 * (nov_mean + rep_mean)
+                else:
+                    comp_ent_loss = per_q_comp.mean()
+            else:
+                comp_ent_loss = self.ent_loss_fn(masked_comp, target_ent)
             ent_loss = (
                 (1.0 - self.comp_ent_ratio) * full_ent_loss
                 + self.comp_ent_ratio * comp_ent_loss
