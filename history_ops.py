@@ -339,11 +339,24 @@ class WindowDiffusionIndex:
         if use_role and rel.numel() > 0:
             rd_key, rd_inv = torch.unique(rel * num_entities + dst, return_inverse=True)
             n_u = rd_key.numel()
+            rd_cnt = torch.bincount(rd_inv, minlength=n_u).to(dtype)
             rd_rec = edge_pos.new_zeros(n_u).scatter_reduce(0, rd_inv, edge_pos, reduce="amax", include_self=False)
             rd_lag = torch.full((n_u,), max_lag - 1, device=device, dtype=torch.long).scatter_reduce(
                 0, rd_inv, lag_step, reduce="amin", include_self=True
             )
-            role_topo = (n_u, rd_inv, rd_key // num_entities, rd_key % num_entities, rd_rec, rd_lag)
+            u_rel, u_dst = rd_key // num_entities, rd_key % num_entities
+            # Precompute top-16 candidates per relation statically (sorted by recency + log1p(count))
+            top_rel, _, top_dst, top_idx, top_rec, top_lag = self._topk_per_group(
+                u_rel,
+                rd_rec + 0.1 * rd_cnt.log1p(),
+                num_rels,
+                16,
+                u_dst,
+                torch.arange(n_u, device=device),
+                rd_rec,
+                rd_lag,
+            )
+            role_topo = (n_u, rd_inv, top_rel, top_dst, top_idx, top_rec, top_lag)
 
         path_topo = None
         if use_paths and src.numel() > 0:
@@ -418,9 +431,11 @@ class WindowDiffusionIndex:
                 "sd_idx": sd_idx,
             }
 
+        has_any_rel = bool(rel.numel() > 0)
         topo = {
             "hist_sig": hist_sig,
             "events": events,
+            "has_any_rel": has_any_rel,
             "lag_step": lag_step,
             "peer_topo": peer_topo,
             "src_order": src_order,
@@ -441,10 +456,16 @@ class WindowDiffusionIndex:
         pair_queries: torch.Tensor,
         window: int,
         max_lag: int,
+        max_facets: int,
+        cross_facets: int,
         peer_facets: int,
+        role_facets: int,
+        num_entities: int,
         dtype: torch.dtype,
         *,
         use_cross: bool = True,
+        use_role: bool = True,
+        use_paths: bool = True,
     ) -> dict:
         q_subject, q_relation = pair_queries[:, 0], pair_queries[:, 1]
         num_pairs = pair_queries.size(0)
@@ -452,11 +473,24 @@ class WindowDiffusionIndex:
         cacheable = not torch.is_inference_mode_enabled() and not torch.is_inference(pair_queries)
         q_sig = None
         if cacheable and num_pairs > 0:
-            h0 = int(q_subject[0].item()) * 1000003 + int(q_relation[0].item())
-            h1 = int(q_subject[-1].item()) * 1000003 + int(q_relation[-1].item())
-            q_sig = (win_topo["hist_sig"], str(device), dtype, window, max_lag, peer_facets, num_pairs, h0, h1, use_cross)
+            q_sig = (
+                win_topo["hist_sig"],
+                id(pair_queries),
+                pair_queries._version,
+                str(device),
+                dtype,
+                window,
+                max_lag,
+                max_facets,
+                cross_facets,
+                peer_facets,
+                role_facets,
+                use_cross,
+                use_role,
+                use_paths,
+            )
             hit = self._query_cache.get(q_sig)
-            if hit is not None and torch.equal(hit[0], pair_queries):
+            if hit is not None and hit[0]() is pair_queries:
                 self._query_cache.move_to_end(q_sig)
                 return hit[1]
 
@@ -493,7 +527,7 @@ class WindowDiffusionIndex:
 
         row_p = dst_p = srd_idx_p = lag_p = empty_l
         walk_w_p = pos_p = empty_f
-        pt = win_topo["path_topo"]
+        pt = win_topo["path_topo"] if use_paths else None
         if pt is not None and num_pairs > 0:
             num_ent, num_rels = pt["num_ent"], pt["num_rels"]
             srd_key, srd_rec, srd_lag, u_it = pt["srd_key"], pt["srd_rec"], pt["srd_lag"], pt["u_it"]
@@ -576,6 +610,46 @@ class WindowDiffusionIndex:
                     pok // num_ent, pow_v, num_pairs, peer_facets, pok % num_ent, porc, polg, poidx
                 )
 
+        # Precompute static Union Candidate Facet Table & Packing (0 unique/sort/nonzero/scatter_reduce on Epoch 2+!)
+        has_same = torch.zeros(num_pairs, device=device, dtype=torch.bool)
+        if row_s.numel() > 0:
+            has_same[row_s] = True
+        if row_c.numel() > 0:
+            cm_f = ~has_same[row_c]
+            row_cf, dst_cf, te_cf, rq_cf, re_cf, lag_cf, pos_cf = (
+                row_c[cm_f], dst_c[cm_f], te_c[cm_f], rq_c[cm_f], re_c[cm_f], lag_c[cm_f], pos_c[cm_f]
+            )
+        else:
+            row_cf = dst_cf = te_cf = rq_cf = re_cf = lag_cf = empty_l
+            pos_cf = empty_f
+
+        role_topo = win_topo["role_topo"] if use_role else None
+        row_r = dst_r = rd_idx_r = lag_r = empty_l
+        pos_r = empty_f
+        if role_topo is not None and num_pairs > 0:
+            _, _, top_rel, top_dst, top_idx, top_rec, top_lag = role_topo
+            if top_rel.numel() > 0:
+                cnt_r = torch.bincount(top_rel, minlength=int(q_relation.max().item()) + 1)
+                rk_r = torch.arange(top_rel.numel(), device=device) - (cnt_r.cumsum(0) - cnt_r)[top_rel]
+                kr = rk_r < role_facets
+                s_rel, s_dst, s_idx, s_rec, s_lag = (
+                    top_rel[kr].contiguous(), top_dst[kr], top_idx[kr], top_rec[kr], top_lag[kr]
+                )
+                if s_rel.numel() > 0:
+                    pr_r, pos_rr = expand_ranges(s_rel, q_relation)
+                    if pr_r.numel() > 0:
+                        row_r, dst_r, rd_idx_r, pos_r, lag_r = (
+                            pr_r, s_dst[pos_rr], s_idx[pos_rr], s_rec[pos_rr], s_lag[pos_rr]
+                        )
+
+        facet_plan = self._build_static_facet_plan(
+            row_s, dst_s, pos_s, lag_s,
+            row_cf, dst_cf, pos_cf, lag_cf,
+            row_p, dst_p, walk_w_p, pos_p, lag_p,
+            row_r, dst_r, pos_r, lag_r,
+            num_pairs, num_entities, max_lag, max_facets, cross_facets, peer_facets, dtype,
+        )
+
         res = {
             "row_s": row_s,
             "dst_s": dst_s,
@@ -590,20 +664,231 @@ class WindowDiffusionIndex:
             "re_c": re_c,
             "lag_c": lag_c,
             "pos_c": pos_c,
+            "row_cf": row_cf,
+            "dst_cf": dst_cf,
+            "te_cf": te_cf,
+            "rq_cf": rq_cf,
+            "re_cf": re_cf,
+            "lag_cf": lag_cf,
+            "pos_cf": pos_cf,
             "row_p": row_p,
             "dst_p": dst_p,
             "walk_w_p": walk_w_p,
             "pos_p": pos_p,
             "lag_p": lag_p,
             "srd_idx_p": srd_idx_p,
+            "row_r": row_r,
+            "dst_r": dst_r,
+            "rd_idx_r": rd_idx_r,
+            "pos_r": pos_r,
+            "lag_r": lag_r,
+            "has_same": has_same,
             "peer_pos": peer_pos,
             "peer_in_win": peer_in_win,
+            "facet_plan": facet_plan,
         }
         if cacheable and q_sig is not None:
-            self._query_cache[q_sig] = (pair_queries.detach().clone(), res)
+            self._query_cache[q_sig] = (weakref.ref(pair_queries), res)
             while len(self._query_cache) > self.max_entries:
                 self._query_cache.popitem(last=False)
         return res
+
+    @staticmethod
+    def _build_static_facet_plan(
+        row_s: torch.Tensor,
+        dst_s: torch.Tensor,
+        pos_s: torch.Tensor,
+        lag_s: torch.Tensor,
+        row_cf: torch.Tensor,
+        dst_cf: torch.Tensor,
+        pos_cf: torch.Tensor,
+        lag_cf: torch.Tensor,
+        row_p: torch.Tensor,
+        dst_p: torch.Tensor,
+        walk_w_p: torch.Tensor,
+        pos_p: torch.Tensor,
+        lag_p: torch.Tensor,
+        row_r: torch.Tensor,
+        dst_r: torch.Tensor,
+        pos_r: torch.Tensor,
+        lag_r: torch.Tensor,
+        num_pairs: int,
+        num_ent: int,
+        max_lag: int,
+        max_facets: int,
+        cross_facets: int,
+        peer_facets: int,
+        dtype: torch.dtype,
+    ) -> dict | None:
+        n_s, n_c, n_p, n_r = row_s.numel(), row_cf.numel(), row_p.numel(), row_r.numel()
+        if n_s + n_c + n_p + n_r == 0:
+            return None
+        device = row_s.device
+        max_lag_id = max_lag - 1
+
+        has_sub = torch.zeros(num_pairs, device=device, dtype=torch.bool)
+        if n_s > 0:
+            has_sub[row_s] = True
+        if n_c > 0:
+            has_sub[row_cf] = True
+        if n_p > 0:
+            has_sub[row_p] = True
+
+        cat_row = torch.cat((row_s, row_cf, row_p, row_r))
+        cat_dst = torch.cat((dst_s, dst_cf, dst_p, dst_r))
+        cat_pos = torch.cat((pos_s, pos_cf, pos_p, pos_r))
+        cat_lag = torch.cat((lag_s, lag_cf, lag_p, lag_r))
+        cat_sc = torch.cat((
+            torch.zeros(n_s, device=device, dtype=torch.long),
+            torch.ones(n_c, device=device, dtype=torch.long),
+            torch.full((n_p,), 2, device=device, dtype=torch.long),
+            torch.full((n_r,), 3, device=device, dtype=torch.long),
+        ))
+
+        rd_key, rd_inv = torch.unique(cat_row * num_ent + cat_dst, return_inverse=True)
+        num_u = rd_key.numel()
+        u_row, u_dst = rd_key // num_ent, rd_key % num_ent
+        flat_idx = rd_inv * 4 + cat_sc
+
+        # Exact peak event indices per (u, scale) for O(E) differentiability without scatter_reduce!
+        # Ties broken by latest recency `cat_pos`, so peak_s_idx / peak_c_idx directly index the most recent event!
+        ev_id = torch.arange(cat_row.numel(), device=device)
+        ord_pos = torch.argsort(cat_pos, descending=True)
+        ord_grp = torch.argsort(flat_idx[ord_pos], stable=True)
+        perm_ev = ord_pos[ord_grp]
+        grp_sorted = flat_idx[perm_ev]
+        is_first = torch.ones(grp_sorted.numel(), device=device, dtype=torch.bool)
+        if grp_sorted.numel() > 1:
+            is_first[1:] = grp_sorted[1:] != grp_sorted[:-1]
+        peak_grp_idx = grp_sorted[is_first]
+        peak_ev_idx = ev_id[perm_ev[is_first]]
+
+        u_is_same = torch.zeros(num_u, device=device, dtype=torch.bool)
+        u_is_peer = torch.zeros(num_u, device=device, dtype=torch.bool)
+        u_is_nonrole = torch.zeros(num_u, device=device, dtype=torch.bool)
+        if n_s > 0:
+            u_is_same[rd_inv[:n_s]] = True
+        if n_p > 0:
+            u_is_peer[rd_inv[n_s + n_c : n_s + n_c + n_p]] = True
+        if n_s + n_c + n_p > 0:
+            u_is_nonrole[rd_inv[: n_s + n_c + n_p]] = True
+
+        # Static min_lag and gap_lag per unique (pair, candidate)
+        non_role_mask = cat_sc < 3
+        lag_src = torch.where(non_role_mask | (~has_sub[cat_row]), cat_lag, torch.full_like(cat_lag, max_lag_id))
+        u_min_lag = torch.full((num_u,), max_lag_id, device=device, dtype=torch.long).scatter_reduce(
+            0, rd_inv, lag_src, reduce="amin", include_self=True
+        )
+        p_min_lag = torch.full((num_pairs,), max_lag_id, device=device, dtype=torch.long).scatter_reduce(
+            0, u_row, u_min_lag, reduce="amin", include_self=True
+        )
+        u_gap_lag = (u_min_lag - p_min_lag[u_row]).clamp(0, max_lag_id)
+
+        u_rec = pos_s.new_zeros(num_u).scatter_reduce(0, rd_inv, cat_pos, reduce="amax", include_self=False)
+        u_pw_stat = pos_s.new_zeros(num_u)
+        if n_p > 0:
+            u_pw_stat.index_add_(0, rd_inv[n_s + n_c : n_s + n_c + n_p], walk_w_p)
+
+        max_m = float(u_pw_stat.max().item()) + 1.0
+        sort_key = (
+            u_is_same.to(dtype) * (8.0 * max_m)
+            + u_is_peer.to(dtype) * (4.0 * max_m)
+            + u_is_nonrole.to(dtype) * (2.0 * max_m)
+            + u_rec * max_m
+            + u_pw_stat
+        )
+        w_ord = torch.argsort(sort_key, descending=True)
+        perm = w_ord[torch.argsort(u_row[w_ord], stable=True)]
+
+        s_row, s_dst = u_row[perm], u_dst[perm]
+        s_same, s_peer, s_nonrole = u_is_same[perm], u_is_peer[perm], u_is_nonrole[perm]
+
+        cnt = torch.bincount(s_row, minlength=num_pairs)
+        same_cnt = torch.bincount(s_row[s_same], minlength=num_pairs)
+        peer_cnt = torch.bincount(s_row[s_peer & (~s_same)], minlength=num_pairs).clamp(max=peer_facets)
+        nonrole_cnt = torch.bincount(s_row[s_nonrole], minlength=num_pairs)
+        sparse_peer = torch.where(same_cnt <= 3, peer_cnt.clamp(max=2), torch.zeros_like(peer_cnt))
+        role_only_cnt = torch.where(nonrole_cnt == 0, (cnt - nonrole_cnt).clamp_min(0), torch.zeros_like(cnt))
+        pair_cap = torch.where(
+            same_cnt > 0,
+            (same_cnt + sparse_peer).clamp(max=max_facets),
+            torch.where(
+                nonrole_cnt > 0,
+                (peer_cnt + cross_facets).clamp(max=max_facets),
+                role_only_cnt.clamp(max=max_facets),
+            ),
+        )
+        eff_cnt = torch.minimum(cnt, pair_cap) + (cnt > pair_cap).long()
+        act_pairs = torch.nonzero(eff_cnt > 0, as_tuple=False).squeeze(-1)
+        if act_pairs.numel() == 0:
+            return None
+
+        sort_act = torch.argsort(eff_cnt[act_pairs])
+        sorted_pairs = act_pairs[sort_act]
+        eff_list = eff_cnt[sorted_pairs].tolist()
+        num_act = len(eff_list)
+        max_b = int(eff_list[-1])
+
+        pair_to_act = torch.full((num_pairs,), -1, device=device, dtype=torch.long)
+        pair_to_act[sorted_pairs] = torch.arange(num_act, device=device)
+
+        rank = torch.arange(s_row.numel(), device=device) - (cnt.cumsum(0) - cnt)[s_row]
+        top = rank < pair_cap[s_row]
+        rem = ~top
+
+        top_u = perm[top]
+        top_act = pair_to_act[s_row[top]]
+        top_slot = rank[top]
+        top_dst = s_dst[top]
+        top_pair = s_row[top]
+
+        rem_u = perm[rem]
+        rem_act = pair_to_act[s_row[rem]]
+        rem_dst = s_dst[rem]
+        has_rem = rem_u.numel() > 0
+        if has_rem:
+            res_has = torch.zeros(num_act, device=device, dtype=torch.bool)
+            res_has[rem_act] = True
+            res_act = torch.nonzero(res_has, as_tuple=False).squeeze(-1)
+            res_pair = sorted_pairs[res_act]
+            res_slot = pair_cap[res_pair]
+        else:
+            res_act = res_pair = res_slot = torch.empty(0, device=device, dtype=torch.long)
+
+        return {
+            "n_s": n_s,
+            "n_c": n_c,
+            "n_p": n_p,
+            "n_r": n_r,
+            "has_sub_static": has_sub,
+            "cat_row": cat_row,
+            "cat_lag": cat_lag,
+            "cat_sc": cat_sc,
+            "num_u": num_u,
+            "u_row": u_row,
+            "rd_inv": rd_inv,
+            "flat_idx": flat_idx,
+            "peak_grp_idx": peak_grp_idx,
+            "peak_ev_idx": peak_ev_idx,
+            "u_min_lag": u_min_lag,
+            "u_gap_lag": u_gap_lag,
+            "sorted_pairs": sorted_pairs,
+            "eff_list": eff_list,
+            "num_act": num_act,
+            "max_b": max_b,
+            "top_u": top_u,
+            "top_act": top_act,
+            "top_slot": top_slot,
+            "top_dst": top_dst,
+            "top_pair": top_pair,
+            "has_rem": has_rem,
+            "rem_u": rem_u,
+            "rem_act": rem_act,
+            "rem_dst": rem_dst,
+            "res_act": res_act,
+            "res_pair": res_pair,
+            "res_slot": res_slot,
+        }
 
     @staticmethod
     def select_role_candidates(

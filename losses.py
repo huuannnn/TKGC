@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from typing import Optional
+import weakref
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -32,12 +33,9 @@ class TrueAnswerMasker:
         )
         key = None
         if cacheable:
-            t_val = int(quads[0, 3].item())
-            h0 = int(quads[0, 0].item()) * 1000003 + int(quads[0, 2].item())
-            h1 = int(quads[-1, 0].item()) * 1000003 + int(quads[-1, 2].item())
-            key = (str(quads.device), batch_size, t_val, h0, h1)
+            key = (id(quads), quads._version, str(quads.device), batch_size)
             hit = cls._MASK_CACHE.get(key)
-            if hit is not None and torch.equal(hit[0], quads):
+            if hit is not None and hit[0]() is quads:
                 cls._MASK_CACHE.move_to_end(key)
                 return hit[1]
 
@@ -49,7 +47,7 @@ class TrueAnswerMasker:
         )
         res = (ent_rows, ent_cols, rel_rows, rel_cols)
         if cacheable and key is not None:
-            cls._MASK_CACHE[key] = (quads.detach().clone(), res)
+            cls._MASK_CACHE[key] = (weakref.ref(quads), res)
             while len(cls._MASK_CACHE) > cls._MAX_CACHE_SIZE:
                 cls._MASK_CACHE.popitem(last=False)
         return res
@@ -301,14 +299,15 @@ class TKGLossComposer(nn.Module):
                 per_q_comp = F.cross_entropy(masked_comp, target_ent, reduction="none")
                 novel_f = comp_is_novel.to(per_q_comp.dtype)
                 rep_f = 1.0 - novel_f
-                has_nov = novel_f.sum() > 0
-                has_rep = rep_f.sum() > 0
-                if bool(has_nov.item()) and bool(has_rep.item()):
-                    nov_mean = (per_q_comp * novel_f).sum() / novel_f.sum().clamp_min(1.0)
-                    rep_mean = (per_q_comp * rep_f).sum() / rep_f.sum().clamp_min(1.0)
-                    comp_ent_loss = 0.5 * (nov_mean + rep_mean)
-                else:
-                    comp_ent_loss = per_q_comp.mean()
+                nov_sum = novel_f.sum()
+                rep_sum = rep_f.sum()
+                nov_mean = (per_q_comp * novel_f).sum() / nov_sum.clamp_min(1.0)
+                rep_mean = (per_q_comp * rep_f).sum() / rep_sum.clamp_min(1.0)
+                comp_ent_loss = torch.where(
+                    (nov_sum > 0) & (rep_sum > 0),
+                    0.5 * (nov_mean + rep_mean),
+                    per_q_comp.mean(),
+                )
             else:
                 comp_ent_loss = self.ent_loss_fn(masked_comp, target_ent)
             ent_loss = (

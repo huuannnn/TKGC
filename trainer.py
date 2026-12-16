@@ -87,11 +87,14 @@ class Trainer:
         )
 
     def _build_optimizer(self) -> torch.optim.Optimizer:
-        return torch.optim.Adam(
-            self.model.parameters(),
-            lr=float(self.train_config["lr"]),
-            weight_decay=float(self.train_config["weight_decay"]),
-        )
+        base_kwargs = {
+            "lr": float(self.train_config["lr"]),
+            "weight_decay": float(self.train_config["weight_decay"]),
+        }
+        try:
+            return torch.optim.Adam(self.model.parameters(), fused=True, **base_kwargs)
+        except (RuntimeError, TypeError):
+            return torch.optim.Adam(self.model.parameters(), **base_kwargs)
 
     def _build_scheduler(self):
         return torch.optim.lr_scheduler.ReduceLROnPlateau(
@@ -210,7 +213,8 @@ class Trainer:
         sans_generator = None
         if not train:
             validation_seed = int(self.train_config.get("sans_validation_seed", 42))
-            snapshot_time = int(target_quads[0, 3].item())
+            target_time_raw = batch[5][0] if len(batch) == 8 and batch[5] is not None else batch[4][0]
+            snapshot_time = int(target_time_raw.item() if torch.is_tensor(target_time_raw) else target_time_raw)
             sans_generator = torch.Generator(device=ent_score.device)
             sans_generator.manual_seed((validation_seed + snapshot_time) % (2**63 - 1))
 
@@ -223,7 +227,7 @@ class Trainer:
         )
         self.last_loss_components = components
 
-        if not torch.isfinite(loss):
+        if not _return_tensor and not torch.isfinite(loss):
             raise FloatingPointError(
                 f"Non-finite loss encountered; components={self.last_loss_components}"
             )
@@ -250,7 +254,12 @@ class Trainer:
                 batch_loss = self._step(batch, train=train, _return_tensor=True)
                 total_loss.add_(batch_loss.to(dtype=torch.float64))
                 num_batches += 1
-        return total_loss.item() / max(num_batches, 1)
+        mean_loss = total_loss.item() / max(num_batches, 1)
+        if not (mean_loss == mean_loss and abs(mean_loss) != float("inf")):
+            raise FloatingPointError(
+                f"Non-finite epoch loss encountered ({mean_loss}); last_components={self.last_loss_components}"
+            )
+        return mean_loss
 
     def _run_timed_epoch(self, loader, desc: str, train: bool):
         self._reset_peak_vram()
