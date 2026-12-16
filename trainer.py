@@ -174,7 +174,7 @@ class Trainer:
             global_history_times,
         )
 
-    def _forward_batch(self, batch):
+    def _forward_batch(self, batch, return_pair_only: bool = False):
         (
             history_graphs,
             target_quads,
@@ -185,6 +185,10 @@ class Trainer:
             global_history_times,
         ) = self._prepare_batch(batch)
 
+        kw = {}
+        if return_pair_only and getattr(self.model, "_supports_pair_only", False):
+            kw["_return_pair_only"] = True
+
         out = self.model(
             history_graphs=history_graphs,
             target_quads=target_quads,
@@ -193,6 +197,7 @@ class Trainer:
             target_time=target_time,
             global_history=global_history,
             global_history_times=global_history_times,
+            **kw,
         )
 
         if isinstance(out, tuple) and len(out) == 3:
@@ -208,14 +213,14 @@ class Trainer:
         if train:
             self.optimizer.zero_grad()
 
-        ent_score, rel_score, target_quads = self._forward_batch(batch)
+        ent_score, rel_score, target_quads = self._forward_batch(batch, return_pair_only=True)
 
         sans_generator = None
         if not train:
             validation_seed = int(self.train_config.get("sans_validation_seed", 42))
             target_time_raw = batch[5][0] if len(batch) == 8 and batch[5] is not None else batch[4][0]
             snapshot_time = int(target_time_raw.item() if torch.is_tensor(target_time_raw) else target_time_raw)
-            sans_generator = torch.Generator(device=ent_score.device)
+            sans_generator = torch.Generator(device=rel_score.device)
             sans_generator.manual_seed((validation_seed + snapshot_time) % (2**63 - 1))
 
         loss, components = self.loss_composer(
