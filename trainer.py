@@ -230,6 +230,14 @@ class Trainer:
 
         if train:
             loss.backward()
+            ent_dec = getattr(self.model, "ent_decoder", None)
+            if ent_dec is not None:
+                grads = [p.grad.detach() for p in ent_dec.parameters() if p.grad is not None]
+                if grads:
+                    g_norm = torch.sqrt(sum(g.double().square().sum() for g in grads))
+                    components = dict(components)
+                    components["base_decoder_grad_norm"] = g_norm.to(dtype=loss.dtype)
+                    self.last_loss_components = components
             if self.grad_norm and self.grad_norm > 0:
                 torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_norm)
             self.optimizer.step()

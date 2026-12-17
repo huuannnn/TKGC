@@ -3,3 +3,4 @@ scipy
 torch_geometric
 tqdm
 matplotlib
+SciencePlots

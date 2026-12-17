@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from itertools import islice
+import contextlib
+import inspect
 import math
 import os
 from pathlib import Path
@@ -12,7 +14,7 @@ import matplotlib as mpl
 import matplotlib.pyplot as plt
 from matplotlib.gridspec import GridSpec, GridSpecFromSubplotSpec
 from matplotlib.lines import Line2D
-from matplotlib.patches import Patch
+from matplotlib.patches import Arc, Circle, FancyArrowPatch, Patch, Rectangle, Wedge
 from matplotlib.ticker import MaxNLocator
 import numpy as np
 import torch
@@ -404,7 +406,16 @@ class RelationDynamicsVisualizer:
         if self.dataset is None:
             return [f"rel_{i}" for i in range(num_relations)]
         _, rel_map = build_readable_maps(self.dataset)
-        return [str(rel_map.get(i, f"rel_{i}")) for i in range(num_relations)]
+        raw_r = int(getattr(self.dataset, "raw_num_rels", len(rel_map)))
+        out = []
+        for i in range(num_relations):
+            if i in rel_map:
+                out.append(str(rel_map[i]))
+            elif raw_r > 0 and i >= raw_r and (i % raw_r) in rel_map:
+                out.append(f"{rel_map[i % raw_r]} (inv)")
+            else:
+                out.append(f"rel_{i}")
+        return out
 
     @staticmethod
     def _clean_relation_name(name: str, width: int = 52) -> str:
@@ -633,14 +644,47 @@ class RelationDynamicsVisualizer:
         allocation_sum = np.zeros((0, 4), dtype=np.float64)
         active_count = np.zeros(0, dtype=np.float64)
         decay_gap_list: list[float] = []
+        kernel_pw_tv_list: list[float] = []
         num_batches = 0
         batches = loader if max_batches is None else islice(loader, max_batches)
 
         try:
             self.trainer.model.eval()
             for batch in batches:
-                self.trainer._forward_batch(batch)
-                aux = self.trainer.model.last_auxiliary
+                (
+                    history_graphs,
+                    target_quads,
+                    _history_triples,
+                    history_times,
+                    target_time,
+                    global_history,
+                    global_history_times,
+                ) = self.trainer._prepare_batch(batch)
+                if getattr(self.trainer.model, "ratk", None) is not None:
+                    g_graphs = (
+                        list(global_history)[-self.trainer.model.max_global_len :]
+                        if global_history is not None
+                        else list(history_graphs)[-self.trainer.model.L :]
+                    )
+                    g_times = (
+                        list(global_history_times)[-self.trainer.model.max_global_len :]
+                        if global_history_times is not None
+                        else (list(history_times)[-self.trainer.model.L :] if history_times is not None else None)
+                    )
+                    raw_rel = self.trainer.model.relation_embedding()
+                    init_rel = raw_rel * torch.rsqrt(raw_rel.square().mean(dim=-1, keepdim=True) + 1e-6)
+                    _rel_raw, aux = self.trainer.model.ratk(init_rel, g_graphs, g_times, target_time)
+                else:
+                    self.trainer.model(
+                        history_graphs=history_graphs,
+                        target_quads=target_quads,
+                        history_times=history_times,
+                        target_time=target_time,
+                        global_history=global_history,
+                        global_history_times=global_history_times,
+                        _return_pair_only=True,
+                    )
+                    aux = self.trainer.model.last_auxiliary
                 router = _to_numpy(aux["router_probs"])
                 allocation = _to_numpy(aux["joint_expert_weights"]).sum(axis=1)
                 active = (
@@ -662,6 +706,8 @@ class RelationDynamicsVisualizer:
                     ld = _to_numpy(aux["long_decay"])[: router.shape[0]]
                     if active.any():
                         decay_gap_list.append(float(np.mean(sd[active] - ld[active])))
+                if "kernel_pairwise_tv_mean" in aux and active.any():
+                    kernel_pw_tv_list.append(float(np.asarray(_to_numpy(aux["kernel_pairwise_tv_mean"])).item()))
                 num_batches += 1
         finally:
             for module, was_train in states:
@@ -683,6 +729,7 @@ class RelationDynamicsVisualizer:
             "num_active_batches": active_count.astype(np.int64),
             "num_batches": num_batches,
             "mean_short_minus_long_decay": float(np.mean(decay_gap_list)) if decay_gap_list else 0.0,
+            "mean_kernel_pairwise_tv": float(np.mean(kernel_pw_tv_list)) if kernel_pw_tv_list else 0.0,
         }
 
     @torch.no_grad()
@@ -693,11 +740,29 @@ class RelationDynamicsVisualizer:
         active_threshold: float = 0.05,
         max_batches: Optional[int] = None,
         metric: str = "allocation",
+        theme: str = "light",
+        use_tex: bool = False,
+        dpi: int = 600,
         annotate: bool = True,
         print_diagnostics: bool = True,
         save_path: Optional[str] = None,
         show: bool = True,
     ) -> dict[str, Any]:
+        if theme not in {"light", "dark"}:
+            raise ValueError(f"Unsupported theme={theme!r}; expected 'light' or 'dark'.")
+        is_dark = theme == "dark"
+        fig_bg = "#0E1117" if is_dark else "#FFFFFF"
+        fg = "#E6EDF3" if is_dark else "#111111"
+        sep_col = "#8B949E" if is_dark else "#333333"
+        cmap_use = (
+            mpl.colors.LinearSegmentedColormap.from_list(
+                "ratk_dark",
+                ["#161B22", "#1F3A5F", "#2563EB", "#38BDF8", "#F59E0B"],
+            )
+            if is_dark
+            else self.RED_CMAP
+        )
+
         stats = self.collect_router_stats(loader, max_batches=max_batches)
         source_key, color_label = {
             "allocation": ("expert_allocation", "Mean expert allocation"),
@@ -729,49 +794,67 @@ class RelationDynamicsVisualizer:
             for r, g in zip(selected_idx, selected_group)
         ]
 
-        fig, ax = plt.subplots(figsize=(8.3, max(4.2, 0.62 * max(selected_idx.size, 1))))
-        if selected_idx.size:
-            image = ax.imshow(
-                matrix, cmap=self.RED_CMAP, vmin=0, vmax=1, aspect="auto", interpolation="nearest"
+        with scienceplots_style_context(theme=theme, use_tex=use_tex):
+            fig, ax = plt.subplots(
+                figsize=(6.8, max(2.6, 0.46 * max(selected_idx.size, 1))),
+                facecolor=fig_bg,
             )
-            ax.set_xticks(np.arange(num_experts), labels=expert_names)
-            ax.set_yticks(np.arange(selected_idx.size), labels=labels)
-            ax.tick_params(axis="both", length=0, pad=8)
-            if annotate:
-                for row in range(matrix.shape[0]):
-                    for col in range(num_experts):
-                        val = matrix[row, col]
-                        ax.text(
-                            col,
-                            row,
-                            f"{val:.2f}",
-                            ha="center",
-                            va="center",
-                            fontsize=10,
-                            color="white" if val >= 0.55 else "#1A1A1A",
-                        )
-            for b in boundaries:
-                ax.axhline(b - 0.5, color="#333333", linewidth=1.3, alpha=0.75)
-            cbar = fig.colorbar(image, ax=ax, shrink=0.88, pad=0.025)
-            cbar.set_label(color_label)
-            ax.set_xlabel("Temporal expert")
-            ax.set_ylabel("Relation")
-            for sp in ax.spines.values():
-                sp.set_visible(False)
-        else:
-            ax.text(0.5, 0.5, "No eligible active relations", ha="center", va="center")
-            ax.set_axis_off()
+            ax.set_facecolor(fig_bg)
+            if selected_idx.size:
+                image = ax.imshow(
+                    matrix, cmap=cmap_use, vmin=0, vmax=1, aspect="auto", interpolation="nearest"
+                )
+                ax.set_xticks(np.arange(num_experts), labels=expert_names)
+                ax.set_yticks(np.arange(selected_idx.size), labels=labels)
+                ax.tick_params(axis="both", which="both", length=0, pad=6, labelsize=7.5)
+                if annotate:
+                    for row in range(matrix.shape[0]):
+                        for col in range(num_experts):
+                            val = matrix[row, col]
+                            txt_col = (
+                                ("#0E1117" if val >= 0.72 else "#E6EDF3")
+                                if is_dark
+                                else ("white" if val >= 0.55 else "#1A1A1A")
+                            )
+                            ax.text(
+                                col,
+                                row,
+                                f"{val:.2f}",
+                                ha="center",
+                                va="center",
+                                fontsize=7.8,
+                                color=txt_col,
+                            )
+                for b in boundaries:
+                    ax.axhline(b - 0.5, color=sep_col, linewidth=1.0, alpha=0.75)
+                cbar = fig.colorbar(image, ax=ax, shrink=0.88, pad=0.025)
+                cbar.set_label(color_label, fontsize=7.8, color=fg)
+                cbar.ax.tick_params(labelsize=6.8, colors=fg)
+                ax.set_xlabel("Canonical Bayesian temporal process", fontsize=8.0)
+                ax.set_ylabel("Relation", fontsize=8.0)
+                for sp in ax.spines.values():
+                    sp.set_visible(False)
+            else:
+                ax.text(0.5, 0.5, "No eligible active relations", ha="center", va="center", color=fg)
+                ax.set_axis_off()
 
-        title = "RATK — Actual expert allocation" if metric == "allocation" else "RATK — Router preferences"
-        ax.set_title(title, weight="bold", pad=14)
-        fig.tight_layout()
-        if save_path is not None:
-            Path(save_path).parent.mkdir(parents=True, exist_ok=True)
-            fig.savefig(save_path, dpi=300, bbox_inches="tight")
-        if show:
-            plt.show()
-        else:
-            plt.close(fig)
+            title = (
+                "Global Relation Dynamics — Posterior process allocation"
+                if metric == "allocation"
+                else "Global Relation Dynamics — Router prior preferences"
+            )
+            ax.set_title(title, weight="bold", fontsize=8.8, color=fg, pad=10)
+            fig.tight_layout()
+            if save_path is not None:
+                out_p = Path(save_path)
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                fig.savefig(str(out_p), dpi=int(dpi), bbox_inches="tight", facecolor=fig_bg)
+                if out_p.suffix.lower() != ".pdf":
+                    fig.savefig(str(out_p.with_suffix(".pdf")), bbox_inches="tight", facecolor=fig_bg)
+            if show:
+                plt.show()
+            else:
+                plt.close(fig)
 
         if print_diagnostics and eligible.size:
             hard_load = np.bincount(dominant[eligible], minlength=num_experts) / eligible.size
@@ -793,903 +876,2136 @@ class RelationDynamicsVisualizer:
         return {**stats, "selected_idx": selected_idx, "selected_by_expert": selected_by_expert, "figure": fig}
 
 
-class SphericalQualitativeVisualizer:
-    """Scientifically faithful 3-panel qualitative decomposition for RELATE on S_d = sqrt(d) * S^{d-1}.
+# =============================================================================
+# CORPUS-LEVEL SPHERICAL MECHANISM DIAGNOSTICS & PUBLICATION VISUALIZATION
+# =============================================================================
 
-    Isolates the three geometric & probabilistic mechanisms on real test queries without any
-    post-hoc target forcing, hemisphere folding, or double-projection artifacts:
-      - Panel (a) [Base Score — Norm & Single-Direction Decomposition]:
-          Evaluates the EXACT base decoder vector `eta_0(s, r, t)` against both the raw unnormalized
-          table `E_raw` (testing counterfactual raw-norm bias vs. unit-sphere normalization `E_hat(t)`
-          on the identical query direction `eta_0`) and plots the spotlight cone strictly along the
-          LEARNED base direction `mu_0 = eta_0 / ||eta_0||_2` (never centered on an impostor or target!).
-      - Panel (b) [Equatorial Transport — Direct Forward-Hook Polar Suppression]:
-          Captures the EXACT pre-transport (`x_src_pre_transport`) and post-transport (`msg_post_transport`)
-          tensors directly from `RGCNConv.forward` during the model's forward pass (isolating the single
-          operator `Pi_{u_hat_r(t)}^perp` on identical inputs, with zero extra transformations in plotting).
-      - Panel (c) [Multi-Facet Spherical vMF Mixture — Learned Facet Directions & Exact Density Contours]:
-          Plots the top-ranked learned vMF mixture facets sorted strictly by posterior mixture weight
-          `alpha_{q, j}`, pointing strictly along the learned facet mean directions `mu_{q, j}` with
-          exact relative-density half-angle contours `theta_rho(kappa) = arccos(1 + ln(rho) / (kappa * sqrt(d)))`
-          on `S_d` (or `1 + ln(rho) / kappa_unit` on unit `S^{d-1}`), under a linear orthogonal 3D projection.
+def safe_concat_float(arrays: list[np.ndarray]) -> np.ndarray:
+    """Safely concatenate 1D numpy arrays without raising ValueError on empty lists."""
+    non_empty = [np.asarray(a, dtype=np.float64).reshape(-1) for a in arrays if np.asarray(a).size > 0]
+    if not non_empty:
+        return np.empty(0, dtype=np.float64)
+    return np.concatenate(non_empty, axis=0)
+
+
+def safe_concat_int(arrays: list[np.ndarray]) -> np.ndarray:
+    """Safely concatenate 1D integer numpy arrays without raising ValueError on empty lists."""
+    non_empty = [np.asarray(a, dtype=np.int64).reshape(-1) for a in arrays if np.asarray(a).size > 0]
+    if not non_empty:
+        return np.empty(0, dtype=np.int64)
+    return np.concatenate(non_empty, axis=0)
+
+
+def safe_quantile_summary(arr: np.ndarray) -> dict[str, float]:
+    """Compute finite median, IQR (Q25, Q75), and mean; return NaN explicitly when empty."""
+    clean = arr[np.isfinite(arr)] if arr.size > 0 else np.empty(0, dtype=np.float64)
+    if clean.size == 0:
+        return {
+            "count": 0,
+            "mean": float("nan"),
+            "median": float("nan"),
+            "q25": float("nan"),
+            "q75": float("nan"),
+            "iqr": float("nan"),
+        }
+    q25, med, q75 = np.percentile(clean, [25.0, 50.0, 75.0])
+    return {
+        "count": int(clean.size),
+        "mean": float(np.mean(clean)),
+        "median": float(med),
+        "q25": float(q25),
+        "q75": float(q75),
+        "iqr": float(q75 - q25),
+    }
+
+
+def compute_vmf_half_peak_angle_deg(kappa_unit: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Exact vMF half-peak contour angle theta_50% on unit S^{d-1} where p(theta)/p(0) = 0.5.
+
+    Under unit-vector density p(x | mu, kappa_unit) propto exp(kappa_unit * <mu_unit, x_unit>),
+        p(theta) / p(0) = exp(kappa_unit * (cos(theta) - 1)) = 0.5
+        <=> cos(theta_50%) = 1 - ln(2) / kappa_unit.
+    Exists on S^{d-1} iff kappa_unit >= ln(2) / 2 (~0.3466); undefined entries are NaN (zero clipping).
+    """
+    kap = np.asarray(kappa_unit, dtype=np.float64)
+    ln2 = math.log(2.0)
+    exists = np.isfinite(kap) & (kap >= 0.5 * ln2)
+    out = np.full_like(kap, np.nan, dtype=np.float64)
+    if np.any(exists):
+        cos_th = np.clip(1.0 - ln2 / kap[exists], -1.0, 1.0)
+        out[exists] = np.degrees(np.arccos(cos_th))
+    return out, exists
+
+
+def compute_filtered_score_margins(
+    scores: torch.Tensor,
+    targets: torch.Tensor,
+    filter_answers: Optional[list[set[int]]],
+    strict: bool = True,
+) -> torch.Tensor:
+    """Compute exact filtered score margin M(q) = s(q, o*) - max_{o^- in N_q} s(q, o^-)."""
+    if scores.size(0) == 0:
+        return scores.new_empty(0, dtype=torch.float32)
+    f_scores = mask_filtered_scores(scores.float(), targets, filter_answers, strict=strict)
+    true_s = f_scores.gather(1, targets.unsqueeze(1)).squeeze(1)
+    neg_scores = f_scores.clone()
+    neg_scores.scatter_(1, targets.unsqueeze(1), float("-inf"))
+    hardest_neg_s = neg_scores.max(dim=1).values
+    has_neg = torch.isfinite(hardest_neg_s)
+    return torch.where(has_neg, true_s - hardest_neg_s, torch.full_like(true_s, float("nan")))
+
+
+def verify_temporal_causality(
+    history_graphs: list,
+    global_history: Optional[list],
+    history_times: Optional[list],
+    global_history_times: Optional[list],
+    target_time: Any,
+    facet_bundle: Optional[dict[str, Any]],
+) -> dict[str, bool]:
+    """Audit strict forecasting causality on a prepared batch."""
+    t_val = int(target_time.item()) if torch.is_tensor(target_time) else int(target_time)
+    loc_ts = [int(t.item()) if torch.is_tensor(t) else int(t) for t in (history_times or [])]
+    glb_ts = [int(t.item()) if torch.is_tensor(t) else int(t) for t in (global_history_times or [])]
+
+    pair_level_only = True
+    if facet_bundle is not None and "active_pairs" in facet_bundle and "precomputed_eta_comp" in facet_bundle:
+        eta_c = facet_bundle["precomputed_eta_comp"]
+        act_p = facet_bundle["active_pairs"]
+        if eta_c is not None and act_p.numel() > 0:
+            pair_level_only = bool(int(act_p.max().item()) < int(eta_c.size(0)))
+
+    return {
+        "local_history_strictly_before_target": all(t < t_val for t in loc_ts),
+        "global_history_strictly_before_target": all(t < t_val for t in glb_ts),
+        "local_len_matches_graphs": len(loc_ts) == len(history_graphs),
+        "global_len_matches_graphs": (global_history is None) or (len(glb_ts) == len(global_history)),
+        "facet_bundle_indexed_by_pair_only": pair_level_only,
+    }
+
+
+def prepare_posterior_component_terms(
+    base_pair_scores: torch.Tensor,
+    e_hat_candidates: torch.Tensor,
+    facet_bundle: Optional[dict[str, Any]],
+) -> dict[str, Any]:
+    """Prepare per-component discrete categorical log-posterior parameters matching `ConvTransE.forward_facets`."""
+    device = base_pair_scores.device
+    d = e_hat_candidates.size(-1)
+    inv_d = 1.0 / float(d)
+
+    if facet_bundle is None or len(facet_bundle.get("eff_list", [])) == 0:
+        return {"has_active": False, "active_pairs": torch.empty(0, device=device, dtype=torch.long)}
+
+    act_pairs = facet_bundle["active_pairs"]
+    if act_pairs.numel() == 0:
+        return {"has_active": False, "active_pairs": act_pairs}
+
+    comp_log_alpha = facet_bundle["comp_log_alpha"].float()
+    facet_eta = facet_bundle["facet_eta"].float()
+    facet_log_alpha = facet_bundle["facet_log_alpha"].float()
+    facet_valid = facet_bundle["facet_valid"].bool()
+    facet_kappa_2d = facet_bundle.get("facet_kappa")
+    if facet_kappa_2d is None:
+        facet_kappa_2d = facet_bundle["pair_kappa"][:, None].expand_as(facet_log_alpha)
+    facet_kappa_2d = facet_kappa_2d.float()
+
+    native_log_z = facet_bundle.get("log_z_facet")
+    if native_log_z is not None:
+        log_z_facet = native_log_z.float()
+    else:
+        n_act, b_max, dim_d = facet_eta.shape
+        raw_all = torch.mm(facet_eta.reshape(-1, dim_d), e_hat_candidates.float().T).view(
+            n_act, b_max, -1
+        ) * inv_d
+        log_z_facet = torch.logsumexp(raw_all, dim=-1)
+
+    return {
+        "has_active": True,
+        "active_pairs": act_pairs,
+        "comp_log_alpha": comp_log_alpha,
+        "facet_eta": facet_eta,
+        "facet_log_alpha": facet_log_alpha,
+        "facet_valid": facet_valid,
+        "facet_kappa_2d": facet_kappa_2d,
+        "log_z_facet": log_z_facet,
+        "log_p_comp": F.log_softmax(base_pair_scores.float(), dim=-1),
+    }
+
+
+def choose_clear_corner(
+    x_norm_curves: list[np.ndarray],
+    y_norm_curves: list[np.ndarray],
+    candidates: tuple[str, ...] = ("lower right", "upper left", "upper right", "lower left"),
+) -> str:
+    """Select the legend/annotation corner in normalized [0, 1]^2 axes coordinates with maximum clearance from plotted curves."""
+    boxes = {
+        "lower right": (0.42, 0.98, 0.02, 0.44),
+        "upper left": (0.02, 0.58, 0.56, 0.98),
+        "upper right": (0.42, 0.98, 0.56, 0.98),
+        "lower left": (0.02, 0.58, 0.02, 0.44),
+    }
+    xs_all = [np.asarray(x, dtype=np.float64).reshape(-1) for x in x_norm_curves if np.asarray(x).size > 0]
+    ys_all = [np.asarray(y, dtype=np.float64).reshape(-1) for y in y_norm_curves if np.asarray(y).size > 0]
+    if not xs_all or not ys_all:
+        return candidates[0]
+    pts_x = np.concatenate(xs_all)
+    pts_y = np.concatenate(ys_all)
+    valid = np.isfinite(pts_x) & np.isfinite(pts_y)
+    if not np.any(valid):
+        return candidates[0]
+    pts_x, pts_y = pts_x[valid], pts_y[valid]
+
+    best_loc = candidates[0]
+    best_score = (-1e9, -1e9)
+    for loc in candidates:
+        x0, x1, y0, y1 = boxes[loc]
+        dx = np.maximum(np.maximum(x0 - pts_x, 0.0), pts_x - x1)
+        dy = np.maximum(np.maximum(y0 - pts_y, 0.0), pts_y - y1)
+        dist = np.hypot(dx, dy)
+        inside_frac = float(np.mean((dx == 0.0) & (dy == 0.0)))
+        min_dist = float(np.min(dist))
+        mean_dist = float(np.mean(np.minimum(dist, 0.35)))
+        # Maximize (-inside_frac, min_dist + 0.5 * mean_dist)
+        score = (-inside_frac, min_dist + 0.5 * mean_dist)
+        if score > best_score:
+            best_score = score
+            best_loc = loc
+    return best_loc
+
+
+@contextlib.contextmanager
+def scienceplots_style_context(theme: str = "light", use_tex: bool = False):
+    """Activate `SciencePlots` ('science' + 'no-latex' by default) with STIX academic serif typography.
+
+    Uses the installed `scienceplots` package directly when present; if `scienceplots` is not yet
+    installed in the current environment, applies the exact equivalent `SciencePlots` rcParams
+    (4-sided 0.6pt spines, inward major/minor ticks, Type-42 vector fonts, STIX serif/math) so
+    rendering is deterministic and crash-free across local and remote GPU environments.
+    """
+    has_sp = False
+    try:
+        import scienceplots  # noqa: F401
+        has_sp = "science" in plt.style.available
+    except ImportError:
+        has_sp = False
+
+    is_dark = theme == "dark"
+    fg = "#E6EDF3" if is_dark else "#111111"
+    bg = "#0E1117" if is_dark else "#FFFFFF"
+    panel_bg = "#141923" if is_dark else "#FFFFFF"
+    spine_col = "#8B949E" if is_dark else "#111111"
+
+    rc_overrides = {
+        "figure.facecolor": bg,
+        "axes.facecolor": panel_bg,
+        "savefig.facecolor": bg,
+        "savefig.bbox": "tight",
+        "savefig.pad_inches": 0.03,
+        "figure.dpi": 180,
+        "font.family": "serif",
+        "font.serif": [
+            "STIX Two Text",
+            "Times New Roman",
+            "Times",
+            "STIXGeneral",
+            "CMU Serif",
+            "DejaVu Serif",
+        ],
+        "mathtext.fontset": "stix",
+        "text.usetex": bool(use_tex),
+        "text.color": fg,
+        "axes.labelcolor": fg,
+        "axes.edgecolor": spine_col,
+        "axes.linewidth": 0.6,
+        "axes.labelsize": 7.8,
+        "axes.titlesize": 8.1,
+        "xtick.color": fg,
+        "ytick.color": fg,
+        "xtick.labelsize": 6.8,
+        "ytick.labelsize": 6.8,
+        "xtick.direction": "in",
+        "ytick.direction": "in",
+        "xtick.top": True,
+        "ytick.right": True,
+        "xtick.major.size": 2.8,
+        "ytick.major.size": 2.8,
+        "xtick.major.width": 0.55,
+        "ytick.major.width": 0.55,
+        "xtick.minor.visible": True,
+        "ytick.minor.visible": True,
+        "xtick.minor.size": 1.5,
+        "ytick.minor.size": 1.5,
+        "xtick.minor.width": 0.45,
+        "ytick.minor.width": 0.45,
+        "lines.linewidth": 1.1,
+        "legend.frameon": False,
+        "legend.fontsize": 6.3,
+        "legend.handlelength": 1.45,
+        "legend.handletextpad": 0.4,
+        "legend.labelspacing": 0.22,
+        "pdf.fonttype": 42,
+        "ps.fonttype": 42,
+    }
+
+    if has_sp:
+        styles = ["science"] if use_tex else ["science", "no-latex"]
+        with plt.style.context(styles), mpl.rc_context(rc_overrides):
+            yield True
+    else:
+        with mpl.rc_context(rc_overrides):
+            yield False
+
+
+@torch.no_grad()
+def plot_spherical_mechanism_diagnostics(
+    trainer: Any,
+    dataset: Any,
+    data_loader: Any,
+    ent_answers: dict,
+    *,
+    theme: str = "light",
+    layout: str = "polar",  # "polar" (1x3 circular empirical plots) or "cartesian" (1x3 CDF/density plots)
+    include_schematic: bool = False,
+    figsize: Optional[tuple[float, float]] = None,
+    use_tex: bool = False,
+    suptitle: Optional[str] = None,
+    rgcn_layers: str = "rgcn1",
+    norm_eps: float = 1e-6,
+    orthogonality_tol: float = 1e-4,
+    posterior_recon_tol: float = 1e-3,
+    max_batches: Optional[int] = None,
+    dpi: int = 600,
+    save_path: Optional[str] = "spherical_mechanism_diagnostics.png",
+    export_svg: bool = False,
+    diagnostics_npz_path: Optional[str] = None,
+    show: bool = True,
+) -> dict[str, Any]:
+    """
+    Camera-ready `SciencePlots` empirical diagnostics figure for RELATE's Analysis section.
+
+    Default (`layout="polar"`, `include_schematic=False`, 1x3 circular empirical plots):
+      - `(a)` Polar Angle-Norm Distribution (`0°-180°`): Empirical `(angle to base mu_0, ||e||/med)`
+        for ground-truth targets vs. raw-norm Top-1 impostors relative to the normalized sphere `R = 1`.
+      - `(b)` Polar Equatorial Latitude Rose (`-90°..+90°`): Equal-area empirical rose (`r = sqrt(p)`)
+        of captured `RGCNConv` message latitudes before vs. after equatorial projection `Pi_{u_r}^perp`.
+      - `(c)` Polar Target Alignment Rose (`0°-180°`): Equal-area empirical rose (`r = sqrt(p)`) of
+        paired geodesic angles to ground truth `o*` on `facet_active` queries (`Base mu_0`, `Top-alpha`, `Oracle`).
+
+    Pass `layout="cartesian"` for standard 1x3 CDF/density axes, or `include_schematic=True` for a 2x3 figure.
+    """
+    if theme not in {"light", "dark"}:
+        raise ValueError(f"Unsupported theme={theme!r}; expected 'light' or 'dark'.")
+    if layout not in {"polar", "cartesian"}:
+        raise ValueError(f"Unsupported layout={layout!r}; expected 'polar' or 'cartesian'.")
+    if rgcn_layers not in {"rgcn1", "all"}:
+        raise ValueError(f"Unsupported rgcn_layers={rgcn_layers!r}; expected 'rgcn1' or 'all'.")
+
+    model = trainer.model
+    if getattr(model, "inductive_composer", None) is None:
+        raise RuntimeError(
+            "plot_spherical_mechanism_diagnostics requires `model.inductive_composer` "
+            "(use_inductive_repr=True) so spherical base and vMF posterior scores are distinct."
+        )
+
+    was_training = bool(model.training)
+    local_ext = model.evolution.evolution_blocks.local_extractor
+    rgcn_modules: list[tuple[str, torch.nn.Module]] = [("rgcn1", local_ext.rgcn1)]
+    if rgcn_layers == "all" and hasattr(local_ext, "rgcn"):
+        rgcn_modules = [("rgcn", local_ext.rgcn), ("rgcn1", local_ext.rgcn1)]
+    prev_capture_flags = {
+        name: bool(getattr(mod, "capture_transport_trace", False))
+        for name, mod in rgcn_modules
+    }
+
+    reg_eval = HistoricalRegimeEvaluator(dataset=dataset)
+    d = int(model.embedding_dim)
+    sqrt_d = math.sqrt(float(d))
+    inv_sqrt_d = 1.0 / sqrt_d
+    num_entities = int(model.num_nodes)
+
+    expected_batches: Optional[int] = None
+    try:
+        expected_batches = len(data_loader)
+    except TypeError:
+        expected_batches = None
+
+    expected_queries: Optional[int] = None
+    if hasattr(dataset, "target_indices") and hasattr(dataset, "msg_graph"):
+        try:
+            expected_queries = int(
+                sum(len(dataset.msg_graph.get_quadruples_at(idx)) for idx in dataset.target_indices)
+            )
+        except Exception:
+            expected_queries = None
+
+    raw_ent_norms = model.ent_embedding.detach().float().norm(dim=-1)
+    if not torch.isfinite(raw_ent_norms).all():
+        raise FloatingPointError("Non-finite values detected in `model.ent_embedding`.")
+    median_ent_norm = float(raw_ent_norms.median().clamp_min(norm_eps).item())
+    raw_radius_ratio_sd = (raw_ent_norms / sqrt_d).detach()
+    norm_ratio_median_cpu = (raw_ent_norms / median_ent_norm).cpu().numpy()
+    norm_ratio_sd_cpu = raw_radius_ratio_sd.cpu().numpy()
+
+    supports_native_trace = all(hasattr(mod, "capture_transport_trace") for _, mod in rgcn_modules)
+    transport_capture_mode = "native_rgcn_trace" if supports_native_trace else "unavailable"
+
+    total_msg_instances = 0
+    valid_msg_instances = 0
+    zero_norm_msg_excluded = 0
+    zero_pole_msg_excluded = 0
+    sum_abs_cos_pre = 0.0
+    sum_abs_cos_post = 0.0
+    max_abs_cos_pre = 0.0
+    max_abs_cos_post = 0.0
+    sum_lat_pre_deg = 0.0
+    sum_lat_post_deg = 0.0
+    sum_sq_lat_pre_deg = 0.0
+    sum_sq_lat_post_deg = 0.0
+    max_abs_lat_pre_deg = 0.0
+    max_abs_lat_post_deg = 0.0
+    within_tol_post_count = 0
+    max_pole_norm_sd_err = 0.0
+
+    abs_cos_pre_samples: list[np.ndarray] = []
+    abs_cos_post_samples: list[np.ndarray] = []
+    # Full mathematical support [-90.0, 90.0] deg for equatorial latitude = arcsin(z) (zero clipping!)
+    lat_hist_bins = np.linspace(-90.0, 90.0, 37)  # 5-deg bins for crisp polar rose & density plots
+    hist_lat_pre_counts = np.zeros(len(lat_hist_bins) - 1, dtype=np.int64)
+    hist_lat_post_counts = np.zeros(len(lat_hist_bins) - 1, dtype=np.int64)
+    rng_sample = np.random.default_rng(2026)
+
+    def _make_rgcn_post_hook(_layer_name: str):
+        def _post_hook(mod, _inp, _out):
+            nonlocal total_msg_instances, valid_msg_instances, zero_norm_msg_excluded, zero_pole_msg_excluded
+            nonlocal sum_abs_cos_pre, sum_abs_cos_post, max_abs_cos_pre, max_abs_cos_post
+            nonlocal sum_lat_pre_deg, sum_lat_post_deg, sum_sq_lat_pre_deg, sum_sq_lat_post_deg
+            nonlocal max_abs_lat_pre_deg, max_abs_lat_post_deg, within_tol_post_count, max_pole_norm_sd_err
+
+            tr = getattr(mod, "last_transport_trace", None)
+            if tr is None:
+                return
+            et = tr["edge_type"]
+            if et.numel() == 0:
+                return
+
+            x_pre = tr["x_src_pre_transport"].detach().float()
+            m_post = tr["msg_post_transport"].detach().float()
+            u_pole = tr["u_pole"].detach().float()
+            poles_e = u_pole[et]
+
+            pole_sd_err = float((u_pole.norm(dim=-1) / sqrt_d - 1.0).abs().max().item())
+            max_pole_norm_sd_err = max(max_pole_norm_sd_err, pole_sd_err)
+
+            total_msg_instances += int(et.numel())
+            norm_pre = x_pre.norm(dim=-1)
+            norm_post = m_post.norm(dim=-1)
+            norm_pole = poles_e.norm(dim=-1)
+
+            valid_pole = norm_pole > norm_eps
+            valid_msg = (norm_pre > norm_eps) & (norm_post > norm_eps)
+            valid_all = valid_pole & valid_msg
+
+            zero_pole_msg_excluded += int((~valid_pole).sum().item())
+            zero_norm_msg_excluded += int((valid_pole & (~valid_msg)).sum().item())
+            if not bool(valid_all.any().item()):
+                return
+
+            xp = x_pre[valid_all]
+            mp = m_post[valid_all]
+            up = poles_e[valid_all]
+            z_pre = ((xp * up).sum(dim=-1) / (norm_pre[valid_all] * norm_pole[valid_all])).clamp(-1.0, 1.0)
+            z_post = ((mp * up).sum(dim=-1) / (norm_post[valid_all] * norm_pole[valid_all])).clamp(-1.0, 1.0)
+
+            lat_pre = torch.rad2deg(torch.asin(z_pre)).cpu().numpy().astype(np.float64)
+            lat_post = torch.rad2deg(torch.asin(z_post)).cpu().numpy().astype(np.float64)
+            az_pre = z_pre.abs().cpu().numpy().astype(np.float64)
+            az_post = z_post.abs().cpu().numpy().astype(np.float64)
+
+            n_v = int(az_pre.size)
+            valid_msg_instances += n_v
+            sum_abs_cos_pre += float(np.sum(az_pre))
+            sum_abs_cos_post += float(np.sum(az_post))
+            max_abs_cos_pre = max(max_abs_cos_pre, float(np.max(az_pre)))
+            max_abs_cos_post = max(max_abs_cos_post, float(np.max(az_post)))
+
+            sum_lat_pre_deg += float(np.sum(lat_pre))
+            sum_lat_post_deg += float(np.sum(lat_post))
+            sum_sq_lat_pre_deg += float(np.sum(lat_pre * lat_pre))
+            sum_sq_lat_post_deg += float(np.sum(lat_post * lat_post))
+            max_abs_lat_pre_deg = max(max_abs_lat_pre_deg, float(np.max(np.abs(lat_pre))))
+            max_abs_lat_post_deg = max(max_abs_lat_post_deg, float(np.max(np.abs(lat_post))))
+            within_tol_post_count += int(np.sum(az_post <= orthogonality_tol))
+
+            c_pre, _ = np.histogram(lat_pre, bins=lat_hist_bins)
+            c_post, _ = np.histogram(lat_post, bins=lat_hist_bins)
+            hist_lat_pre_counts[:] += c_pre
+            hist_lat_post_counts[:] += c_post
+
+            if len(abs_cos_pre_samples) < 512:
+                if n_v <= 256:
+                    abs_cos_pre_samples.append(az_pre)
+                    abs_cos_post_samples.append(az_post)
+                else:
+                    pick = rng_sample.choice(n_v, size=256, replace=False)
+                    abs_cos_pre_samples.append(az_pre[pick])
+                    abs_cos_post_samples.append(az_post[pick])
+
+        return _post_hook
+
+    num_seen_batches = 0
+    num_processed_batches = 0
+    num_skipped_batches = 0
+    num_seen_queries = 0
+    num_evaluated_queries = 0
+    num_skipped_queries = 0
+
+    ranks_raw_reweighted_list: list[np.ndarray] = []
+    ranks_sphere_base_list: list[np.ndarray] = []
+    ranks_vmf_post_list: list[np.ndarray] = []
+    margins_base_list: list[np.ndarray] = []
+    margins_post_list: list[np.ndarray] = []
+
+    target_norm_med_all_list: list[np.ndarray] = []
+    impostor_norm_med_all_list: list[np.ndarray] = []
+    target_norm_sd_all_list: list[np.ndarray] = []
+    impostor_norm_sd_all_list: list[np.ndarray] = []
+    ang_base_all_list: list[np.ndarray] = []
+    ang_impostor_all_list: list[np.ndarray] = []
+    half_peak_base_all_list: list[np.ndarray] = []
+    beta_q_all_list: list[np.ndarray] = []
+
+    target_norm_med_dist_list: list[np.ndarray] = []
+    impostor_norm_med_dist_list: list[np.ndarray] = []
+    ang_target_dist_list: list[np.ndarray] = []
+    ang_impostor_dist_list: list[np.ndarray] = []
+    reversal_verified_dist_list: list[np.ndarray] = []
+
+    has_valid_facet_all_list: list[np.ndarray] = []
+    gt_in_facet_pool_all_list: list[np.ndarray] = []
+    ang_nearest_facet_active_list: list[np.ndarray] = []
+    ang_top_prior_facet_active_list: list[np.ndarray] = []
+    ang_top_post_facet_active_list: list[np.ndarray] = []
+    half_peak_nearest_active_list: list[np.ndarray] = []
+
+    prior_facet_mass_all_list: list[np.ndarray] = []
+    vmf_resp_all_list: list[np.ndarray] = []
+    tier_weights_all_list: list[np.ndarray] = []
+    prior_tier_weights_all_list: list[np.ndarray] = []
+    regimes_all_list: list[str] = []
+
+    top_facet_rbar_samples: list[np.ndarray] = []
+    tail_facet_rbar_samples: list[np.ndarray] = []
+    top_facet_kap_unit_samples: list[np.ndarray] = []
+    tail_facet_kap_unit_samples: list[np.ndarray] = []
+    total_top_facets_seen = 0
+    total_tail_facets_seen = 0
+
+    max_posterior_recon_err = 0.0
+    max_candidate_norm_sd_err = 0.0
+    causality_violations = 0
+
+    hooks = []
+    model.eval()
+    try:
+        if supports_native_trace:
+            for lname, mod in rgcn_modules:
+                mod.capture_transport_trace = True
+                hooks.append(mod.register_forward_hook(_make_rgcn_post_hook(lname)))
+
+        raw_iter = islice(data_loader, max_batches) if max_batches is not None else data_loader
+        iterator = tqdm(raw_iter, desc="Spherical mechanism diagnostics", leave=False, file=sys.stdout)
+        for batch in iterator:
+            num_seen_batches += 1
+            (
+                history_graphs,
+                target_quads,
+                _history_triples,
+                history_times,
+                target_time,
+                global_history,
+                global_history_times,
+            ) = trainer._prepare_batch(batch)
+
+            bsz_q = int(target_quads.size(0))
+            num_seen_queries += bsz_q
+            if bsz_q == 0:
+                num_skipped_batches += 1
+                continue
+
+            model(
+                history_graphs=history_graphs,
+                target_quads=target_quads,
+                history_times=history_times,
+                target_time=target_time,
+                global_history=global_history,
+                global_history_times=global_history_times,
+                _return_pair_only=True,
+                _capture_qualitative=True,
+            )
+            aux = model.last_auxiliary
+            if aux is None or "pair_ent_score" not in aux:
+                raise RuntimeError(
+                    f"Batch {num_seen_batches - 1}: Missing `pair_ent_score` in `model.last_auxiliary`."
+                )
+
+            post_pair = aux["pair_ent_score"]
+            q2p = aux["q_to_pair"]
+            bundle = aux.get("_qual_facet_bundle")
+            ent_state = aux.get("_qual_ent_state")
+            q_sub_state = aux.get("_qual_q_sub_state")
+            q_rel_state = aux.get("_qual_q_rel_state")
+
+            if ent_state is None or q_sub_state is None or q_rel_state is None:
+                raise RuntimeError(
+                    "Model forward with `_capture_qualitative=True` did not populate `_qual_ent_state`, "
+                    "`_qual_q_sub_state`, or `_qual_q_rel_state`."
+                )
+
+            # Never fallback posterior score as base score
+            if "comp_pair_ent_score" in aux:
+                base_pair = aux["comp_pair_ent_score"]
+            elif bundle is None or len(bundle.get("eff_list", [])) == 0:
+                eta_tmp = (
+                    bundle.get("precomputed_eta_comp")
+                    if bundle is not None and bundle.get("precomputed_eta_comp") is not None
+                    else model.ent_decoder.encode_pair_representations(q_sub_state, q_rel_state)
+                )
+                base_pair = torch.mm(eta_tmp, ent_state.transpose(1, 0)) * (1.0 / float(d))
+            else:
+                raise RuntimeError(
+                    f"Batch {num_seen_batches - 1}: Active facets exist, but `comp_pair_ent_score` is missing. "
+                    "Refusing to fallback posterior score into base score."
+                )
+
+            num_pairs = int(q_sub_state.size(0))
+            if base_pair.shape != (num_pairs, num_entities) or post_pair.shape != (num_pairs, num_entities):
+                raise RuntimeError(
+                    f"Pair score shape mismatch: base={tuple(base_pair.shape)}, "
+                    f"post={tuple(post_pair.shape)}, expected={(num_pairs, num_entities)}."
+                )
+            if q2p.numel() != bsz_q or int(q2p.max().item()) >= num_pairs or int(q2p.min().item()) < 0:
+                raise RuntimeError("Invalid `q_to_pair` mapping from target_quads to unique (s, r) pairs.")
+
+            causality = verify_temporal_causality(
+                history_graphs, global_history, history_times, global_history_times, target_time, bundle
+            )
+            if not all(causality.values()):
+                causality_violations += 1
+
+            cand_sd_err = float((ent_state.detach().float().norm(dim=-1) / sqrt_d - 1.0).abs().max().item())
+            max_candidate_norm_sd_err = max(max_candidate_norm_sd_err, cand_sd_err)
+
+            num_processed_batches += 1
+            num_evaluated_queries += bsz_q
+
+            targets = target_quads[:, 2].long()
+            flt = RankingEvaluator.lookup_entity_answers(target_quads, ent_answers)
+
+            post_s = post_pair[q2p].float()
+            base_s = base_pair[q2p].float()
+            raw_reweighted_s = base_s * raw_radius_ratio_sd[None, :].to(base_s.dtype)
+
+            if not (torch.isfinite(post_s).all() and torch.isfinite(base_s).all() and torch.isfinite(raw_reweighted_s).all()):
+                raise FloatingPointError(f"Non-finite entity scores encountered in batch {num_seen_batches - 1}.")
+
+            r_post = compute_filtered_ranks(post_s, targets, flt).cpu().numpy().astype(np.float64)
+            r_base = compute_filtered_ranks(base_s, targets, flt).cpu().numpy().astype(np.float64)
+            r_rawn = compute_filtered_ranks(raw_reweighted_s, targets, flt).cpu().numpy().astype(np.float64)
+
+            ranks_vmf_post_list.append(r_post)
+            ranks_sphere_base_list.append(r_base)
+            ranks_raw_reweighted_list.append(r_rawn)
+
+            margins_base_list.append(compute_filtered_score_margins(base_s, targets, flt).cpu().numpy().astype(np.float64))
+            margins_post_list.append(compute_filtered_score_margins(post_s, targets, flt).cpu().numpy().astype(np.float64))
+
+            t_ref = global_history_times if global_history_times else history_times
+            w_start = int(min(t_ref)) if t_ref else int(target_quads[0, 3].item())
+            for s_i, r_i, o_i, t_i in target_quads[:, :4].detach().cpu().tolist():
+                regimes_all_list.append(
+                    reg_eval.classify_query(int(s_i), int(r_i), int(o_i), int(t_i), w_start)["regime"]
+                )
+
+            eta_0_pairs = (
+                bundle.get("precomputed_eta_comp")
+                if bundle is not None and bundle.get("precomputed_eta_comp") is not None
+                else model.ent_decoder.encode_pair_representations(q_sub_state, q_rel_state)
+            ).detach().float()
+
+            e_unit = F.normalize(ent_state.detach().float(), dim=-1)
+            eta_0_q = eta_0_pairs[q2p]
+            eta_0_norm = eta_0_q.norm(dim=-1)
+            beta_0_q = (eta_0_norm * inv_sqrt_d).cpu().numpy().astype(np.float64)
+            beta_q_all_list.append(beta_0_q)
+            hw_base_deg, _ = compute_vmf_half_peak_angle_deg(beta_0_q)
+            half_peak_base_all_list.append(hw_base_deg)
+
+            valid_eta0 = eta_0_norm > norm_eps
+            mu_0_unit = F.normalize(eta_0_q, dim=-1)
+
+            rn_neg = mask_filtered_scores(raw_reweighted_s.clone(), targets, flt, strict=True)
+            rn_neg.scatter_(1, targets.unsqueeze(1), float("-inf"))
+            imp_ids = rn_neg.argmax(dim=-1)
+
+            tgt_cpu = targets.cpu().numpy()
+            imp_cpu = imp_ids.cpu().numpy()
+            tgt_u = e_unit[targets]
+            imp_u = e_unit[imp_ids]
+
+            cos_tgt = (mu_0_unit * tgt_u).sum(dim=-1).clamp(-1.0, 1.0)
+            cos_imp = (mu_0_unit * imp_u).sum(dim=-1).clamp(-1.0, 1.0)
+            ang_tgt_deg = torch.rad2deg(torch.acos(cos_tgt)).cpu().numpy().astype(np.float64)
+            ang_imp_deg = torch.rad2deg(torch.acos(cos_imp)).cpu().numpy().astype(np.float64)
+            ang_tgt_deg[~valid_eta0.cpu().numpy()] = np.nan
+            ang_imp_deg[~valid_eta0.cpu().numpy()] = np.nan
+
+            t_nr_med = norm_ratio_median_cpu[tgt_cpu]
+            i_nr_med = norm_ratio_median_cpu[imp_cpu]
+
+            target_norm_med_all_list.append(t_nr_med)
+            impostor_norm_med_all_list.append(i_nr_med)
+            target_norm_sd_all_list.append(norm_ratio_sd_cpu[tgt_cpu])
+            impostor_norm_sd_all_list.append(norm_ratio_sd_cpu[imp_cpu])
+            ang_base_all_list.append(ang_tgt_deg)
+            ang_impostor_all_list.append(ang_imp_deg)
+
+            distorted_mask = r_rawn > r_base
+            if np.any(distorted_mask):
+                target_norm_med_dist_list.append(t_nr_med[distorted_mask])
+                impostor_norm_med_dist_list.append(i_nr_med[distorted_mask])
+                ang_target_dist_list.append(ang_tgt_deg[distorted_mask])
+                ang_impostor_dist_list.append(ang_imp_deg[distorted_mask])
+
+                raw_true_s = raw_reweighted_s.gather(1, targets.unsqueeze(1)).squeeze(1).cpu().numpy()
+                raw_imp_s = raw_reweighted_s.gather(1, imp_ids.unsqueeze(1)).squeeze(1).cpu().numpy()
+                sph_true_s = base_s.gather(1, targets.unsqueeze(1)).squeeze(1).cpu().numpy()
+                sph_imp_s = base_s.gather(1, imp_ids.unsqueeze(1)).squeeze(1).cpu().numpy()
+                rev_ok = (raw_imp_s[distorted_mask] >= raw_true_s[distorted_mask]) & (
+                    sph_true_s[distorted_mask] > sph_imp_s[distorted_mask]
+                )
+                reversal_verified_dist_list.append(rev_ok.astype(np.float64))
+
+            has_valid_q = np.zeros(bsz_q, dtype=bool)
+            gt_in_pool_q = np.zeros(bsz_q, dtype=bool)
+            prior_f_mass_q = np.zeros(bsz_q, dtype=np.float64)
+            vmf_resp_q = np.zeros(bsz_q, dtype=np.float64)
+            tier_w_q = np.zeros((bsz_q, 5), dtype=np.float64)
+            tier_w_q[:, 0] = 1.0
+            prior_tier_w_q = np.zeros((bsz_q, 5), dtype=np.float64)
+            prior_tier_w_q[:, 0] = 1.0
+
+            if bundle is not None and "facet_dir" in bundle and "facet_ent_id" in bundle and "facet_valid" in bundle:
+                f_val_b = bundle["facet_valid"].bool()
+                if bool(f_val_b.any().item()):
+                    f_eids_b = bundle["facet_ent_id"]
+                    rbar_b = (bundle["facet_dir"].detach().float().norm(dim=-1) * inv_sqrt_d)
+                    kap_u_b = bundle["facet_kappa"].detach().float()
+                    top_m = f_val_b & (f_eids_b >= 0)
+                    tail_m = f_val_b & (f_eids_b < 0)
+                    n_top_b = int(top_m.sum().item())
+                    n_tail_b = int(tail_m.sum().item())
+                    total_top_facets_seen += n_top_b
+                    total_tail_facets_seen += n_tail_b
+                    if n_top_b > 0 and len(top_facet_rbar_samples) < 512:
+                        rb_t = rbar_b[top_m].cpu().numpy().astype(np.float64)
+                        ku_t = kap_u_b[top_m].cpu().numpy().astype(np.float64)
+                        if n_top_b > 512:
+                            pk = rng_sample.choice(n_top_b, size=512, replace=False)
+                            rb_t, ku_t = rb_t[pk], ku_t[pk]
+                        top_facet_rbar_samples.append(rb_t)
+                        top_facet_kap_unit_samples.append(ku_t)
+                    if n_tail_b > 0 and len(tail_facet_rbar_samples) < 512:
+                        rb_tl = rbar_b[tail_m].cpu().numpy().astype(np.float64)
+                        ku_tl = kap_u_b[tail_m].cpu().numpy().astype(np.float64)
+                        if n_tail_b > 512:
+                            pk2 = rng_sample.choice(n_tail_b, size=512, replace=False)
+                            rb_tl, ku_tl = rb_tl[pk2], ku_tl[pk2]
+                        tail_facet_rbar_samples.append(rb_tl)
+                        tail_facet_kap_unit_samples.append(ku_tl)
+
+            comp_info = prepare_posterior_component_terms(
+                base_pair_scores=base_pair,
+                e_hat_candidates=ent_state.detach().float(),
+                facet_bundle=bundle,
+            )
+
+            if comp_info["has_active"]:
+                act_p = comp_info["active_pairs"]
+                p_to_act = torch.full((num_pairs,), -1, device=act_p.device, dtype=torch.long)
+                p_to_act[act_p] = torch.arange(act_p.numel(), device=act_p.device)
+
+                q_act = p_to_act[q2p]
+                in_act = q_act >= 0
+                if bool(in_act.any().item()):
+                    iq = torch.nonzero(in_act, as_tuple=False).squeeze(-1)
+                    ai = q_act[iq]
+
+                    f_valid_sub = comp_info["facet_valid"][ai]
+                    f_norm_sub = comp_info["facet_eta"][ai].norm(dim=-1)
+                    valid_dir_sub = f_valid_sub & (f_norm_sub > norm_eps)
+                    has_any_valid = valid_dir_sub.any(dim=-1)
+                    if bool(has_any_valid.any().item()):
+                        iq_v = iq[has_any_valid]
+                        ai_v = ai[has_any_valid]
+                        iq_v_np = iq_v.cpu().numpy()
+                        has_valid_q[iq_v_np] = True
+
+                        f_eta = comp_info["facet_eta"][ai_v]
+                        f_val = comp_info["facet_valid"][ai_v]
+                        vdir_f = valid_dir_sub[has_any_valid]
+                        f_loga = comp_info["facet_log_alpha"][ai_v]
+                        f_kap2d = comp_info["facet_kappa_2d"][ai_v]
+                        log_zf = comp_info["log_z_facet"][ai_v]
+                        c_loga = comp_info["comp_log_alpha"][ai_v]
+
+                        if bundle is not None and "tier_weights" in bundle:
+                            tw_v = bundle["tier_weights"][ai_v].detach().float().cpu().numpy().astype(np.float64)
+                            tier_w_q[iq_v_np] = tw_v
+                        if bundle is not None and "prior_tier_weights" in bundle:
+                            ptw_v = bundle["prior_tier_weights"][ai_v].detach().float().cpu().numpy().astype(np.float64)
+                            prior_tier_w_q[iq_v_np] = ptw_v
+
+                        if bundle is not None and "facet_ent_id" in bundle:
+                            f_eids = bundle["facet_ent_id"][ai_v]
+                            gt_hit = ((f_eids == targets[iq_v].unsqueeze(1)) & f_val).any(dim=-1)
+                            gt_in_pool_q[iq_v_np] = gt_hit.cpu().numpy()
+
+                        alpha_0 = c_loga.exp().clamp(0.0, 1.0)
+                        prior_f_mass_q[iq_v_np] = (1.0 - alpha_0).cpu().numpy().astype(np.float64)
+
+                        tgt_v = targets[iq_v]
+                        tgt_ehat = ent_state.detach().float()[tgt_v]
+                        log_base_c = comp_info["log_p_comp"][q2p[iq_v], tgt_v] + c_loga
+                        raw_f_tgt = torch.einsum("mbd,md->mb", f_eta, tgt_ehat) * (1.0 / float(d))
+                        log_facets_c = ((raw_f_tgt - log_zf) + f_loga).masked_fill(~f_val, float("-inf"))
+                        log_facets_sum = torch.logsumexp(log_facets_c, dim=1)
+                        log_tot_recon = torch.logaddexp(log_base_c, log_facets_sum)
+
+                        actual_post_tgt = post_s[iq_v, tgt_v]
+                        recon_err = float((log_tot_recon - actual_post_tgt).abs().max().item())
+                        max_posterior_recon_err = max(max_posterior_recon_err, recon_err)
+
+                        resp_vmf = torch.exp(log_facets_sum - log_tot_recon).clamp(0.0, 1.0)
+                        vmf_resp_q[iq_v_np] = resp_vmf.cpu().numpy().astype(np.float64)
+
+                        f_mu = F.normalize(f_eta, dim=-1)
+                        cos_f_all = torch.einsum("mbd,md->mb", f_mu, tgt_u[iq_v]).clamp(-1.0, 1.0)
+                        ar_d = torch.arange(iq_v.numel(), device=f_eta.device)
+                        kap_unit_f = f_kap2d
+
+                        j_oracle = cos_f_all.masked_fill(~vdir_f, -2.0).argmax(dim=1)
+                        ang_oracle = torch.rad2deg(torch.acos(cos_f_all[ar_d, j_oracle])).cpu().numpy().astype(np.float64)
+                        hw_oracle, _ = compute_vmf_half_peak_angle_deg(
+                            kap_unit_f[ar_d, j_oracle].cpu().numpy().astype(np.float64)
+                        )
+
+                        j_prior = f_loga.masked_fill(~vdir_f, float("-inf")).argmax(dim=1)
+                        ang_prior = torch.rad2deg(torch.acos(cos_f_all[ar_d, j_prior])).cpu().numpy().astype(np.float64)
+
+                        j_post = log_facets_c.masked_fill(~vdir_f, float("-inf")).argmax(dim=1)
+                        ang_post = torch.rad2deg(torch.acos(cos_f_all[ar_d, j_post])).cpu().numpy().astype(np.float64)
+
+                        ang_nearest_facet_active_list.append(ang_oracle)
+                        ang_top_prior_facet_active_list.append(ang_prior)
+                        ang_top_post_facet_active_list.append(ang_post)
+                        half_peak_nearest_active_list.append(hw_oracle)
+
+            has_valid_facet_all_list.append(has_valid_q.astype(np.int64))
+            gt_in_facet_pool_all_list.append(gt_in_pool_q.astype(np.int64))
+            prior_facet_mass_all_list.append(prior_f_mass_q)
+            vmf_resp_all_list.append(vmf_resp_q)
+            tier_weights_all_list.append(tier_w_q)
+            prior_tier_weights_all_list.append(prior_tier_w_q)
+    finally:
+        for h in hooks:
+            h.remove()
+        for lname, mod in rgcn_modules:
+            if hasattr(mod, "capture_transport_trace"):
+                mod.capture_transport_trace = prev_capture_flags[lname]
+            if hasattr(mod, "last_transport_trace"):
+                mod.last_transport_trace = None
+        model.train(was_training)
+
+    if num_evaluated_queries == 0:
+        raise ValueError("No queries were evaluated from `data_loader`.")
+
+    r_rawn = safe_concat_float(ranks_raw_reweighted_list)
+    r_base = safe_concat_float(ranks_sphere_base_list)
+    r_post = safe_concat_float(ranks_vmf_post_list)
+    margins_base = safe_concat_float(margins_base_list)
+    margins_post = safe_concat_float(margins_post_list)
+
+    tgt_nr_med_all = safe_concat_float(target_norm_med_all_list)
+    imp_nr_med_all = safe_concat_float(impostor_norm_med_all_list)
+    tgt_nr_sd_all = safe_concat_float(target_norm_sd_all_list)
+    imp_nr_sd_all = safe_concat_float(impostor_norm_sd_all_list)
+    ang_base_all = safe_concat_float(ang_base_all_list)
+    ang_imp_all = safe_concat_float(ang_impostor_all_list)
+    hw_base_all = safe_concat_float(half_peak_base_all_list)
+
+    tgt_nr_med_dist = safe_concat_float(target_norm_med_dist_list)
+    imp_nr_med_dist = safe_concat_float(impostor_norm_med_dist_list)
+    ang_tgt_dist = safe_concat_float(ang_target_dist_list)
+    ang_imp_dist = safe_concat_float(ang_impostor_dist_list)
+    rev_dist = safe_concat_float(reversal_verified_dist_list)
+
+    has_facet_mask = safe_concat_int(has_valid_facet_all_list).astype(bool)
+    gt_in_pool_mask = safe_concat_int(gt_in_facet_pool_all_list).astype(bool)
+    ang_nearest_active = safe_concat_float(ang_nearest_facet_active_list)
+    ang_top_prior_active = safe_concat_float(ang_top_prior_facet_active_list)
+    ang_top_post_active = safe_concat_float(ang_top_post_facet_active_list)
+    hw_nearest_active = safe_concat_float(half_peak_nearest_active_list)
+
+    prior_facet_mass_all = safe_concat_float(prior_facet_mass_all_list)
+    vmf_resp_all = safe_concat_float(vmf_resp_all_list)
+    tier_weights_all = (
+        np.concatenate(tier_weights_all_list, axis=0)
+        if tier_weights_all_list
+        else np.zeros((0, 5), dtype=np.float64)
+    )
+    prior_tier_weights_all = (
+        np.concatenate(prior_tier_weights_all_list, axis=0)
+        if prior_tier_weights_all_list
+        else np.zeros((0, 5), dtype=np.float64)
+    )
+    top_rbar_arr = safe_concat_float(top_facet_rbar_samples)
+    tail_rbar_arr = safe_concat_float(tail_facet_rbar_samples)
+    top_kap_u_arr = safe_concat_float(top_facet_kap_unit_samples)
+    tail_kap_u_arr = safe_concat_float(tail_facet_kap_unit_samples)
+    beta_q_all = safe_concat_float(beta_q_all_list)
+    regimes_arr = np.asarray(regimes_all_list)
+
+    is_partial = (max_batches is not None) or (
+        expected_batches is not None and num_processed_batches < expected_batches
+    )
+    if expected_queries is not None and expected_queries > 0:
+        eval_coverage = float(num_evaluated_queries) / float(expected_queries)
+    elif expected_batches is not None and expected_batches > 0:
+        eval_coverage = float(num_processed_batches) / float(expected_batches)
+    else:
+        eval_coverage = 1.0 if not is_partial else float("nan")
+
+    full_test_verified = (
+        (not is_partial)
+        and (num_skipped_queries == 0)
+        and (expected_queries is None or num_evaluated_queries == expected_queries)
+    )
+
+    mrr_raw_reweighted = float(np.mean(1.0 / r_rawn))
+    mrr_sphere_base = float(np.mean(1.0 / r_base))
+    mrr_vmf_post = float(np.mean(1.0 / r_post))
+
+    hits1_raw_reweighted = float(np.mean(r_rawn <= 1.0))
+    hits1_sphere_base = float(np.mean(r_base <= 1.0))
+    hits1_vmf_post = float(np.mean(r_post <= 1.0))
+
+    hits10_raw_reweighted = float(np.mean(r_rawn <= 10.0))
+    hits10_sphere_base = float(np.mean(r_base <= 10.0))
+    hits10_vmf_post = float(np.mean(r_post <= 10.0))
+
+    num_norm_distorted = int(np.sum(r_rawn > r_base))
+    norm_distorted_ratio = float(num_norm_distorted) / float(num_evaluated_queries)
+    num_norm_helped_vs_hurt = {
+        "sphere_improved_over_raw_reweighted": int(np.sum(r_base < r_rawn)),
+        "sphere_tied_with_raw_reweighted": int(np.sum(r_base == r_rawn)),
+        "sphere_worse_than_raw_reweighted": int(np.sum(r_base > r_rawn)),
+    }
+
+    norm_summary_all = {
+        "target_norm_over_median": safe_quantile_summary(tgt_nr_med_all),
+        "impostor_norm_over_median": safe_quantile_summary(imp_nr_med_all),
+        "target_norm_over_sqrt_d": safe_quantile_summary(tgt_nr_sd_all),
+        "impostor_norm_over_sqrt_d": safe_quantile_summary(imp_nr_sd_all),
+        "target_angle_to_base_deg": safe_quantile_summary(ang_base_all),
+        "impostor_angle_to_base_deg": safe_quantile_summary(ang_imp_all),
+    }
+    norm_summary_distorted = {
+        "target_norm_over_median": safe_quantile_summary(tgt_nr_med_dist),
+        "impostor_norm_over_median": safe_quantile_summary(imp_nr_med_dist),
+        "target_angle_to_base_deg": safe_quantile_summary(ang_tgt_dist),
+        "impostor_angle_to_base_deg": safe_quantile_summary(ang_imp_dist),
+        "verified_score_reversal_share": float(np.mean(rev_dist)) if rev_dist.size > 0 else float("nan"),
+    }
+
+    if valid_msg_instances > 0:
+        rms_lat_pre_deg = math.sqrt(sum_sq_lat_pre_deg / valid_msg_instances)
+        rms_lat_post_deg = math.sqrt(sum_sq_lat_post_deg / valid_msg_instances)
+        mean_lat_pre_deg = sum_lat_pre_deg / valid_msg_instances
+        mean_lat_post_deg = sum_lat_post_deg / valid_msg_instances
+        std_lat_pre_deg = math.sqrt(max(sum_sq_lat_pre_deg / valid_msg_instances - mean_lat_pre_deg ** 2, 0.0))
+        std_lat_post_deg = math.sqrt(max(sum_sq_lat_post_deg / valid_msg_instances - mean_lat_post_deg ** 2, 0.0))
+        mean_abs_cos_pre = sum_abs_cos_pre / valid_msg_instances
+        mean_abs_cos_post = sum_abs_cos_post / valid_msg_instances
+        pct_within_tol_post = 100.0 * float(within_tol_post_count) / float(valid_msg_instances)
+        med_abs_cos_pre = float(np.median(safe_concat_float(abs_cos_pre_samples))) if abs_cos_pre_samples else float("nan")
+        med_abs_cos_post = float(np.median(safe_concat_float(abs_cos_post_samples))) if abs_cos_post_samples else float("nan")
+    else:
+        rms_lat_pre_deg = rms_lat_post_deg = float("nan")
+        std_lat_pre_deg = std_lat_post_deg = float("nan")
+        mean_abs_cos_pre = mean_abs_cos_post = float("nan")
+        med_abs_cos_pre = med_abs_cos_post = float("nan")
+        pct_within_tol_post = float("nan")
+
+    num_facet_active = int(np.sum(has_facet_mask))
+    num_facet_inactive = int(num_evaluated_queries - num_facet_active)
+    facet_coverage = float(num_facet_active) / float(num_evaluated_queries)
+
+    ang_base_active = ang_base_all[has_facet_mask]
+    if ang_base_active.size != ang_nearest_active.size:
+        raise RuntimeError(
+            f"Paired active population size mismatch: base={ang_base_active.size} vs. facet={ang_nearest_active.size}"
+        )
+
+    gt_in_pool_active = gt_in_pool_mask[has_facet_mask]
+    ang_nearest_non_copy_active = (
+        ang_nearest_active[~gt_in_pool_active] if np.any(~gt_in_pool_active) else np.empty(0, dtype=np.float64)
+    )
+    ang_base_non_copy_active = (
+        ang_base_active[~gt_in_pool_active] if np.any(~gt_in_pool_active) else np.empty(0, dtype=np.float64)
+    )
+
+    posterior_verified = bool(max_posterior_recon_err <= posterior_recon_tol)
+    mean_prior_facet_mass_active = float(np.mean(prior_facet_mass_all[has_facet_mask])) if num_facet_active > 0 else float("nan")
+    mean_prior_facet_mass_all = float(np.mean(prior_facet_mass_all))
+    mean_vmf_resp_active = float(np.mean(vmf_resp_all[has_facet_mask])) if num_facet_active > 0 else float("nan")
+    mean_vmf_resp_all = float(np.mean(vmf_resp_all))
+
+    base_correct = r_base <= 1.0
+    post_correct = r_post <= 1.0
+    num_rescued = int(np.sum((~base_correct) & post_correct))
+    num_preserved = int(np.sum(base_correct & post_correct))
+    num_degraded = int(np.sum(base_correct & (~post_correct)))
+    num_unresolved = int(np.sum((~base_correct) & (~post_correct)))
+    num_base_wrong = int(np.sum(~base_correct))
+    posterior_rescue_rate = float(num_rescued) / float(num_base_wrong) if num_base_wrong > 0 else float("nan")
+
+    regime_order = ("repeat_in_window", "repeat_out_window", "cross_relation", "new_tail", "unseen_pair")
+    regime_statistics: dict[str, dict[str, Any]] = {}
+    present_regime_mrr_base: list[float] = []
+    present_regime_mrr_post: list[float] = []
+
+    idx_active_lookup = np.full(num_evaluated_queries, -1, dtype=np.int64)
+    idx_active_lookup[np.flatnonzero(has_facet_mask)] = np.arange(num_facet_active, dtype=np.int64)
+
+    for reg in regime_order:
+        m_reg = regimes_arr == reg
+        n_reg = int(np.sum(m_reg))
+        if n_reg == 0:
+            regime_statistics[reg] = {"count": 0, "share": 0.0, "available": False}
+            continue
+
+        rb_r = r_base[m_reg]
+        rp_r = r_post[m_reg]
+        rr_r = r_rawn[m_reg]
+        mrr_b_r = float(np.mean(1.0 / rb_r))
+        mrr_p_r = float(np.mean(1.0 / rp_r))
+        se_mrr_p_r = float(np.std(1.0 / rp_r, ddof=1) / math.sqrt(n_reg)) if n_reg > 1 else float("nan")
+
+        present_regime_mrr_base.append(mrr_b_r)
+        present_regime_mrr_post.append(mrr_p_r)
+
+        act_in_reg = m_reg & has_facet_mask
+        n_act_reg = int(np.sum(act_in_reg))
+        act_local_ids = idx_active_lookup[act_in_reg]
+
+        fin_base_act = ang_base_all[act_in_reg]
+        fin_base_act = fin_base_act[np.isfinite(fin_base_act)]
+        med_base_act_reg = float(np.median(fin_base_act)) if fin_base_act.size > 0 else float("nan")
+        med_near_act_reg = float(np.median(ang_nearest_active[act_local_ids])) if n_act_reg > 0 else float("nan")
+        med_prior_act_reg = float(np.median(ang_top_prior_active[act_local_ids])) if n_act_reg > 0 else float("nan")
+
+        regime_statistics[reg] = {
+            "count": n_reg,
+            "share": float(n_reg) / float(num_evaluated_queries),
+            "available": True,
+            "small_sample_warning": bool(n_reg < 50),
+            "mrr_raw_reweighted": float(np.mean(1.0 / rr_r)),
+            "mrr_sphere_base": mrr_b_r,
+            "mrr_vmf_post": mrr_p_r,
+            "mrr_vmf_post_se": se_mrr_p_r,
+            "mrr_gain_post_minus_base": mrr_p_r - mrr_b_r,
+            "hits1_sphere_base": float(np.mean(rb_r <= 1.0)),
+            "hits1_vmf_post": float(np.mean(rp_r <= 1.0)),
+            "candidate_recall_in_facets": float(np.mean(gt_in_pool_mask[m_reg])),
+            "facet_coverage": float(n_act_reg) / float(n_reg),
+            "mean_vmf_responsibility_all": float(np.mean(vmf_resp_all[m_reg])),
+            "mean_vmf_responsibility_active": float(np.mean(vmf_resp_all[act_in_reg])) if n_act_reg > 0 else float("nan"),
+            "mean_tier_weights": [float(x) for x in np.mean(tier_weights_all[m_reg], axis=0).tolist()],
+            "mean_prior_tier_weights": [float(x) for x in np.mean(prior_tier_weights_all[m_reg], axis=0).tolist()],
+            "median_rank_improvement_base_minus_post": float(np.median(rb_r - rp_r)),
+            "paired_median_base_angle_active_deg": med_base_act_reg,
+            "paired_median_nearest_facet_angle_active_deg": med_near_act_reg,
+            "paired_median_top_prior_facet_angle_active_deg": med_prior_act_reg,
+        }
+
+    macro_mrr_base = float(np.mean(present_regime_mrr_base)) if present_regime_mrr_base else float("nan")
+    macro_mrr_post = float(np.mean(present_regime_mrr_post)) if present_regime_mrr_post else float("nan")
+
+    if diagnostics_npz_path is not None:
+        npz_p = Path(diagnostics_npz_path)
+        npz_p.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(
+            str(npz_p),
+            ranks_raw_reweighted=r_rawn,
+            ranks_sphere_base=r_base,
+            ranks_vmf_post=r_post,
+            margins_base=margins_base,
+            margins_post=margins_post,
+            ang_base_all_deg=ang_base_all,
+            has_valid_facet=has_facet_mask,
+            gt_in_facet_pool=gt_in_pool_mask,
+            ang_nearest_facet_active_deg=ang_nearest_active,
+            ang_top_prior_facet_active_deg=ang_top_prior_active,
+            prior_facet_mass_all=prior_facet_mass_all,
+            vmf_responsibility_all=vmf_resp_all,
+            regimes=regimes_arr,
+        )
+
+    # =========================================================================
+    # PUBLICATION-GRADE `SCIENCEPLOTS` 2x3 RENDERING (ICML / NEURIPS / TPAMI)
+    # =========================================================================
+    is_dark = theme == "dark"
+    # Muted, colorblind-safe SciencePlots + Paul Tol academic palette
+    pal = {
+        "fig_bg": "#0E1117" if is_dark else "#FFFFFF",
+        "panel_bg": "#141923" if is_dark else "#FFFFFF",
+        "fg": "#E6EDF3" if is_dark else "#111111",
+        "muted": "#9CA3AF" if is_dark else "#555555",
+        "subtle": "#6E7681" if is_dark else "#8C959F",
+        "hairline": "#30363D" if is_dark else "#D0D7DE",
+        "blue": "#4DA3FF" if is_dark else "#0C5DA5",      # SciencePlots primary navy/blue
+        "green": "#2ECC71" if is_dark else "#008B45",     # SciencePlots forest emerald
+        "red": "#F06548" if is_dark else "#C0392B",       # Academic vermilion/crimson
+        "purple": "#B388FF" if is_dark else "#6A3D9A",    # Equatorial violet
+        "teal": "#38BDF8" if is_dark else "#009E73",      # Paul Tol bluish-green
+        "star_fill": "#F59E0B" if is_dark else "#E69F00", # Okabe-Ito gold
+        "star_edge": "#0E1117" if is_dark else "#1F2937",
+        "query": "#D0D7DE" if is_dark else "#222222",
+    }
+
+    # Strict paired finite active population for Panel (c)/(f) angular comparisons
+    paired_act_valid = (
+        np.isfinite(ang_base_active)
+        & np.isfinite(ang_top_prior_active)
+        & np.isfinite(ang_nearest_active)
+    )
+    ang_base_paired = ang_base_active[paired_act_valid]
+    ang_prior_paired = ang_top_prior_active[paired_act_valid]
+    ang_oracle_paired = ang_nearest_active[paired_act_valid]
+
+    med_base_act = float(np.median(ang_base_paired)) if ang_base_paired.size > 0 else float("nan")
+    med_prior_act = float(np.median(ang_prior_paired)) if ang_prior_paired.size > 0 else float("nan")
+    med_near_act = float(np.median(ang_oracle_paired)) if ang_oracle_paired.size > 0 else float("nan")
+
+    def _fmt_num(val: float, fmt: str = ".3f", suffix: str = "") -> str:
+        return (format(val, fmt) + suffix) if math.isfinite(val) else "N/A"
+
+    if figsize is not None:
+        eff_figsize = figsize
+    elif include_schematic:
+        eff_figsize = (7.5, 4.35) if layout == "polar" else (7.4, 3.85)
+    elif layout == "polar":
+        eff_figsize = (7.5, 2.38)
+    else:
+        eff_figsize = (7.4, 2.28)
+
+    with scienceplots_style_context(theme=theme, use_tex=use_tex) as sp_native:
+        fig = plt.figure(figsize=eff_figsize, facecolor=pal["fig_bg"])
+        if include_schematic:
+            top_edge = 0.90 if suptitle else 0.94
+            bot_edge = 0.22 if layout == "polar" else 0.14
+            h_space = 0.30 if layout == "polar" else 0.24
+            gs = GridSpec(
+                2,
+                3,
+                figure=fig,
+                height_ratios=[0.78, 1.0],
+                hspace=h_space,
+                wspace=0.24,
+                left=0.062,
+                right=0.988,
+                top=top_edge,
+                bottom=bot_edge,
+            )
+            emp_row = 1
+            lbl_emp = (r"\mathbf{(d)}", r"\mathbf{(e)}", r"\mathbf{(f)}")
+        elif layout == "polar":
+            top_edge = 0.86 if suptitle else 0.92
+            gs = GridSpec(
+                1,
+                3,
+                figure=fig,
+                wspace=0.22,
+                left=0.03,
+                right=0.97,
+                top=top_edge,
+                bottom=0.20,
+            )
+            emp_row = 0
+            lbl_emp = (r"\mathbf{(a)}", r"\mathbf{(b)}", r"\mathbf{(c)}")
+        else:
+            top_edge = 0.86 if suptitle else 0.91
+            gs = GridSpec(
+                1,
+                3,
+                figure=fig,
+                wspace=0.25,
+                left=0.065,
+                right=0.988,
+                top=top_edge,
+                bottom=0.19,
+            )
+            emp_row = 0
+            lbl_emp = (r"\mathbf{(a)}", r"\mathbf{(b)}", r"\mathbf{(c)}")
+
+        if include_schematic:
+            # -----------------------------------------------------------------
+            # OPTIONAL ROW 1: CLEAN 2D SCHEMATICS `(a)`, `(b)`, `(c)`
+            # -----------------------------------------------------------------
+            def _create_schematic_ax(col: int, label_tex: str):
+                ax = fig.add_subplot(gs[0, col])
+                ax.set_facecolor(pal["fig_bg"])
+                ax.set_xlim(-2.45, 2.45)
+                ax.set_ylim(-0.92, 1.24)
+                ax.set_aspect("equal")
+                ax.set_axis_off()
+                ax.set_title(label_tex, loc="left", fontsize=8.3, color=pal["fg"], pad=3.5)
+                ax.set_title("[Schematic]", loc="right", fontsize=6.1, style="italic", color=pal["muted"], pad=3.5)
+                return ax
+
+            cx_l, cx_r, R = -1.32, 1.32, 0.78
+            cy = -0.02
+
+            ax_a = _create_schematic_ax(0, r"$\mathbf{(a)}$ Spherical normalization")
+            for cx, sub_hdr in ((cx_l, "Raw"), (cx_r, r"Spherical ($\mathcal{S}_d$)")):
+                ax_a.text(cx, cy + 1.04, sub_hdr, ha="center", va="bottom", fontsize=7.2, color=pal["fg"])
+                ax_a.add_patch(Circle((cx, cy), R, fill=False, ls=(0, (3.5, 2.5)), lw=0.7, edgecolor=pal["subtle"], zorder=2))
+                ax_a.plot([cx - 1.05 * R, cx + 1.08 * R], [cy, cy], color=pal["hairline"], lw=0.7, zorder=1)
+                ax_a.add_patch(
+                    FancyArrowPatch((cx, cy), (cx + 1.16 * R, cy), arrowstyle="-|>", mutation_scale=6.2, color=pal["query"], lw=0.9, zorder=4)
+                )
+                ax_a.scatter([cx], [cy], s=8, c=pal["query"], zorder=6)
+            ax_a.text(cx_r + 1.18 * R, cy, r"$\eta_q$", fontsize=7.0, color=pal["query"], ha="left", va="center")
+
+            th_t_s, th_i_s = math.radians(22.0), math.radians(52.0)
+            norm_t_s, norm_i_s = 0.90, 1.44
+            r_t_s, r_i_s = norm_t_s * R, norm_i_s * R
+            xt_l, yt_l = cx_l + r_t_s * math.cos(th_t_s), cy + r_t_s * math.sin(th_t_s)
+            xi_l, yi_l = cx_l + r_i_s * math.cos(th_i_s), cy + r_i_s * math.sin(th_i_s)
+            bar_yi, bar_yt = cy - 0.24, cy - 0.42
+
+            ax_a.plot([xi_l, xi_l], [yi_l, cy], color=pal["red"], lw=0.7, ls=(0, (2.5, 2.0)), alpha=0.85, zorder=5)
+            ax_a.plot([xt_l, xt_l], [yt_l, cy], color=pal["green"], lw=0.7, ls=(0, (2.5, 2.0)), alpha=0.85, zorder=5)
+            ax_a.plot([cx_l, xi_l], [bar_yi, bar_yi], color=pal["red"], lw=2.6, solid_capstyle="butt", zorder=6)
+            ax_a.plot([cx_l, xt_l], [bar_yt, bar_yt], color=pal["green"], lw=2.6, solid_capstyle="butt", zorder=6)
+            ax_a.add_patch(FancyArrowPatch((cx_l, cy), (xi_l, yi_l), arrowstyle="-|>", mutation_scale=7.2,
+                                           shrinkA=0, shrinkB=3.6, color=pal["red"], lw=1.3, zorder=7))
+            ax_a.add_patch(FancyArrowPatch((cx_l, cy), (xt_l, yt_l), arrowstyle="-|>", mutation_scale=7.2,
+                                           shrinkA=0, shrinkB=4.5, color=pal["green"], lw=1.3, zorder=8))
+            ax_a.scatter([xi_l], [yi_l], s=26, marker="o", c=pal["red"], edgecolors=pal["fig_bg"], linewidths=0.55, zorder=9)
+            ax_a.scatter([xt_l], [yt_l], s=64, marker="*", c=pal["star_fill"], edgecolors=pal["star_edge"], linewidths=0.55, zorder=10)
+
+            xt_r, yt_r = cx_r + R * math.cos(th_t_s), cy + R * math.sin(th_t_s)
+            xi_r, yi_r = cx_r + R * math.cos(th_i_s), cy + R * math.sin(th_i_s)
+            xi_g, yi_g = cx_r + r_i_s * math.cos(th_i_s), cy + r_i_s * math.sin(th_i_s)
+            ax_a.plot([xi_r, xi_r], [yi_r, cy], color=pal["red"], lw=0.7, ls=(0, (2.5, 2.0)), alpha=0.85, zorder=5)
+            ax_a.plot([xt_r, xt_r], [yt_r, cy], color=pal["green"], lw=0.7, ls=(0, (2.5, 2.0)), alpha=0.85, zorder=5)
+            ax_a.plot([cx_r, xi_r], [bar_yi, bar_yi], color=pal["red"], lw=2.6, solid_capstyle="butt", zorder=6)
+            ax_a.plot([cx_r, xt_r], [bar_yt, bar_yt], color=pal["green"], lw=2.6, solid_capstyle="butt", zorder=6)
+            ax_a.add_patch(FancyArrowPatch((xi_g, yi_g), (xi_r, yi_r), arrowstyle="-|>", mutation_scale=6.2,
+                                           shrinkA=0.5, shrinkB=3.6, color=pal["red"], lw=0.85, ls=(0, (2.5, 2.0)), zorder=6))
+            ax_a.add_patch(FancyArrowPatch((cx_r, cy), (xi_r, yi_r), arrowstyle="-|>", mutation_scale=7.2,
+                                           shrinkA=0, shrinkB=3.6, color=pal["red"], lw=1.3, zorder=7))
+            ax_a.add_patch(FancyArrowPatch((cx_r, cy), (xt_r, yt_r), arrowstyle="-|>", mutation_scale=7.2,
+                                           shrinkA=0, shrinkB=4.5, color=pal["green"], lw=1.3, zorder=8))
+            ax_a.scatter([xi_r], [yi_r], s=26, marker="o", c=pal["red"], edgecolors=pal["fig_bg"], linewidths=0.55, zorder=9)
+            ax_a.scatter([xt_r], [yt_r], s=64, marker="*", c=pal["star_fill"], edgecolors=pal["star_edge"], linewidths=0.55, zorder=10)
+            ax_a.add_patch(FancyArrowPatch((-0.26, cy), (0.26, cy), arrowstyle="-|>", mutation_scale=6.6, color=pal["muted"], lw=0.95))
+            ax_a.text(0.0, cy + 0.11, r"$\mathrm{Proj}_{\mathcal{S}_d}$", ha="center", va="bottom", fontsize=7.0, color=pal["fg"])
+
+            ax_b = _create_schematic_ax(1, r"$\mathbf{(b)}$ Equatorial transport")
+            for cx, sub_hdr in ((cx_l, "Before"), (cx_r, "After")):
+                ax_b.text(cx, cy + 1.04, sub_hdr, ha="center", va="bottom", fontsize=7.2, color=pal["fg"])
+                ax_b.add_patch(Circle((cx, cy), R, fill=False, ls=(0, (3.5, 2.5)), lw=0.7, edgecolor=pal["subtle"], zorder=2))
+                ax_b.plot([cx, cx], [cy - R, cy + R], color=pal["subtle"], lw=0.65, ls=(0, (2.5, 2.5)), zorder=1)
+                ax_b.plot([cx - R, cx + R], [cy, cy], color=pal["purple"], lw=1.45, zorder=4)
+            ax_b.text(cx_l + 0.08, cy + R + 0.04, r"$\hat{u}_r$", ha="left", va="bottom", fontsize=6.9, color=pal["muted"])
+            for dx_s, dy_s in ((-0.54, 0.42), (-0.33, -0.49), (-0.11, 0.56), (0.11, -0.53), (0.33, 0.45), (0.54, -0.37)):
+                ax_b.add_patch(
+                    FancyArrowPatch(
+                        (cx_l + dx_s, cy + dy_s), (cx_l + dx_s, cy),
+                        arrowstyle="-|>", mutation_scale=5.6, shrinkA=2.2, shrinkB=1.8,
+                        color=pal["purple"], lw=0.75, ls=(0, (2.0, 1.8)), alpha=0.82, zorder=3,
+                    )
+                )
+                ax_b.scatter([cx_l + dx_s], [cy + dy_s], s=22, c=pal["subtle"], edgecolors=pal["fig_bg"], linewidths=0.5, zorder=6)
+                ax_b.scatter([cx_r + dx_s], [cy], s=24, c=pal["purple"], edgecolors=pal["fig_bg"], linewidths=0.5, zorder=7)
+            ax_b.add_patch(FancyArrowPatch((-0.28, cy), (0.28, cy), arrowstyle="-|>", mutation_scale=6.6, color=pal["purple"], lw=0.95))
+            ax_b.text(0.0, cy + 0.11, r"$\Pi_{\hat{u}_r}^\perp$", ha="center", va="bottom", fontsize=7.5, color=pal["purple"])
+
+            ax_c = _create_schematic_ax(2, r"$\mathbf{(c)}$ Multi-facet vMF mixture")
+            for cx, sub_hdr in ((cx_l, r"Base $\hat{\mu}_0$"), (cx_r, "Mixture")):
+                ax_c.text(cx, cy + 1.04, sub_hdr, ha="center", va="bottom", fontsize=7.2, color=pal["fg"])
+                ax_c.add_patch(Circle((cx, cy), R, fill=False, ls=(0, (3.5, 2.5)), lw=0.7, edgecolor=pal["subtle"], zorder=2))
+                ax_c.scatter([cx], [cy], s=8, c=pal["query"], zorder=5)
+            sch_base_deg = 36.0
+            ax_c.add_patch(Wedge((cx_l, cy), R, sch_base_deg - 15.0, sch_base_deg + 15.0,
+                                 facecolor=pal["red"], edgecolor=pal["red"], alpha=0.18, lw=0.65, zorder=2))
+            ax_c.plot([cx_l, cx_l + R * math.cos(math.radians(sch_base_deg))],
+                      [cy, cy + R * math.sin(math.radians(sch_base_deg))], color=pal["red"], lw=1.3, zorder=6)
+            ax_c.plot([cx_l, cx_l + R], [cy, cy], color=pal["subtle"], lw=0.65, ls=":", zorder=3)
+            ax_c.add_patch(Arc((cx_l, cy), 0.66 * R, 0.66 * R, angle=0, theta1=0, theta2=sch_base_deg,
+                               color=pal["red"], lw=0.85, zorder=6))
+            ax_c.text(cx_l + 0.45 * R, cy + 0.11 * R, r"$\theta_0$", fontsize=6.8, color=pal["red"])
+            ax_c.scatter([cx_l + R], [cy], s=64, marker="*", c=pal["star_fill"], edgecolors=pal["star_edge"], linewidths=0.55, zorder=10)
+            ax_c.add_patch(Wedge((cx_r, cy), R, sch_base_deg - 13.0, sch_base_deg + 13.0,
+                                 facecolor="none", edgecolor=pal["red"], alpha=0.45, lw=0.6, ls=(0, (2.5, 2.0)), zorder=2))
+            for aux_ang, aux_c in ((132.0, pal["teal"]), (-118.0, pal["blue"])):
+                ax_c.add_patch(Wedge((cx_r, cy), R, aux_ang - 13.0, aux_ang + 13.0,
+                                     facecolor=aux_c, edgecolor="none", alpha=0.20, zorder=2))
+            ax_c.add_patch(Wedge((cx_r, cy), R, -4.0, 20.0,
+                                 facecolor=pal["green"], edgecolor=pal["green"], alpha=0.24, lw=0.7, zorder=4))
+            ax_c.plot([cx_r, cx_r + R * math.cos(math.radians(8.0))],
+                      [cy, cy + R * math.sin(math.radians(8.0))], color=pal["green"], lw=1.35, zorder=7)
+            ax_c.scatter([cx_r + R], [cy], s=64, marker="*", c=pal["star_fill"], edgecolors=pal["star_edge"], linewidths=0.55, zorder=10)
+            ax_c.add_patch(FancyArrowPatch((-0.28, cy), (0.28, cy), arrowstyle="-|>", mutation_scale=6.6, color=pal["green"], lw=0.95))
+            ax_c.text(0.0, cy + 0.11, "+ vMF", ha="center", va="bottom", fontsize=6.9, color=pal["green"])
+
+        # ---------------------------------------------------------------------
+        # EMPIRICAL ANALYSIS PLOTS (`SciencePlots`, 0% Clipping)
+        # ---------------------------------------------------------------------
+        scope_right = (
+            "Full Test"
+            if full_test_verified
+            else (f"Partial ({100*eval_coverage:.0f}%)" if math.isfinite(eval_coverage) else "Partial")
+        )
+
+        if layout == "polar":
+            # =================================================================
+            # CIRCULAR / POLAR EMPIRICAL LAYOUT (3 Aligned 180° Semicircles, 0% Clipping)
+            # =================================================================
+            def _style_polar(ax_p):
+                ax_p.set_facecolor(pal["panel_bg"])
+                ax_p.spines["polar"].set_linewidth(0.65)
+                ax_p.spines["polar"].set_color(pal["fg"] if not is_dark else pal["subtle"])
+                ax_p.grid(True, lw=0.45, ls=":", color=pal["hairline"], alpha=0.9)
+                ax_p.tick_params(axis="x", labelsize=6.5, pad=4.0)
+                ax_p.tick_params(axis="y", labelsize=5.8, pad=1.5)
+
+            # ---- (a) Polar Angle-Norm Distribution (Real Queries on 0°-180° Semicircle) ----
+            ax_d = fig.add_subplot(gs[emp_row, 0], projection="polar")
+            _style_polar(ax_d)
+            ax_d.set_thetamin(0)
+            ax_d.set_thetamax(180)
+            ax_d.set_theta_zero_location("E")
+            ax_d.set_theta_direction(1)
+
+            fin_a = np.isfinite(ang_base_all) & np.isfinite(tgt_nr_med_all) & np.isfinite(ang_imp_all) & np.isfinite(imp_nr_med_all)
+            ang_t_rad = np.radians(ang_base_all[fin_a])
+            r_t_emp = tgt_nr_med_all[fin_a]
+            ang_i_rad = np.radians(ang_imp_all[fin_a])
+            r_i_emp = imp_nr_med_all[fin_a]
+
+            n_fin_a = int(r_t_emp.size)
+            if n_fin_a > 0:
+                max_pts = 1800
+                idx_s = np.random.default_rng(2026).choice(n_fin_a, size=max_pts, replace=False) if n_fin_a > max_pts else np.arange(n_fin_a)
+                rmax_a = max(3.0, float(math.ceil(max(float(np.max(r_t_emp)), float(np.max(r_i_emp))) * 1.05)))
+                th_ring = np.linspace(0.0, np.pi, 180)
+
+                ax_d.set_rscale("symlog", linthresh=1.0)
+                ax_d.scatter(
+                    ang_i_rad[idx_s], r_i_emp[idx_s],
+                    s=6.0, c=pal["red"], alpha=0.28, edgecolors="none", rasterized=True, zorder=3,
+                    label=f"Raw imp. (MRR {mrr_raw_reweighted:.3f})",
+                )
+                ax_d.scatter(
+                    ang_t_rad[idx_s], r_t_emp[idx_s],
+                    s=6.0, c=pal["green"], alpha=0.36, edgecolors="none", rasterized=True, zorder=4,
+                    label=f"Target (Sphere {mrr_sphere_base:.3f})",
+                )
+                ax_d.plot(
+                    th_ring, np.ones_like(th_ring),
+                    color=pal["fg"], lw=1.0, ls="--", zorder=5,
+                    label=r"Sphere ($r = 1$)",
+                )
+                ax_d.set_ylim(0.0, rmax_a)
+                cand_rticks = [t for t in (1.0, 2.0, 4.0, 8.0, 16.0) if t < rmax_a * 0.72]
+                if not cand_rticks:
+                    cand_rticks = [1.0]
+                rticks_a = sorted(set(cand_rticks + [rmax_a]))
+                ax_d.set_yticks(rticks_a)
+                ax_d.set_yticklabels([f"{rv:g}x" for rv in rticks_a], fontsize=5.7, color=pal["muted"])
+                ax_d.set_rlabel_position(162)
+            ax_d.set_xticks(np.radians([0, 45, 90, 135, 180]))
+            ax_d.set_xticklabels([r"$0^\circ$", r"$45^\circ$", r"$90^\circ$", r"$135^\circ$", r"$180^\circ$"])
+            ax_d.set_title(rf"${lbl_emp[0]}$ Norm & angle ({scope_right})", fontsize=8.0, pad=6.0)
+            ax_d.legend(loc="upper center", bbox_to_anchor=(0.5, -0.07), ncol=1, markerscale=1.5, fontsize=5.8)
+
+            # ---- (b) Equal-Area Polar Latitude Rose (-90°..+90° Upper Semicircle, 0° North = Equator) ----
+            ax_e = fig.add_subplot(gs[emp_row, 1], projection="polar")
+            _style_polar(ax_e)
+            ax_e.set_thetamin(-90)
+            ax_e.set_thetamax(90)
+            ax_e.set_theta_zero_location("N")
+            ax_e.set_theta_direction(-1)  # -90° on left (-u_r), 0° at top (Equator), +90° on right (+u_r)
+
+            if valid_msg_instances > 0:
+                # Merge 5-deg histogram bins in pairs into 10-deg equal-area wedges for crisp visual fullness
+                c_pre_10 = hist_lat_pre_counts.reshape(-1, 2).sum(axis=1)
+                c_post_10 = hist_lat_post_counts.reshape(-1, 2).sum(axis=1)
+                edges_10 = lat_hist_bins[::2]
+                bw_10 = float(edges_10[1] - edges_10[0])
+                centers_rad = np.radians(0.5 * (edges_10[:-1] + edges_10[1:]))
+                p_pre = c_pre_10.astype(np.float64) / float(valid_msg_instances)
+                p_post = c_post_10.astype(np.float64) / float(valid_msg_instances)
+
+                ax_e.bar(
+                    centers_rad, np.sqrt(p_pre), width=np.radians(bw_10),
+                    color=pal["subtle"], alpha=0.45, edgecolor=pal["muted"], lw=0.6, zorder=3,
+                    label=rf"Pre (RMS {rms_lat_pre_deg:.1f}$^\circ$)",
+                )
+                if rms_lat_post_deg < 0.5:
+                    ax_e.plot(
+                        [0.0, 0.0], [0.0, 0.96], color=pal["purple"], lw=1.9, zorder=6,
+                        label=rf"Post (RMS {rms_lat_post_deg:.1e}$^\circ$)",
+                    )
+                    ax_e.scatter([0.0], [0.98], s=26, marker="^", color=pal["purple"], zorder=7)
+                else:
+                    ax_e.bar(
+                        centers_rad, np.sqrt(p_post), width=np.radians(bw_10),
+                        color=pal["purple"], alpha=0.45, edgecolor=pal["purple"], lw=0.65, zorder=5,
+                        label=rf"Post (RMS {rms_lat_post_deg:.2f}$^\circ$)",
+                    )
+                ax_e.set_ylim(0.0, 1.05)
+                ax_e.set_yticks([math.sqrt(0.10), math.sqrt(0.50), 1.0])
+                ax_e.set_yticklabels(["10%", "50%", "100%"], fontsize=5.7, color=pal["muted"])
+                ax_e.set_rlabel_position(72)
+            else:
+                ax_e.text(0.5, 0.5, "No valid RGCN msgs", transform=ax_e.transAxes, ha="center", va="center", fontsize=7.0)
+
+            ax_e.set_xticks(np.radians([-90, -45, 0, 45, 90]))
+            ax_e.set_xticklabels([r"$-\hat{u}_r$", r"$-45^\circ$", r"Eq. $0^\circ$", r"$+45^\circ$", r"$+\hat{u}_r$"])
+            ax_e.set_title(rf"${lbl_emp[1]}$ Equatorial latitude ($n=$ {valid_msg_instances:,})", fontsize=8.0, pad=6.0)
+            ax_e.legend(loc="upper center", bbox_to_anchor=(0.5, -0.07), ncol=1, fontsize=5.8)
+
+            # ---- (c) Equal-Area Polar Target Alignment Rose (0°-180° Upper Semicircle, 0° = Target ★) ----
+            ax_f = fig.add_subplot(gs[emp_row, 2], projection="polar")
+            _style_polar(ax_f)
+            ax_f.set_thetamin(0)
+            ax_f.set_thetamax(180)
+            ax_f.set_theta_zero_location("E")
+            ax_f.set_theta_direction(1)
+
+            if ang_base_paired.size > 0:
+                ang_bins = np.linspace(0.0, 180.0, 19)  # 10-deg bins across exact [0, 180] domain
+                bw_c = float(ang_bins[1] - ang_bins[0])
+                c_ang_rad = np.radians(0.5 * (ang_bins[:-1] + ang_bins[1:]))
+
+                pb = np.histogram(ang_base_paired, bins=ang_bins)[0].astype(np.float64) / float(ang_base_paired.size)
+                pp = np.histogram(ang_prior_paired, bins=ang_bins)[0].astype(np.float64) / float(ang_prior_paired.size)
+                po = np.histogram(ang_oracle_paired, bins=ang_bins)[0].astype(np.float64) / float(ang_oracle_paired.size)
+
+                ax_f.bar(
+                    c_ang_rad, np.sqrt(pb), width=np.radians(bw_c),
+                    color=pal["red"], alpha=0.28, edgecolor=pal["red"], lw=0.65, ls="--", zorder=3,
+                    label=rf"Base $\hat{{\mu}}_0$ ({med_base_act:.1f}$^\circ$)",
+                )
+                ax_f.bar(
+                    c_ang_rad, np.sqrt(pp), width=np.radians(bw_c),
+                    color=pal["blue"], alpha=0.30, edgecolor=pal["blue"], lw=0.7, zorder=4,
+                    label=rf"Top-$\alpha$ ({med_prior_act:.1f}$^\circ$)",
+                )
+                ax_f.bar(
+                    c_ang_rad, np.sqrt(po), width=np.radians(bw_c),
+                    color=pal["green"], alpha=0.38, edgecolor=pal["green"], lw=0.75, zorder=5,
+                    label=rf"Oracle ({med_near_act:.1f}$^\circ$, MRR {mrr_vmf_post:.3f})",
+                )
+                ax_f.scatter([0.0], [1.0], s=58, marker="*", c=pal["star_fill"], edgecolors=pal["star_edge"], linewidths=0.55, zorder=9, clip_on=False)
+                ax_f.set_ylim(0.0, 1.05)
+                ax_f.set_yticks([math.sqrt(0.10), math.sqrt(0.50), 1.0])
+                ax_f.set_yticklabels(["10%", "50%", "100%"], fontsize=5.7, color=pal["muted"])
+                ax_f.set_rlabel_position(162)
+            else:
+                ax_f.text(0.5, 0.5, "No active valid facets", transform=ax_f.transAxes, ha="center", va="center", fontsize=7.0)
+
+            ax_f.set_xticks(np.radians([0, 45, 90, 135, 180]))
+            ax_f.set_xticklabels([r"  $o^*$", r"$45^\circ$", r"$90^\circ$", r"$135^\circ$", r"$180^\circ$"])
+            ax_f.set_title(rf"${lbl_emp[2]}$ Target alignment (cov. {100*facet_coverage:.0f}%)", fontsize=8.0, pad=6.0)
+            ax_f.legend(loc="upper center", bbox_to_anchor=(0.5, -0.07), ncol=1, fontsize=5.8)
+        else:
+            # =================================================================
+            # CARTESIAN EMPIRICAL LAYOUT (100% Real Data, Zero Clipping)
+            # =================================================================
+            # ---- Panel 1: Filtered Rank Cumulative Recall Curve (100% Unclipped on [1, |V|]) ----
+            ax_d = fig.add_subplot(gs[emp_row, 0])
+            max_k = max(num_entities, 2)
+            ks = np.unique(np.geomspace(1.0, float(max_k), 256).round().astype(np.int64))
+            cdf_raw = np.searchsorted(np.sort(r_rawn), ks, side="right") / float(r_rawn.size)
+            cdf_base = np.searchsorted(np.sort(r_base), ks, side="right") / float(r_base.size)
+            cdf_post = np.searchsorted(np.sort(r_post), ks, side="right") / float(r_post.size)
+
+            ax_d.fill_between(ks, cdf_raw, cdf_base, color=pal["blue"], alpha=0.09, linewidth=0)
+            ax_d.plot(ks, cdf_raw, ls="--", lw=1.05, color=pal["red"], label=f"Raw-norm ({mrr_raw_reweighted:.3f})")
+            ax_d.plot(ks, cdf_base, ls="-.", lw=1.15, color=pal["blue"], label=rf"Base $P_0$ ({mrr_sphere_base:.3f})")
+            ax_d.plot(ks, cdf_post, ls="-", lw=1.25, color=pal["green"], label=rf"vMF $P_{{\mathrm{{post}}}}$ ({mrr_vmf_post:.3f})")
+
+            ax_d.set_xscale("log")
+            ax_d.set_xlim(1.0, float(max_k))
+            ax_d.set_ylim(0.0, 1.05)
+            ax_d.set_xlabel(r"Filtered rank $k$")
+            ax_d.set_ylabel(r"Recall (Hits@$k$)")
+            ax_d.set_title(rf"${lbl_emp[0]}$ Ranking recall", loc="left", fontsize=8.1, pad=4.0)
+            ax_d.set_title(scope_right, loc="right", fontsize=6.3, style="italic", color=pal["muted"], pad=4.0)
+
+            x_log_norm = np.log(ks.astype(np.float64)) / max(math.log(float(max_k)), 1e-9)
+            loc_d = choose_clear_corner(
+                [x_log_norm, x_log_norm, x_log_norm],
+                [cdf_raw / 1.05, cdf_base / 1.05, cdf_post / 1.05],
+                candidates=("lower right", "upper left"),
+            )
+            ax_d.legend(loc=loc_d)
+
+            # ---- Panel 2: Captured RGCN Equatorial Latitude Density (100% Unclipped on [-90°, 90°]) ----
+            ax_e = fig.add_subplot(gs[emp_row, 1])
+            if valid_msg_instances > 0:
+                bin_w = float(lat_hist_bins[1] - lat_hist_bins[0])
+                centers_e = 0.5 * (lat_hist_bins[:-1] + lat_hist_bins[1:])
+                dens_pre = hist_lat_pre_counts.astype(np.float64) / (float(valid_msg_instances) * bin_w)
+                dens_post = hist_lat_post_counts.astype(np.float64) / (float(valid_msg_instances) * bin_w)
+
+                ax_e.fill_between(centers_e, 0.0, dens_pre, step="mid", color=pal["subtle"], alpha=0.24, linewidth=0)
+                ax_e.step(
+                    centers_e,
+                    dens_pre,
+                    where="mid",
+                    color=pal["muted"],
+                    lw=0.95,
+                    label=rf"Pre ({rms_lat_pre_deg:.1f}$^\circ$)",
+                )
+
+                x_lim_e = max(45.0, min(90.0, math.ceil(max(max_abs_lat_pre_deg, max_abs_lat_post_deg, 1.0) / 15.0) * 15.0))
+                if rms_lat_post_deg < 0.5:
+                    y_top_e = max(float(np.max(dens_pre)) * 1.48, 0.02)
+                    imp_h = 0.72 * y_top_e
+                    ax_e.plot(
+                        [0.0, 0.0],
+                        [0.0, imp_h],
+                        color=pal["purple"],
+                        lw=1.4,
+                        label=rf"Post ({rms_lat_post_deg:.1e}$^\circ$)",
+                        zorder=5,
+                    )
+                    ax_e.add_patch(
+                        FancyArrowPatch(
+                            (0.0, 0.60 * y_top_e),
+                            (0.0, imp_h + 0.03 * y_top_e),
+                            arrowstyle="-|>",
+                            mutation_scale=6.8,
+                            color=pal["purple"],
+                            lw=1.25,
+                            zorder=6,
+                        )
+                    )
+                else:
+                    y_top_e = max(float(max(np.max(dens_pre), np.max(dens_post))) * 1.45, 0.02)
+                    ax_e.step(
+                        centers_e,
+                        dens_post,
+                        where="mid",
+                        color=pal["purple"],
+                        lw=1.25,
+                        label=rf"Post ({rms_lat_post_deg:.2f}$^\circ$)",
+                    )
+
+                ax_e.set_xlim(-x_lim_e, x_lim_e)
+                ax_e.set_ylim(0.0, y_top_e)
+                ax_e.legend(loc="upper right")
+            else:
+                ax_e.text(0.5, 0.5, "No valid RGCN messages", transform=ax_e.transAxes, ha="center", va="center", fontsize=7.0)
+
+            ax_e.set_xlabel(r"Latitude $\lambda$ (deg)")
+            ax_e.set_ylabel("Density")
+            ax_e.set_title(rf"${lbl_emp[1]}$ Equatorial latitude", loc="left", fontsize=8.1, pad=4.0)
+            ax_e.set_title(f"$n=$ {valid_msg_instances:,}", loc="right", fontsize=6.3, style="italic", color=pal["muted"], pad=4.0)
+
+            # ---- Panel 3: Same-Population Paired Geodesic Target-Angle ECDF on [0°, 180°] ----
+            ax_f = fig.add_subplot(gs[emp_row, 2])
+            thetas_grid = np.linspace(0.0, 180.0, 361)
+            if ang_base_paired.size > 0:
+                ecdf_b = np.searchsorted(np.sort(ang_base_paired), thetas_grid, side="right") / float(ang_base_paired.size)
+                ecdf_p = np.searchsorted(np.sort(ang_prior_paired), thetas_grid, side="right") / float(ang_prior_paired.size)
+                ecdf_o = np.searchsorted(np.sort(ang_oracle_paired), thetas_grid, side="right") / float(ang_oracle_paired.size)
+
+                ax_f.axhline(0.5, color=pal["hairline"], lw=0.55, ls=":", zorder=1)
+                ax_f.plot(thetas_grid, ecdf_b, ls="--", lw=1.05, color=pal["red"], label=rf"Base $\hat{{\mu}}_0$ ({med_base_act:.1f}$^\circ$)")
+                ax_f.plot(thetas_grid, ecdf_p, ls="-.", lw=1.15, color=pal["blue"], label=rf"Top-$\alpha$ ({med_prior_act:.1f}$^\circ$)")
+                ax_f.plot(thetas_grid, ecdf_o, ls="-", lw=1.25, color=pal["green"], label=rf"Oracle ({med_near_act:.1f}$^\circ$)")
+
+                ax_f.set_xlim(0.0, 180.0)
+                ax_f.set_xticks([0, 45, 90, 135, 180])
+                ax_f.set_ylim(0.0, 1.05)
+
+                th_norm = thetas_grid / 180.0
+                loc_f = choose_clear_corner(
+                    [th_norm, th_norm, th_norm],
+                    [ecdf_b / 1.05, ecdf_p / 1.05, ecdf_o / 1.05],
+                    candidates=("lower right", "upper left"),
+                )
+                ax_f.legend(loc=loc_f)
+            else:
+                ax_f.set_xlim(0.0, 180.0)
+                ax_f.set_ylim(0.0, 1.05)
+                ax_f.text(0.5, 0.5, "No active valid facets", transform=ax_f.transAxes, ha="center", va="center", fontsize=7.0)
+
+            ax_f.set_xlabel(r"Angle to target $\theta$ (deg)")
+            ax_f.set_ylabel("Empirical CDF")
+            ax_f.set_title(rf"${lbl_emp[2]}$ Target alignment", loc="left", fontsize=8.1, pad=4.0)
+            ax_f.set_title(f"cov. {100*facet_coverage:.0f}%", loc="right", fontsize=6.3, style="italic", color=pal["muted"], pad=4.0)
+
+        if suptitle:
+            fig.suptitle(suptitle, fontsize=9.4, fontweight="bold", color=pal["fg"], y=0.975)
+
+        if include_schematic:
+            legend_handles = [
+                Line2D([0], [0], marker="*", linestyle="None", markerfacecolor=pal["star_fill"],
+                       markeredgecolor=pal["star_edge"], markeredgewidth=0.5, markersize=7.5, label=r"Target ($o^*$)"),
+                Line2D([0], [0], marker="o", linestyle="None", markerfacecolor=pal["red"],
+                       markeredgecolor="none", markersize=5.0, label=r"Impostor / Base ($\hat{\mu}_0$)"),
+                Line2D([0], [0], color=pal["purple"], lw=1.4, label=r"Equator ($\mathcal{T}_{\hat{u}_r}\mathcal{S}_d$)"),
+                Patch(facecolor=pal["green"], edgecolor=pal["green"], alpha=0.35, lw=0.6, label="vMF facets"),
+            ]
+            fig.legend(
+                handles=legend_handles,
+                loc="lower center",
+                bbox_to_anchor=(0.5, 0.008),
+                ncol=4,
+                frameon=False,
+                fontsize=6.7,
+                labelcolor=pal["fg"],
+                handletextpad=0.4,
+                columnspacing=1.5,
+            )
+
+        if save_path is not None:
+            out_p = Path(save_path)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            fig.savefig(str(out_p), dpi=int(dpi), bbox_inches="tight", facecolor=pal["fig_bg"])
+            if out_p.suffix.lower() != ".pdf":
+                fig.savefig(str(out_p.with_suffix(".pdf")), bbox_inches="tight", facecolor=pal["fig_bg"])
+            if export_svg and out_p.suffix.lower() != ".svg":
+                fig.savefig(str(out_p.with_suffix(".svg")), bbox_inches="tight", facecolor=pal["fig_bg"])
+
+        if show:
+            plt.show()
+        else:
+            plt.close(fig)
+
+    fin_base_all = ang_base_all[np.isfinite(ang_base_all)]
+    return {
+        "num_expected_queries": expected_queries,
+        "num_seen_queries": num_seen_queries,
+        "num_evaluated_queries": num_evaluated_queries,
+        "num_skipped_queries": num_skipped_queries,
+        "num_seen_batches": num_seen_batches,
+        "num_processed_batches": num_processed_batches,
+        "num_skipped_batches": num_skipped_batches,
+        "evaluation_coverage": eval_coverage,
+        "full_test_split_verified": full_test_verified,
+        "temporal_causality_violations": causality_violations,
+        "mrr_raw_reweighted": mrr_raw_reweighted,
+        "mrr_sphere_base": mrr_sphere_base,
+        "mrr_vmf_post": mrr_vmf_post,
+        "macro_mrr_sphere_base": macro_mrr_base,
+        "macro_mrr_vmf_post": macro_mrr_post,
+        "hits1_raw_reweighted": hits1_raw_reweighted,
+        "hits1_sphere_base": hits1_sphere_base,
+        "hits1_vmf_post": hits1_vmf_post,
+        "hits10_raw_reweighted": hits10_raw_reweighted,
+        "hits10_sphere_base": hits10_sphere_base,
+        "hits10_vmf_post": hits10_vmf_post,
+        "num_norm_distorted_queries": num_norm_distorted,
+        "norm_distorted_query_ratio": norm_distorted_ratio,
+        "norm_rank_comparison_counts": num_norm_helped_vs_hurt,
+        "median_target_norm_ratio": norm_summary_all["target_norm_over_median"]["median"],
+        "median_impostor_norm_ratio": norm_summary_all["impostor_norm_over_median"]["median"],
+        "median_target_norm_ratio_distorted": norm_summary_distorted["target_norm_over_median"]["median"],
+        "median_impostor_norm_ratio_distorted": norm_summary_distorted["impostor_norm_over_median"]["median"],
+        "norm_diagnostics_all_queries": norm_summary_all,
+        "norm_diagnostics_distorted_queries": norm_summary_distorted,
+        "max_candidate_norm_sd_err": max_candidate_norm_sd_err,
+        "transport_capture_mode": transport_capture_mode,
+        "captured_rgcn_layers": [name for name, _ in rgcn_modules],
+        "num_rgcn_message_instances": total_msg_instances,
+        "num_valid_rgcn_message_instances": valid_msg_instances,
+        "num_zero_norm_messages_excluded": zero_norm_msg_excluded,
+        "num_zero_pole_messages_excluded": zero_pole_msg_excluded,
+        "rms_lat_pre_deg": rms_lat_pre_deg,
+        "rms_lat_post_deg": rms_lat_post_deg,
+        "std_lat_pre_deg": std_lat_pre_deg,
+        "std_lat_post_deg": std_lat_post_deg,
+        "mean_abs_polar_cos_pre": mean_abs_cos_pre,
+        "mean_abs_polar_cos_post": mean_abs_cos_post,
+        "median_abs_polar_cos_pre": med_abs_cos_pre,
+        "median_abs_polar_cos_post": med_abs_cos_post,
+        "max_abs_polar_cos_pre": max_abs_cos_pre,
+        "max_abs_polar_cos_post": max_abs_cos_post,
+        "max_abs_lat_pre_deg": max_abs_lat_pre_deg,
+        "max_abs_lat_post_deg": max_abs_lat_post_deg,
+        "pct_post_within_orthogonality_tol": pct_within_tol_post,
+        "max_pole_norm_sd_err": max_pole_norm_sd_err,
+        "num_facet_active_queries": num_facet_active,
+        "num_facet_inactive_queries": num_facet_inactive,
+        "facet_coverage": facet_coverage,
+        "ground_truth_in_facet_pool_rate_all": float(np.mean(gt_in_pool_mask)),
+        "ground_truth_in_facet_pool_rate_active": float(np.mean(gt_in_pool_active)) if num_facet_active > 0 else float("nan"),
+        "median_base_angle_all_deg": float(np.median(fin_base_all)) if fin_base_all.size > 0 else float("nan"),
+        "median_base_angle_active_deg": med_base_act,
+        "median_nearest_facet_angle_active_deg": med_near_act,
+        "median_top_prior_facet_angle_active_deg": med_prior_act,
+        "median_top_posterior_facet_angle_active_deg": float(np.median(ang_top_post_active)) if ang_top_post_active.size > 0 else float("nan"),
+        "median_base_angle_non_copy_active_deg": float(np.median(ang_base_non_copy_active)) if ang_base_non_copy_active.size > 0 else float("nan"),
+        "median_nearest_facet_angle_non_copy_active_deg": float(np.median(ang_nearest_non_copy_active)) if ang_nearest_non_copy_active.size > 0 else float("nan"),
+        "base_half_peak_angle_summary_deg": safe_quantile_summary(hw_base_all),
+        "beta_q_summary": safe_quantile_summary(beta_q_all),
+        "nearest_facet_half_peak_angle_summary_deg": safe_quantile_summary(hw_nearest_active),
+        "mean_prior_facet_weight_active": mean_prior_facet_mass_active,
+        "mean_prior_facet_weight_all": mean_prior_facet_mass_all,
+        "mean_vmf_responsibility_active": mean_vmf_resp_active,
+        "mean_vmf_responsibility_all": mean_vmf_resp_all,
+        "posterior_component_recon_max_err": max_posterior_recon_err,
+        "posterior_responsibility_exact_verified": posterior_verified,
+        "score_margin_base_summary": safe_quantile_summary(margins_base),
+        "score_margin_post_summary": safe_quantile_summary(margins_post),
+        "num_rescued_queries": num_rescued,
+        "num_degraded_queries": num_degraded,
+        "num_preserved_queries": num_preserved,
+        "num_unresolved_queries": num_unresolved,
+        "posterior_rescue_rate": posterior_rescue_rate,
+        "regime_statistics": regime_statistics,
+        "rbar_calibration": {
+            "total_top_facets_seen": total_top_facets_seen,
+            "total_tail_facets_seen": total_tail_facets_seen,
+            "top_facet_rbar_summary": safe_quantile_summary(top_rbar_arr),
+            "tail_facet_rbar_summary": safe_quantile_summary(tail_rbar_arr),
+            "top_facet_kappa_unit_summary": safe_quantile_summary(top_kap_u_arr),
+            "tail_facet_kappa_unit_summary": safe_quantile_summary(tail_kap_u_arr),
+            "sampled_top_rbar": top_rbar_arr,
+            "sampled_tail_rbar": tail_rbar_arr,
+            "sampled_top_kappa_unit": top_kap_u_arr,
+            "sampled_tail_kappa_unit": tail_kap_u_arr,
+        },
+        "_arrays": {
+            "ranks_raw_reweighted": r_rawn,
+            "ranks_sphere_base": r_base,
+            "ranks_vmf_post": r_post,
+            "margins_base": margins_base,
+            "margins_post": margins_post,
+            "tier_weights_all": tier_weights_all,
+            "prior_tier_weights_all": prior_tier_weights_all,
+            "vmf_responsibility_all": vmf_resp_all,
+            "has_valid_facet": has_facet_mask,
+            "gt_in_facet_pool": gt_in_pool_mask,
+            "regimes": regimes_arr,
+        },
+        "figure": fig,
+        "scienceplots_native_active": sp_native,
+    }
+
+
+def format_spherical_diagnostics_table(report: dict[str, Any]) -> str:
+    """Format historical regime diagnostics from `plot_spherical_mechanism_diagnostics` as a readable table."""
+    lines = [
+        f"Coverage: {report['num_evaluated_queries']:,} queries "
+        f"({100.0 * report['evaluation_coverage']:.1f}% of expected, full_split={report['full_test_split_verified']}) | "
+        f"Temporal causality violations: {report['temporal_causality_violations']}",
+        f"Posterior component log-score max recon error: {report['posterior_component_recon_max_err']:.2e} "
+        f"(verified={report['posterior_responsibility_exact_verified']})",
+        "-" * 116,
+        f"{'Regime':<20} | {'Count':>7} | {'Base MRR':>8} | {'Post MRR (±SE)':>16} | "
+        f"{'CandRec':>7} | {'Cov':>6} | {'Resp(act)':>9} | {'Base° -> Top-α° / Oracle°':>25}",
+        "-" * 116,
+    ]
+    for reg, st in report["regime_statistics"].items():
+        if not st.get("available", False):
+            lines.append(f"{reg:<20} | {0:>7d} | {'N/A':>8} | {'N/A':>16} | {'N/A':>7} | {'N/A':>6} | {'N/A':>9} | {'N/A':>25}")
+            continue
+        se_s = f"±{st['mrr_vmf_post_se']:.3f}" if math.isfinite(st["mrr_vmf_post_se"]) else "  N/A "
+        flag = "*" if st.get("small_sample_warning") else " "
+        b_ang = f"{st['paired_median_base_angle_active_deg']:.1f}°" if math.isfinite(st["paired_median_base_angle_active_deg"]) else "N/A"
+        p_ang = f"{st['paired_median_top_prior_facet_angle_active_deg']:.1f}°" if math.isfinite(st["paired_median_top_prior_facet_angle_active_deg"]) else "N/A"
+        o_ang = f"{st['paired_median_nearest_facet_angle_active_deg']:.1f}°" if math.isfinite(st["paired_median_nearest_facet_angle_active_deg"]) else "N/A"
+        r_act = f"{100*st['mean_vmf_responsibility_active']:.1f}%" if math.isfinite(st["mean_vmf_responsibility_active"]) else "N/A"
+        lines.append(
+            f"{reg + flag:<20} | {st['count']:>7,d} | {st['mrr_sphere_base']:>8.4f} | "
+            f"{st['mrr_vmf_post']:>8.4f} {se_s:>7} | {100*st['candidate_recall_in_facets']:>6.1f}% | "
+            f"{100*st['facet_coverage']:>5.1f}% | {r_act:>9} | {f'{b_ang} -> {p_ang} / {o_ang}':>25}"
+        )
+    lines.append("-" * 116)
+    lines.append("* denotes small sample size (n < 50); interpret regime-specific metrics with standard error.")
+    return "\n".join(lines)
+
+
+def plot_regime_and_gate_diagnostics(
+    report: dict[str, Any],
+    *,
+    theme: str = "light",
+    use_tex: bool = False,
+    figsize: tuple[float, float] = (7.5, 2.48),
+    dpi: int = 600,
+    save_path: Optional[str] = "regime_and_gate_diagnostics.png",
+    export_svg: bool = False,
+    show: bool = True,
+) -> mpl.figure.Figure:
+    """Render Figure B: Corpus-level regime gains, Empirical Bayes gate routing, and R_bar tail calibration.
+
+    Consumes the `report` dictionary returned by `plot_spherical_mechanism_diagnostics` (zero extra forward passes!):
+      - `(a)` Stratified MRR across Causal Regimes (`Raw-norm counterfactual` vs. `Spherical Base P_0` vs.
+              `RELATE vMF P_post` with ±1 SE error bars, sample shares, and Macro-MRR).
+      - `(b)` Empirical Bayes Gate Routing (`alpha(z | q)`) vs. Target Posterior Responsibility (`gamma_vMF(o*)`)
+              across historical regimes (`Base P_0`, `Same-Rel`, `Cross-Rel`, `Query-Aligned Basis`, `Range Prior`).
+      - `(c)` Spherical Resultant Tail Calibration (`R_bar = ||mu_j||_2 / sqrt(d)`): exact unit-sphere top facets
+              (`R_bar = 1`) vs. `(<= epsilon)`-mass residual tail facets (`R_bar in [0, 1)`), proving automatic
+              concentration damping `kappa_{q,j} = kappa_q * R_bar` without heuristic variance parameters.
+    """
+    if theme not in {"light", "dark"}:
+        raise ValueError(f"Unsupported theme={theme!r}; expected 'light' or 'dark'.")
+
+    is_dark = theme == "dark"
+    pal = {
+        "fig_bg": "#0E1117" if is_dark else "#FFFFFF",
+        "panel_bg": "#141923" if is_dark else "#FFFFFF",
+        "fg": "#E6EDF3" if is_dark else "#111111",
+        "muted": "#9CA3AF" if is_dark else "#555555",
+        "subtle": "#6E7681" if is_dark else "#8C959F",
+        "hairline": "#30363D" if is_dark else "#D0D7DE",
+        "blue": "#4DA3FF" if is_dark else "#0C5DA5",
+        "green": "#2ECC71" if is_dark else "#008B45",
+        "red": "#F06548" if is_dark else "#C0392B",
+        "purple": "#B388FF" if is_dark else "#6A3D9A",
+        "teal": "#38BDF8" if is_dark else "#009E73",
+        "amber": "#F59E0B" if is_dark else "#D97706",
+    }
+
+    reg_stats = report["regime_statistics"]
+    regime_keys = ("repeat_in_window", "repeat_out_window", "cross_relation", "new_tail", "unseen_pair")
+    short_labels = {
+        "repeat_in_window": "Rep-In",
+        "repeat_out_window": "Rep-Out",
+        "cross_relation": "Cross-Rel",
+        "new_tail": "New-Tail",
+        "unseen_pair": "Unseen",
+    }
+    present_regs = [rk for rk in regime_keys if reg_stats.get(rk, {}).get("available", False)]
+
+    scope_tag = (
+        "Full Test Split"
+        if report.get("full_test_split_verified", False)
+        else (
+            f"Partial ({100.0 * report['evaluation_coverage']:.0f}%)"
+            if math.isfinite(report.get("evaluation_coverage", float("nan")))
+            else "Partial"
+        )
+    )
+
+    with scienceplots_style_context(theme=theme, use_tex=use_tex):
+        fig = plt.figure(figsize=figsize, facecolor=pal["fig_bg"])
+        gs = GridSpec(
+            1,
+            3,
+            figure=fig,
+            width_ratios=[1.18, 1.15, 0.95],
+            wspace=0.28,
+            left=0.062,
+            right=0.988,
+            top=0.88,
+            bottom=0.23,
+        )
+
+        # ---- Panel (a): Stratified MRR Decomposition across Causal Regimes ----
+        ax_a = fig.add_subplot(gs[0, 0])
+        if present_regs:
+            x = np.arange(len(present_regs), dtype=np.float64)
+            bw = 0.25
+            m_raw = np.array([reg_stats[rk]["mrr_raw_reweighted"] for rk in present_regs], dtype=np.float64)
+            m_bas = np.array([reg_stats[rk]["mrr_sphere_base"] for rk in present_regs], dtype=np.float64)
+            m_pst = np.array([reg_stats[rk]["mrr_vmf_post"] for rk in present_regs], dtype=np.float64)
+            se_pst = np.array(
+                [
+                    reg_stats[rk]["mrr_vmf_post_se"]
+                    if math.isfinite(reg_stats[rk]["mrr_vmf_post_se"])
+                    else 0.0
+                    for rk in present_regs
+                ],
+                dtype=np.float64,
+            )
+
+            ax_a.bar(
+                x - bw,
+                m_raw,
+                width=bw,
+                color=pal["red"],
+                alpha=0.72,
+                edgecolor=pal["red"],
+                lw=0.5,
+                label="Raw-norm reweighted",
+            )
+            ax_a.bar(
+                x,
+                m_bas,
+                width=bw,
+                color=pal["blue"],
+                alpha=0.78,
+                edgecolor=pal["blue"],
+                lw=0.5,
+                label=r"Spherical Base $P_0$",
+            )
+            ax_a.bar(
+                x + bw,
+                m_pst,
+                width=bw,
+                yerr=se_pst,
+                capsize=1.8,
+                error_kw={"lw": 0.65, "ecolor": pal["fg"], "capthick": 0.65},
+                color=pal["green"],
+                alpha=0.86,
+                edgecolor=pal["green"],
+                lw=0.5,
+                label=r"RELATE vMF $P_{\mathrm{post}}$",
+            )
+
+            xtick_lbls = []
+            for rk in present_regs:
+                st = reg_stats[rk]
+                star = "*" if st.get("small_sample_warning", False) else ""
+                xtick_lbls.append(f"{short_labels[rk]}{star}\n({100.0 * st['share']:.1f}%)")
+
+            y_max_a = min(1.12, max(float(np.max(np.maximum.reduce([m_raw, m_bas, m_pst + se_pst]))) * 1.28, 0.25))
+            ax_a.set_xticks(x)
+            ax_a.set_xticklabels(xtick_lbls, fontsize=6.0)
+            ax_a.tick_params(axis="x", which="minor", bottom=False, top=False)
+            ax_a.set_ylim(0.0, y_max_a)
+            ax_a.set_ylabel("Filtered MRR")
+            ax_a.legend(loc="upper right", fontsize=5.8)
+
+            macro_b = report.get("macro_mrr_sphere_base", float("nan"))
+            macro_p = report.get("macro_mrr_vmf_post", float("nan"))
+            macro_txt = (
+                f"Macro: {macro_b:.3f}" + r"$\rightarrow$" + f"{macro_p:.3f}"
+                if (math.isfinite(macro_b) and math.isfinite(macro_p))
+                else scope_tag
+            )
+            ax_a.set_title(r"$\mathbf{(a)}$ Stratified regime MRR", loc="left", fontsize=8.0, pad=4.0)
+            ax_a.set_title(macro_txt, loc="right", fontsize=6.1, style="italic", color=pal["muted"], pad=4.0)
+        else:
+            ax_a.text(0.5, 0.5, "No regime statistics", transform=ax_a.transAxes, ha="center", va="center")
+
+        # ---- Panel (b): Empirical Bayes Gate Allocation alpha(z|q) vs. Posterior Responsibility gamma(o*) ----
+        ax_b = fig.add_subplot(gs[0, 1])
+        if present_regs and all("mean_tier_weights" in reg_stats[rk] for rk in present_regs):
+            xb = np.arange(len(present_regs), dtype=np.float64)
+            tw_mat = np.array([reg_stats[rk]["mean_tier_weights"] for rk in present_regs], dtype=np.float64)
+            # Channels: 0=Base P_0, 1=Same-Rel, 2=Cross-Rel, 3=Diffused Basis, 4=Range Prior
+            ch_names = (
+                r"Base $P_0$",
+                "Same-Rel",
+                "Cross-Rel",
+                r"Basis $\mathcal{B}_r$",
+                "Range Prior",
+            )
+            ch_cols = (pal["subtle"], pal["green"], pal["teal"], pal["blue"], pal["amber"])
+            bottom = np.zeros(len(present_regs), dtype=np.float64)
+            for ci in range(5):
+                vals = tw_mat[:, ci]
+                ax_b.bar(
+                    xb,
+                    vals,
+                    width=0.56,
+                    bottom=bottom,
+                    color=ch_cols[ci],
+                    alpha=0.82 if ci > 0 else 0.40,
+                    edgecolor=pal["fig_bg"],
+                    lw=0.45,
+                    label=ch_names[ci],
+                )
+                bottom = bottom + vals
+
+            # Overlay actual posterior responsibility gamma_vMF(o* | q) at ground truth!
+            resp_y = np.array([reg_stats[rk]["mean_vmf_responsibility_all"] for rk in present_regs], dtype=np.float64)
+            ax_b.plot(
+                xb,
+                resp_y,
+                color=pal["purple"],
+                marker="D",
+                markersize=3.6,
+                lw=1.15,
+                ls="-",
+                zorder=7,
+                label=r"Post. $\gamma_{\mathrm{vMF}}(o^*)$",
+            )
+            ax_b.set_xticks(xb)
+            ax_b.set_xticklabels([short_labels[rk] for rk in present_regs], fontsize=6.0)
+            ax_b.tick_params(axis="x", which="minor", bottom=False, top=False)
+            ax_b.set_ylim(0.0, 1.06)
+            ax_b.set_ylabel("Probability mass")
+            ax_b.set_title(r"$\mathbf{(b)}$ Bayes gate $\alpha_z$ & $\gamma_{\mathrm{vMF}}(o^*)$", loc="left", fontsize=8.0, pad=4.0)
+            ax_b.set_title(scope_tag, loc="right", fontsize=6.1, style="italic", color=pal["muted"], pad=4.0)
+            ax_b.legend(
+                loc="upper center",
+                bbox_to_anchor=(0.5, -0.20),
+                ncol=3,
+                fontsize=5.6,
+                columnspacing=0.8,
+                handlelength=1.1,
+            )
+        else:
+            ax_b.text(0.5, 0.5, "Gate weights unavailable", transform=ax_b.transAxes, ha="center", va="center")
+
+        # ---- Panel (c): R_bar Spherical Resultant Tail Calibration ----
+        ax_c = fig.add_subplot(gs[0, 2])
+        rbar_info = report.get("rbar_calibration", {})
+        tail_rb = np.asarray(rbar_info.get("sampled_tail_rbar", np.empty(0)), dtype=np.float64)
+        top_rb = np.asarray(rbar_info.get("sampled_top_rbar", np.empty(0)), dtype=np.float64)
+        n_tail_tot = int(rbar_info.get("total_tail_facets_seen", 0))
+        n_top_tot = int(rbar_info.get("total_top_facets_seen", 0))
+
+        rb_grid = np.linspace(0.0, 1.02, 256)
+        has_any_rb = False
+        if top_rb.size > 0:
+            ecdf_top = np.searchsorted(np.sort(top_rb), rb_grid, side="right") / float(top_rb.size)
+            med_top = float(np.median(top_rb))
+            ax_c.plot(
+                rb_grid,
+                ecdf_top,
+                color=pal["green"],
+                lw=1.2,
+                ls="-",
+                label=rf"Top facets ($\bar{{R}}={med_top:.2f}$)",
+            )
+            has_any_rb = True
+        if tail_rb.size > 0:
+            ecdf_tail = np.searchsorted(np.sort(tail_rb), rb_grid, side="right") / float(tail_rb.size)
+            med_tail = float(np.median(tail_rb))
+            ax_c.fill_between(rb_grid, 0.0, ecdf_tail, color=pal["amber"], alpha=0.14, linewidth=0)
+            ax_c.plot(
+                rb_grid,
+                ecdf_tail,
+                color=pal["amber"],
+                lw=1.2,
+                ls="--",
+                label=rf"$\epsilon$-Tail ($\mathrm{{med}}\,\bar{{R}}={med_tail:.2f}$)",
+            )
+            has_any_rb = True
+
+        ax_c.set_xlim(0.0, 1.05)
+        ax_c.set_ylim(0.0, 1.05)
+        ax_c.set_xlabel(r"Resultant length $\bar{R} = \|\bar{\mu}_j\|_2 / \sqrt{d}$")
+        ax_c.set_ylabel("Empirical CDF")
+        ax_c.set_title(r"$\mathbf{(c)}$ $\bar{R}$-tail calibration", loc="left", fontsize=8.0, pad=4.0)
+        ax_c.set_title(f"tails={n_tail_tot:,}", loc="right", fontsize=6.1, style="italic", color=pal["muted"], pad=4.0)
+        if has_any_rb:
+            ax_c.legend(loc="upper left", fontsize=5.8)
+        else:
+            ax_c.text(
+                0.5,
+                0.5,
+                f"Top={n_top_tot:,}, Tail={n_tail_tot:,}",
+                transform=ax_c.transAxes,
+                ha="center",
+                va="center",
+                fontsize=6.8,
+            )
+
+        if save_path is not None:
+            out_p = Path(save_path)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            fig.savefig(str(out_p), dpi=int(dpi), bbox_inches="tight", facecolor=pal["fig_bg"])
+            if out_p.suffix.lower() != ".pdf":
+                fig.savefig(str(out_p.with_suffix(".pdf")), bbox_inches="tight", facecolor=pal["fig_bg"])
+            if export_svg and out_p.suffix.lower() != ".svg":
+                fig.savefig(str(out_p.with_suffix(".svg")), bbox_inches="tight", facecolor=pal["fig_bg"])
+
+        if show:
+            plt.show()
+        else:
+            plt.close(fig)
+
+    return fig
+
+
+class CorpusContributionAnalyzer:
+    """High-level corpus empirical analyzer for RELATE's methodological contributions (zero single-query cherry-picking).
+
+    Runs a single verified evaluation pass over `data_loader` (`100%` test coverage when `max_batches=None`)
+    and produces publication-ready multi-panel figures + regime-stratified tables proving:
+      1. Spherical Manifold Normalization & Equatorial RGCN Transport (`plot_spherical_mechanism_diagnostics`);
+      2. Causal Regime Gains, Empirical Bayes Gate Routing & `R_bar` Tail Calibration (`plot_regime_and_gate_diagnostics`);
+      3. End-to-End Multi-Process Bayesian Relation Dynamics (`RelationDynamicsVisualizer`).
     """
 
     def __init__(self, trainer: Any, dataset: Any):
         self.trainer = trainer
         self.dataset = dataset
 
-    @staticmethod
-    def _clean_label(raw_name: str, max_len: int = 24) -> str:
-        s = str(raw_name).strip().strip("<>").split("/")[-1].replace("_", " ")
-        return (s[: max_len - 1] + "…") if len(s) > max_len else s
-
-    @staticmethod
-    def vmf_half_angle(kappa_unit: float, density_ratio: float = 0.5) -> float:
-        """Exact vMF iso-density contour half-angle on unit S^{d-1} where p(theta) / p(0) = density_ratio.
-
-        For `log p(x | mu, kappa_unit) = const + kappa_unit * cos(theta)` (where `kappa_unit = ||eta||_2`
-        when `||x||_2 = 1`, or equivalently `kappa_p * sqrt(d)` in RELATE's `sqrt(d)`-scaled convention),
-        solving `exp(kappa_unit * (cos(theta) - 1)) = density_ratio` yields:
-            `theta = arccos(clip(1 + ln(density_ratio) / kappa_unit, -1, 1))`.
-        """
-        if not (0.0 < density_ratio < 1.0):
-            raise ValueError("density_ratio must lie strictly in (0, 1).")
-        if kappa_unit <= 0.0:
-            return math.pi
-        cos_theta = 1.0 + math.log(float(density_ratio)) / float(kappa_unit)
-        return math.acos(float(np.clip(cos_theta, -1.0, 1.0)))
-
-    @staticmethod
-    def build_orthogonal_3d_basis(
-        z_pole_d: torch.Tensor,
-        x_ref_d: torch.Tensor,
-        y_ref_d: torch.Tensor,
-    ) -> torch.Tensor:
-        """Construct a deterministic orthonormal 3D subspace basis `B in R^{d x 3}` via Gram-Schmidt.
-
-        Preserves true linear orthogonal projection `P_3(v) = B^T v` with ZERO `abs()` hemisphere folding,
-        ZERO latitude clamping, and ZERO forced radial inflation onto the 3D shell (points with energy in
-        the orthogonal `(d - 3)` complement naturally project inside the unit 3D ball `||P_3(v)||_2 <= 1`).
-        """
-        device, dtype = z_pole_d.device, torch.float32
-        d = z_pole_d.numel()
-        e_z = F.normalize(z_pole_d.detach().to(dtype), dim=0)
-
-        def _orth_unit(cand: torch.Tensor, existing: list[torch.Tensor]) -> torch.Tensor:
-            v = cand.detach().to(dtype).clone()
-            for u in existing:
-                v = v - torch.dot(v, u) * u
-            if float(v.norm().item()) < 1e-6:
-                # Deterministic canonical basis fallback (100% reproducible, zero torch.randn_like!)
-                for k in range(d):
-                    eb = torch.zeros(d, device=device, dtype=dtype)
-                    eb[k] = 1.0
-                    for u in existing:
-                        eb = eb - torch.dot(eb, u) * u
-                    if float(eb.norm().item()) >= 1e-6:
-                        v = eb
-                        break
-            return F.normalize(v, dim=0)
-
-        e_x = _orth_unit(x_ref_d, [e_z])
-        e_y = _orth_unit(y_ref_d, [e_z, e_x])
-        return torch.stack([e_x, e_y, e_z], dim=1)  # [d, 3]
-
-    @staticmethod
-    def project_orthogonal_3d(
-        vecs_d: torch.Tensor,
-        basis_d3: torch.Tensor,
-        scale: float = 1.0,
-    ) -> np.ndarray:
-        """Exact linear orthogonal projection `x_3d = (vecs_d * scale) @ B` into R^3."""
-        v = vecs_d.detach().to(dtype=torch.float32) * float(scale)
-        return (v @ basis_d3.to(device=v.device, dtype=torch.float32)).cpu().numpy()
-
-    @staticmethod
-    def _draw_wireframe_sphere(ax, radius: float = 1.0, draw_equator: bool = False, eq_color: str = "#7c3aed"):
-        u = np.linspace(0.0, 2.0 * np.pi, 64)
-        v = np.linspace(0.0, np.pi, 36)
-        xs = radius * np.outer(np.cos(u), np.sin(v))
-        ys = radius * np.outer(np.sin(u), np.sin(v))
-        zs = radius * np.outer(np.ones_like(u), np.cos(v))
-        ax.plot_surface(
-            xs, ys, zs, color="#f1f5f9", alpha=0.14, shade=True, linewidth=0, zorder=1
-        )
-        for lat_deg in (-60, -30, 0, 30, 60):
-            lat = math.radians(lat_deg)
-            r_lat = radius * math.cos(lat)
-            z_lat = radius * math.sin(lat)
-            ax.plot(
-                r_lat * np.cos(u),
-                r_lat * np.sin(u),
-                np.full_like(u, z_lat),
-                color="#cbd5e1",
-                lw=0.55 if lat_deg != 0 else 0.85,
-                ls="--" if lat_deg == 0 and not draw_equator else "-",
-                alpha=0.55,
-                zorder=2,
-            )
-        for lon_deg in (0, 60, 120):
-            lon = math.radians(lon_deg)
-            th = np.linspace(0.0, 2.0 * np.pi, 72)
-            ax.plot(
-                radius * np.cos(th) * math.cos(lon),
-                radius * np.cos(th) * math.sin(lon),
-                radius * np.sin(th),
-                color="#cbd5e1",
-                lw=0.5,
-                alpha=0.45,
-                zorder=2,
-            )
-        if draw_equator:
-            ax.plot(
-                radius * np.cos(u),
-                radius * np.sin(u),
-                np.zeros_like(u),
-                color=eq_color,
-                lw=2.1,
-                alpha=0.92,
-                zorder=4,
-            )
-
-    @staticmethod
-    def _draw_learned_cone(
-        ax,
-        axis_3d: np.ndarray,
-        half_angle_rad: float,
-        color: str,
-        weight_alpha: float = 1.0,
-        ls: str = "-",
-        lw: float = 1.7,
-    ):
-        """Draw 3D spotlight cone centered STRICTLY on the projected learned parameter vector `axis_3d`."""
-        vec = np.asarray(axis_3d, dtype=np.float64)
-        proj_norm = float(np.linalg.norm(vec))
-        if proj_norm < 1e-6:
-            return
-        c = vec / proj_norm
-        ang = float(np.clip(half_angle_rad, 0.03, 0.48 * math.pi))
-
-        ref = np.array([0.0, 0.0, 1.0]) if abs(c[2]) < 0.9 else np.array([0.0, 1.0, 0.0])
-        e1 = np.cross(c, ref)
-        e1 /= np.linalg.norm(e1) + 1e-12
-        e2 = np.cross(c, e1)
-
-        phi = np.linspace(0.0, 2.0 * np.pi, 64)
-        ca, sa = math.cos(ang), math.sin(ang)
-        rim = ca * c[None, :] + sa * (
-            np.cos(phi)[:, None] * e1[None, :] + np.sin(phi)[:, None] * e2[None, :]
-        )
-
-        # Scale cone opacity monotonically with learned posterior mixture weight alpha_{q, j}
-        w_scale = float(np.clip(0.35 + 0.65 * weight_alpha, 0.25, 1.0))
-        s_rad = np.linspace(0.0, 1.0, 10)
-        SS, PP = np.meshgrid(s_rad, phi)
-        rim_grid = ca * c[None, None, :] + sa * (
-            np.cos(PP)[..., None] * e1[None, None, :] + np.sin(PP)[..., None] * e2[None, None, :]
-        )
-        cone_pts = SS[..., None] * rim_grid
-        ax.plot_surface(
-            cone_pts[..., 0],
-            cone_pts[..., 1],
-            cone_pts[..., 2],
-            color=color,
-            alpha=0.18 * w_scale,
-            shade=False,
-            linewidth=0,
-            zorder=5,
-        )
-
-        th = np.linspace(0.0, ang, 12)
-        TH, PH = np.meshgrid(th, phi)
-        cap_pts = np.cos(TH)[..., None] * c[None, None, :] + np.sin(TH)[..., None] * (
-            np.cos(PH)[..., None] * e1[None, None, :] + np.sin(PH)[..., None] * e2[None, None, :]
-        )
-        ax.plot_surface(
-            cap_pts[..., 0],
-            cap_pts[..., 1],
-            cap_pts[..., 2],
-            color=color,
-            alpha=0.28 * w_scale,
-            shade=False,
-            linewidth=0,
-            zorder=6,
-        )
-        ax.plot(rim[:, 0], rim[:, 1], rim[:, 2], color=color, lw=lw, ls=ls, alpha=0.92 * w_scale, zorder=7)
-        # Draw central axis ray ending at its true projected length `proj_norm <= 1` + unit tip marker
-        ax.plot(
-            [0.0, vec[0]],
-            [0.0, vec[1]],
-            [0.0, vec[2]],
-            color=color,
-            lw=lw + 0.3,
-            ls=ls,
-            alpha=0.95,
-            zorder=8,
-        )
-
     @torch.no_grad()
-    def plot_three_panel_decomposition(
+    def run_all(
         self,
         data_loader: Any,
         ent_answers: dict,
         *,
-        case_index: int = 0,
-        min_base_rank: int = 10,
-        max_post_rank: int = 1,
-        target_regime: Optional[str] = None,
-        require_norm_bias: bool = False,
-        density_ratio: float = 0.5,
-        max_facets_to_draw: int = 3,
+        out_dir: str = "figures/corpus_analysis",
+        layout: str = "cartesian",
+        include_schematic: bool = False,
+        theme: str = "light",
         max_batches: Optional[int] = None,
-        save_path: Optional[str] = None,
+        dpi: int = 600,
         show: bool = True,
     ) -> dict[str, Any]:
-        """Scan test set transparently, disclose exact selection statistics, and render the 3-panel figure.
+        out_root = Path(out_dir)
+        out_root.mkdir(parents=True, exist_ok=True)
 
-        Returns a dictionary containing full population selection statistics (`total_evaluated`,
-        `matching_count`, `matching_share`, `norm_bias_helped_share`) alongside the selected case's
-        exact geometric diagnostics (learned cosine angles, facet weights, concentrations, and ranks).
-        """
-        model = self.trainer.model
-        model.eval()
-        if getattr(model, "inductive_composer", None) is None:
-            raise RuntimeError("SphericalQualitativeVisualizer requires `use_inductive_repr=True`.")
-
-        id2ent, id2rel = build_readable_maps(self.dataset)
-        reg_eval = HistoricalRegimeEvaluator(dataset=self.dataset)
-        d = int(model.embedding_dim)
-        sqrt_d = math.sqrt(float(d))
-        raw_r = int(self.dataset.raw_num_rels)
-
-        # Raw static table norm ||e_raw||_2 / sqrt(d) (true ratio against spherical radius sqrt(d), NO clip!)
-        e_raw_table = model.ent_embedding.detach().float()
-        raw_radius_ratio = e_raw_table.norm(dim=-1) / sqrt_d  # [N]
-
-        total_queries = 0
-        eligible_records: list[dict[str, Any]] = []
-        norm_helped_among_base_errors = 0
-        total_base_errors = 0
-
-        iterator = (
-            islice(data_loader, max_batches) if max_batches is not None else data_loader
+        mech_report = plot_spherical_mechanism_diagnostics(
+            trainer=self.trainer,
+            dataset=self.dataset,
+            data_loader=data_loader,
+            ent_answers=ent_answers,
+            theme=theme,
+            layout=layout,
+            include_schematic=include_schematic,
+            max_batches=max_batches,
+            dpi=dpi,
+            save_path=str(out_root / "fig1_spherical_mechanism_corpus.png"),
+            show=show,
         )
-        for batch_idx, batch in enumerate(iterator):
-            (
-                history_graphs,
-                target_quads,
-                _ht,
-                history_times,
-                target_time,
-                global_history,
-                global_history_times,
-            ) = self.trainer._prepare_batch(batch)
+        print(format_spherical_diagnostics_table(mech_report))
 
-            try:
-                model(
-                    history_graphs=history_graphs,
-                    target_quads=target_quads,
-                    history_times=history_times,
-                    target_time=target_time,
-                    global_history=global_history,
-                    global_history_times=global_history_times,
-                    _return_pair_only=True,
-                    _capture_qualitative=True,
-                )
-            except TypeError:
-                # Backward-compatible fallback if Model cell has not been re-executed yet
-                model(
-                    history_graphs=history_graphs,
-                    target_quads=target_quads,
-                    history_times=history_times,
-                    target_time=target_time,
-                    global_history=global_history,
-                    global_history_times=global_history_times,
-                    _return_pair_only=True,
-                )
-            aux = model.last_auxiliary
-            if aux is None or "comp_pair_ent_score" not in aux:
-                continue
+        fig_regime = plot_regime_and_gate_diagnostics(
+            mech_report,
+            theme=theme,
+            dpi=dpi,
+            save_path=str(out_root / "fig2_regime_gate_rbar_corpus.png"),
+            show=show,
+        )
 
-            q2p = aux["q_to_pair"]
-            post_scores = aux["pair_ent_score"][q2p]
-            base_scores = aux["comp_pair_ent_score"][q2p]
-            targets = target_quads[:, 2].long()
-
-            flt = RankingEvaluator.lookup_entity_answers(target_quads, ent_answers)
-            r_post = compute_filtered_ranks(post_scores, targets, flt).cpu().numpy()
-            r_base = compute_filtered_ranks(base_scores, targets, flt).cpu().numpy()
-
-            times_ref = global_history_times if global_history_times else history_times
-            t_first = int(target_quads[0, 3].item())
-            window_start = int(min(times_ref)) if times_ref else t_first
-            reg_labels = [
-                reg_eval.classify_query(int(s), int(r), int(o), int(t), window_start)["regime"]
-                for s, r, o, t in target_quads[:, :4].detach().cpu().tolist()
-            ]
-
-            total_queries += int(target_quads.size(0))
-            base_err_mask = r_base > 1
-            total_base_errors += int(base_err_mask.sum())
-
-            cand_q_indices = []
-            for qi in range(target_quads.size(0)):
-                reg_name = reg_labels[qi]
-                if target_regime is not None and reg_name != target_regime:
-                    continue
-                if int(r_post[qi]) <= int(max_post_rank) and int(r_base[qi]) >= int(min_base_rank):
-                    cand_q_indices.append(qi)
-
-            if not cand_q_indices and not base_err_mask.any():
-                continue
-
-            if "_qual_ent_state" in aux:
-                ent_state = aux["_qual_ent_state"]
-                rel_state = aux["_qual_rel_state"]
-                pair_queries = aux["_qual_pair_queries"]
-                q_to_pair_chk = q2p
-                facet_bundle = aux["_qual_facet_bundle"]
-                q_sub = aux["_qual_q_sub_state"]
-                q_rel = aux["_qual_q_rel_state"]
-                trace_snap = aux.get("_qual_transport_trace")
-            else:
-                # Exact RMS spherical_project fallback (matching `x / sqrt(mean(x^2) + 1e-6)` to 0.0 diff!)
-                def _exact_sph_proj(x: torch.Tensor) -> torch.Tensor:
-                    return x / torch.sqrt(x.square().mean(dim=-1, keepdim=True) + 1e-6)
-
-                rgcn0 = model.evolution.evolution_blocks.local_extractor.rgcn
-                rgcn1 = model.evolution.evolution_blocks.local_extractor.rgcn1
-                rgcn0.capture_transport_trace = True
-                rgcn1.capture_transport_trace = True
-                try:
-                    local_graphs = list(history_graphs)[-model.L :]
-                    local_times = list(history_times)[-model.L :] if history_times is not None else None
-                    g_graphs = (
-                        list(global_history)[-model.max_global_len :]
-                        if global_history is not None
-                        else local_graphs
-                    )
-                    g_times = (
-                        list(global_history_times)[-model.max_global_len :]
-                        if global_history_times is not None
-                        else local_times
-                    )
-                    init_rel = model.relation_embedding()
-                    if model.ratk is not None:
-                        rel_raw, aux_r = model.ratk(init_rel, g_graphs, g_times, target_time)
-                    else:
-                        rel_raw = init_rel
-                        aux_r = {
-                            "relation_dynamics_emb": _exact_sph_proj(rel_raw),
-                            "evidence_log_kernel": rel_raw.new_full(
-                                (model.num_rels, len(g_graphs)), -math.log(max(len(g_graphs), 1))
-                            ),
-                        }
-                    ent_raw_evol, _, _, _ = model.evolution(
-                        local_graphs,
-                        model.ent_embedding,
-                        rel_raw,
-                        local_times,
-                        target_time,
-                        time_interval=model.time_interval,
-                        return_all=True,
-                    )
-                    ent_state = _exact_sph_proj(ent_raw_evol)
-                    rel_state = _exact_sph_proj(rel_raw)
-                    pair_queries, q_to_pair_chk = model._cached_pair_queries(target_quads)
-                    pair_enc = getattr(model.ent_decoder, "encode_pair_representations", None)
-                    q_sub, q_rel, facet_bundle, _ = model.inductive_composer(
-                        ent_norm=ent_state,
-                        rel_norm=rel_state,
-                        dynamics_emb=aux_r["relation_dynamics_emb"],
-                        log_kernel=aux_r["evidence_log_kernel"],
-                        local_history=local_graphs,
-                        global_history=g_graphs,
-                        pair_queries=pair_queries,
-                        pair_encoder=pair_enc,
-                    )
-                    trace_snap = rgcn1.last_transport_trace or rgcn0.last_transport_trace
-                finally:
-                    rgcn0.capture_transport_trace = False
-                    rgcn1.capture_transport_trace = False
-                    rgcn0.last_transport_trace = None
-                    rgcn1.last_transport_trace = None
-
-            eta_0_pairs = (
-                facet_bundle.get("precomputed_eta_comp")
-                if facet_bundle is not None and facet_bundle.get("precomputed_eta_comp") is not None
-                else model.ent_decoder.encode_pair_representations(q_sub, q_rel)
+        ratk_stats = None
+        if getattr(self.trainer.model, "ratk", None) is not None:
+            dyn_viz = RelationDynamicsVisualizer(trainer=self.trainer, dataset=self.dataset)
+            ratk_stats = dyn_viz.plot_heatmap(
+                loader=data_loader,
+                relations_per_expert=3,
+                metric="allocation",
+                theme=theme,
+                dpi=dpi,
+                max_batches=max_batches,
+                save_path=str(out_root / "fig3_ratk_expert_allocation.png"),
+                show=show,
             )
-            comp_pair_chk = torch.mm(eta_0_pairs, ent_state.transpose(1, 0)) / sqrt_d
-
-            # Verify exact numerical identity between base_scores and torch.mm(eta_0, ent_state^T)/sqrt(d)
-            max_base_diff = float((comp_pair_chk[q_to_pair_chk] - base_scores).abs().max().item())
-            if max_base_diff > 1e-3:
-                raise AssertionError(f"Base score mismatch detected ({max_base_diff:.3e})!")
-
-            # Counterfactual Raw-Norm Test (Section 3.5): compare scoring eta_0 against unnormalized
-            # raw norms ||e_raw||_2 * e_hat / sqrt(d) vs. unit-sphere normalized e_hat(t)!
-            e_hat_unit = F.normalize(ent_state.float(), dim=-1)
-            e_with_raw_norm = e_hat_unit * e_raw_table.norm(dim=-1, keepdim=True).to(e_hat_unit.device)
-            raw_norm_pair_logits = (eta_0_pairs.float() @ e_with_raw_norm.T) / sqrt_d
-            raw_norm_scores = raw_norm_pair_logits[q_to_pair_chk]
-            r_raw_norm = compute_filtered_ranks(raw_norm_scores, targets, flt).cpu().numpy()
-            if base_err_mask.any():
-                norm_helped_among_base_errors += int((r_base[base_err_mask] < r_raw_norm[base_err_mask]).sum())
-
-            if facet_bundle is None or len(facet_bundle.get("eff_list", [])) == 0:
-                continue
-
-            act_pairs = facet_bundle["active_pairs"]
-            pair_to_act = torch.full((pair_queries.size(0),), -1, device=act_pairs.device, dtype=torch.long)
-            pair_to_act[act_pairs] = torch.arange(act_pairs.numel(), device=act_pairs.device)
-
-            rgcn1_layer = model.evolution.evolution_blocks.local_extractor.rgcn1
-            for qi in cand_q_indices:
-                pi = int(q_to_pair_chk[qi].item())
-                ai = int(pair_to_act[pi].item())
-                if ai < 0:
-                    continue
-                valid_f = facet_bundle["facet_valid"][ai]
-                if not bool(valid_f.any().item()):
-                    continue
-
-                norm_gain = int(r_raw_norm[qi]) - int(r_base[qi])
-                if require_norm_bias and norm_gain <= 0:
-                    continue
-
-                s_id, r_id, o_id, t_val = [int(x) for x in target_quads[qi, :4].tolist()]
-                # Strictly mask BOTH filtered true answers AND ground-truth o_id to get exact top-1 impostor
-                base_masked = mask_filtered_scores(
-                    base_scores[qi : qi + 1].clone(),
-                    targets[qi : qi + 1],
-                    [flt[qi]],
-                    strict=True,
-                )[0]
-                base_masked[o_id] = -1e9
-                imp_top1_id = int(base_masked.argmax().item())
-
-                raw_masked = mask_filtered_scores(
-                    raw_norm_scores[qi : qi + 1].clone(),
-                    targets[qi : qi + 1],
-                    [flt[qi]],
-                    strict=True,
-                )[0]
-                raw_masked[o_id] = -1e9
-                raw_imp_top1_id = int(raw_masked.argmax().item())
-
-                eligible_records.append(
-                    {
-                        "batch_idx": batch_idx,
-                        "qi": qi,
-                        "s_id": s_id,
-                        "r_id": r_id,
-                        "o_id": o_id,
-                        "t_val": t_val,
-                        "regime": reg_labels[qi],
-                        "rank_post": int(r_post[qi]),
-                        "rank_base_sphere": int(r_base[qi]),
-                        "rank_base_rawnorm": int(r_raw_norm[qi]),
-                        "norm_rank_gain": norm_gain,
-                        "imp_sphere_id": imp_top1_id,
-                        "imp_rawnorm_id": raw_imp_top1_id,
-                        "eta_0": eta_0_pairs[pi].detach().cpu(),
-                        "ent_state": ent_state.detach().cpu(),
-                        "comp_log_alpha": float(facet_bundle["comp_log_alpha"][ai].item()),
-                        "facet_eta": facet_bundle["facet_eta"][ai][valid_f].detach().cpu(),
-                        "facet_kappa": facet_bundle["facet_kappa"][ai][valid_f].detach().cpu(),
-                        "facet_log_alpha": facet_bundle["facet_log_alpha"][ai][valid_f].detach().cpu(),
-                        "facet_ent_id": facet_bundle["facet_ent_id"][ai][valid_f].detach().cpu(),
-                        "u_pole_rel": (
-                            F.normalize(
-                                rgcn1_layer.rel_normal_proj(
-                                    rel_state[r_id : r_id + 1].to(rgcn1_layer.rel_normal_proj.weight.dtype)
-                                )[0],
-                                dim=0,
-                            ).detach().cpu()
-                        ),
-                        "transport_trace": (
-                            {k: v.cpu() for k, v in trace_snap.items()} if trace_snap is not None else None
-                        ),
-                    }
-                )
-
-        disclosure = {
-            "total_evaluated_queries": total_queries,
-            "selection_rule": (
-                f"rank_post <= {max_post_rank} AND rank_base >= {min_base_rank}"
-                + (f" AND regime == '{target_regime}'" if target_regime else "")
-                + (" AND rank_rawnorm > rank_base_sphere" if require_norm_bias else "")
-            ),
-            "matching_queries_count": len(eligible_records),
-            "matching_queries_share": len(eligible_records) / max(total_queries, 1),
-            "sphere_norm_improved_rank_over_rawnorm_share": (
-                norm_helped_among_base_errors / max(total_base_errors, 1)
-            ),
-        }
-        print(
-            f"[Selection Disclosure] Rule: ({disclosure['selection_rule']}) | "
-            f"Matched: {disclosure['matching_queries_count']}/{disclosure['total_evaluated_queries']} "
-            f"({100.0 * disclosure['matching_queries_share']:.2f}%) | "
-            f"Spherical norm improved base rank over raw norms on "
-            f"{100.0 * disclosure['sphere_norm_improved_rank_over_rawnorm_share']:.1f}% of non-top1 queries."
-        )
-
-        if not eligible_records:
-            raise ValueError(f"No queries matched rule: {disclosure['selection_rule']}")
-
-        sel_idx = max(0, min(int(case_index), len(eligible_records) - 1))
-        rec = eligible_records[sel_idx]
-
-        # Extract unit-sphere states & sort facets STRICTLY by descending posterior mixture weight alpha_{q, j}
-        s_id, r_id, o_id, t_val = rec["s_id"], rec["r_id"], rec["o_id"], rec["t_val"]
-        imp_sph_id = rec["imp_sphere_id"]
-        imp_raw_id = rec["imp_rawnorm_id"]
-
-        e_unit = F.normalize(rec["ent_state"].float(), dim=-1)  # [N, d], ||e|| = 1
-        eta_0 = rec["eta_0"].float()                            # [d]
-        mu_0_unit = F.normalize(eta_0, dim=0)
-        kappa_0_unit = float(eta_0.norm().item()) / sqrt_d * sqrt_d  # ||eta_0||_2 / sqrt(d) * 1? Wait:
-        # In ConvTransE: comp_logits = <eta_0, e_state> / sqrt(d) = <eta_0, sqrt(d) * e_unit> / sqrt(d) = <eta_0, e_unit>!
-        # Thus on unit S^{d-1}, the exact natural parameter norm is ||eta_0||_2!
-        kappa_0_on_unit_sphere = float(eta_0.norm().item())
-
-        f_eta = rec["facet_eta"].float()
-        f_log_a = rec["facet_log_alpha"].float()
-        f_kap = rec["facet_kappa"].float()  # kappa_p * R_bar; on unit S^{d-1}, natural norm is f_kap * sqrt(d) = ||f_eta||_2 / sqrt(d)?
-        # Check ConvTransE line 1891: raw_f = <facet_eta, e_state> / sqrt(d) = <facet_eta, e_unit>!
-        # And z_eff = facet_kappa * sqrt(d) = ||facet_eta||_2!
-        f_ent_ids = rec["facet_ent_id"].long()
-
-        f_ord = torch.argsort(f_log_a, descending=True)
-        f_eta = f_eta[f_ord]
-        f_log_a = f_log_a[f_ord]
-        f_kap = f_kap[f_ord]
-        f_ent_ids = f_ent_ids[f_ord]
-        f_alpha = f_log_a.exp()
-        alpha_0 = math.exp(rec["comp_log_alpha"])
-
-        # Deterministic Orthogonal 3D Projection Basis B = [e_x, e_y, u_pole_r]:
-        # z-axis = relation polar normal u_pole_r; x-axis = orthogonalized true target direction;
-        # y-axis = orthogonalized primary learned direction (mu_0 or mu_facet_1)
-        u_pole_unit = F.normalize(rec["u_pole_rel"].float(), dim=0)
-        basis_3d = self.build_orthogonal_3d_basis(
-            z_pole_d=u_pole_unit,
-            x_ref_d=e_unit[o_id],
-            y_ref_d=mu_0_unit,
-        )
-
-        # Deterministic background sample (fixed stride, zero randomness)
-        step_bg = max(1, e_unit.size(0) // 180)
-        bg_ids = torch.arange(0, e_unit.size(0), step_bg)
-
-        # Names
-        r_raw_idx = r_id % raw_r
-        r_name = self._clean_label(id2rel.get(r_raw_idx, f"rel_{r_raw_idx}"), 28)
-        if r_id >= raw_r:
-            r_name = f"{r_name} (inv)"
-        s_name = self._clean_label(id2ent.get(s_id, f"ent_{s_id}"), 24)
-        o_name = self._clean_label(id2ent.get(o_id, f"ent_{o_id}"), 22)
-        imp_sph_name = self._clean_label(id2ent.get(imp_sph_id, f"ent_{imp_sph_id}"), 20)
-        imp_raw_name = self._clean_label(id2ent.get(imp_raw_id, f"ent_{imp_raw_id}"), 20)
-
-        # Exact cosine alignments in full R^d (disclosed honestly on plot!)
-        cos_mu0_true = float(torch.dot(mu_0_unit, e_unit[o_id]).item())
-        cos_mu0_imp = float(torch.dot(mu_0_unit, e_unit[imp_sph_id]).item())
-        mu1_unit = F.normalize(f_eta[0], dim=0)
-        cos_mu1_true = float(torch.dot(mu1_unit, e_unit[o_id]).item())
-
-        # Create 3-Panel Orthographic Figure with clean non-overlapping header & caption layout
-        fig = plt.figure(figsize=(16.5, 6.6), facecolor="white")
-        gs = GridSpec(1, 3, figure=fig, wspace=0.05, left=0.02, right=0.98, top=0.73, bottom=0.17)
-        axes = [fig.add_subplot(gs[0, i], projection="3d") for i in range(3)]
-
-        # Compute unclipped axis limit large enough to enclose all plotted raw-norm vectors (>= 1.45)
-        raw_ratios_cpu = raw_radius_ratio.cpu()
-        max_plot_r = max(
-            1.45,
-            float(raw_ratios_cpu[imp_raw_id].item()) * 1.12,
-            float(raw_ratios_cpu[imp_sph_id].item()) * 1.12,
-            float(raw_ratios_cpu[o_id].item()) * 1.12,
-        )
-        max_plot_r = min(max_plot_r, 2.6)
-
-        for idx_ax, ax in enumerate(axes):
-            lim = max_plot_r if idx_ax == 0 else 1.28
-            ax.set_xlim(-lim, lim)
-            ax.set_ylim(-lim, lim)
-            ax.set_zlim(-lim, lim)
-            ax.set_box_aspect((1, 1, 1))
-            ax.set_proj_type("ortho")
-            ax.view_init(elev=19, azim=6)
-            ax.set_axis_off()
-
-        # ---------------- PANEL (a): Base Score (Norm & Learned Single Direction eta_0) ----------------
-        ax_a = axes[0]
-        self._draw_wireframe_sphere(ax_a, radius=1.0, draw_equator=False)
-        bg_raw_3d = self.project_orthogonal_3d(
-            e_unit[bg_ids] * raw_ratios_cpu[bg_ids, None].clamp(max=max_plot_r * 0.95), basis_3d
-        )
-        ax_a.scatter(
-            bg_raw_3d[:, 0], bg_raw_3d[:, 1], bg_raw_3d[:, 2],
-            s=8, c="#94a3b8", alpha=0.25, depthshade=False, zorder=3,
-        )
-
-        # Spotlight cone centered STRICTLY on learned Base direction mu_0 = eta_0 / ||eta_0||_2!
-        # Use max(kappa_0, 1.0) ONLY when kappa_0 -> 0 in early untrained epochs, and print exact kappa_0 in title!
-        mu0_3d = self.project_orthogonal_3d(mu_0_unit[None, :], basis_3d)[0]
-        ang_base = self.vmf_half_angle(max(kappa_0_on_unit_sphere, 1e-3), density_ratio=density_ratio)
-        self._draw_learned_cone(ax_a, mu0_3d, ang_base, color="#dc2626", weight_alpha=1.0, lw=1.8)
-
-        # Plot True Target, Base Sphere Top-1 Impostor, and Raw-Norm Top-1 Impostor at TRUE radial scale ||e_raw||/sqrt(d)
-        r_true_raw = float(raw_ratios_cpu[o_id].item())
-        r_imps_raw = float(raw_ratios_cpu[imp_sph_id].item())
-        r_impr_raw = float(raw_ratios_cpu[imp_raw_id].item())
-
-        p_true_a = self.project_orthogonal_3d(
-            (e_unit[o_id] * min(r_true_raw, max_plot_r * 0.95))[None, :], basis_3d
-        )[0]
-        p_imps_a = self.project_orthogonal_3d(
-            (e_unit[imp_sph_id] * min(r_imps_raw, max_plot_r * 0.95))[None, :], basis_3d
-        )[0]
-        p_impr_a = self.project_orthogonal_3d(
-            (e_unit[imp_raw_id] * min(r_impr_raw, max_plot_r * 0.95))[None, :], basis_3d
-        )[0]
-
-        ax_a.scatter(*p_true_a, s=150, marker="*", c="#16a34a", edgecolors="#052e16", linewidths=0.9, zorder=10)
-        ax_a.plot([0, p_imps_a[0]], [0, p_imps_a[1]], [0, p_imps_a[2]], color="#dc2626", lw=1.2, ls=":", alpha=0.8, zorder=8)
-        ax_a.scatter(*p_imps_a, s=68, marker="o", c="#dc2626", edgecolors="white", linewidths=0.8, zorder=9)
-        if imp_raw_id != imp_sph_id:
-            ax_a.plot([0, p_impr_a[0]], [0, p_impr_a[1]], [0, p_impr_a[2]], color="#ea580c", lw=1.4, ls="-", alpha=0.85, zorder=8)
-            ax_a.scatter(*p_impr_a, s=72, marker="^", c="#ea580c", edgecolors="white", linewidths=0.8, zorder=9)
-
-        raw_callout = (
-            f"  |  ▲ Raw-Norm #1: {imp_raw_name} ($\\|e\\|/\\sqrt{{d}}={r_impr_raw:.2f}$)"
-            if imp_raw_id != imp_sph_id
-            else ""
-        )
-        ax_a.set_title(
-            f"(a) Base Score ($\\eta_0$: Norm & Single Direction)\n"
-            f"Sphere Rank #{rec['rank_base_sphere']} vs. Raw-Norm Rank #{rec['rank_base_rawnorm']}\n"
-            f"$\\cos(\\mu_0, e_{{\\mathrm{{true}}}})={cos_mu0_true:.2f}$, $\\cos(\\mu_0, e_{{\\mathrm{{top1}}}})={cos_mu0_imp:.2f}$",
-            fontsize=10.0,
-            fontweight="bold",
-            color="#991b1b",
-            pad=10,
-        )
-        ax_a.text2D(
-            0.5,
-            0.02,
-            f"● Sphere #1: {imp_sph_name} ($\\|e\\|/\\sqrt{{d}}={r_imps_raw:.2f}$){raw_callout}",
-            transform=ax_a.transAxes,
-            fontsize=7.8,
-            color="#991b1b",
-            ha="center",
-        )
-        ax_a.text2D(
-            0.5,
-            -0.05,
-            f"★ Ground Truth: {o_name} ($\\|e\\|/\\sqrt{{d}}={r_true_raw:.2f}$)",
-            transform=ax_a.transAxes,
-            fontsize=8.0,
-            fontweight="bold",
-            color="#166534",
-            ha="center",
-        )
-
-        # ---------------- PANEL (b): Equatorial Transport (Direct Hook Pre vs. Post Pi_{u_r}^perp) ----------------
-        ax_b = axes[1]
-        self._draw_wireframe_sphere(ax_b, radius=1.0, draw_equator=True, eq_color="#7c3aed")
-        # Draw North Pole u_hat_r(t)
-        ax_b.plot([0, 0], [0, 0], [0, 1.12], color="#7c3aed", lw=1.6, ls="--", zorder=6)
-        ax_b.scatter(0, 0, 1.0, s=65, c="#7c3aed", edgecolors="white", linewidths=0.8, zorder=9)
-        ax_b.text(0.0, 0.0, 1.18, "Relation Pole $\\hat{u}_r(t)$", fontsize=8.4, fontweight="bold", color="#6d28d9", ha="center")
-
-        trace = rec["transport_trace"]
-        mean_abs_cos_pre = float("nan")
-        mean_abs_cos_post = float("nan")
-        mean_abs_cos_final = float((e_unit[bg_ids] @ u_pole_unit).abs().mean().item())
-
-        if trace is not None and trace["edge_type"].numel() > 0:
-            et = trace["edge_type"]
-            # Prefer edges of the exact query relation r_id; otherwise show active snapshot edges projected wrt their own pole,
-            # or edges matching r_id % raw_r so the pole axis [0, 0, 1] is 100% consistent with u_pole_unit!
-            rel_mask = et == r_id
-            if int(rel_mask.sum().item()) < 3:
-                rel_mask = (et % raw_r) == (r_id % raw_r)
-
-            if bool(rel_mask.any().item()):
-                idx_tr = torch.nonzero(rel_mask, as_tuple=False).squeeze(-1)[:24]
-                v_pre = F.normalize(trace["x_src_pre_transport"][idx_tr].float(), dim=-1)
-                v_post = F.normalize(trace["msg_post_transport"][idx_tr].float(), dim=-1)
-                pole_edge = F.normalize(trace["u_pole"][r_id].float(), dim=0)
-                b_tr = self.build_orthogonal_3d_basis(pole_edge, e_unit[o_id], mu_0_unit)
-            else:
-                # Fallback when r_id had 0 edges in the L=2 local window: show top-24 active snapshot edges wrt dominant local relation pole
-                dom_r = int(torch.bincount(et).argmax().item())
-                idx_tr = torch.nonzero(et == dom_r, as_tuple=False).squeeze(-1)[:24]
-                v_pre = F.normalize(trace["x_src_pre_transport"][idx_tr].float(), dim=-1)
-                v_post = F.normalize(trace["msg_post_transport"][idx_tr].float(), dim=-1)
-                pole_edge = F.normalize(trace["u_pole"][dom_r].float(), dim=0)
-                b_tr = self.build_orthogonal_3d_basis(pole_edge, e_unit[o_id], mu_0_unit)
-
-            mean_abs_cos_pre = float((v_pre @ pole_edge).abs().mean().item())
-            mean_abs_cos_post = float((v_post @ pole_edge).abs().mean().item())
-
-            pre_3d = self.project_orthogonal_3d(v_pre, b_tr)
-            post_3d = self.project_orthogonal_3d(v_post, b_tr)
-            ax_b.scatter(pre_3d[:, 0], pre_3d[:, 1], pre_3d[:, 2], s=26, c="#94a3b8", alpha=0.75, zorder=6)
-            ax_b.scatter(post_3d[:, 0], post_3d[:, 1], post_3d[:, 2], s=34, c="#7c3aed", alpha=0.92, zorder=8)
-            for j in range(pre_3d.shape[0]):
-                ax_b.plot(
-                    [pre_3d[j, 0], post_3d[j, 0]],
-                    [pre_3d[j, 1], post_3d[j, 1]],
-                    [pre_3d[j, 2], post_3d[j, 2]],
-                    color="#8b5cf6", lw=0.95, ls="--", alpha=0.65, zorder=7,
-                )
-
-        # Also plot final decoder entity positions e_hat(t) for True Target & Base Impostor on Panel (b)
-        p_true_unit = self.project_orthogonal_3d(e_unit[o_id : o_id + 1], basis_3d)[0]
-        p_imps_unit = self.project_orthogonal_3d(e_unit[imp_sph_id : imp_sph_id + 1], basis_3d)[0]
-        ax_b.scatter(*p_true_unit, s=150, marker="*", c="#16a34a", edgecolors="#052e16", linewidths=0.9, zorder=10)
-        ax_b.scatter(*p_imps_unit, s=58, marker="o", c="#dc2626", edgecolors="white", linewidths=0.8, zorder=9)
-
-        ax_b.set_title(
-            f"(b) Equatorial Transport ($\\Pi_{{\\hat{{u}}_r}}^\\perp$ Forward Hook)\n"
-            f"RGCN Msg $|\\cos\\theta_{{\\mathrm{{pole}}}}|$: ${mean_abs_cos_pre:.2f} \\rightarrow {mean_abs_cos_post:.3f}$\n"
-            f"Decoder $\\hat{{E}}(t)$ Mean $|\\cos\\theta_{{\\mathrm{{pole}}}}|={mean_abs_cos_final:.2f}$",
-            fontsize=10.0,
-            fontweight="bold",
-            color="#5b21b6",
-            pad=10,
-        )
-
-        # ---------------- PANEL (c): Multi-Facet vMF Mixture (Learned Facets & Exact kappa Contours) ----------------
-        ax_c = axes[2]
-        self._draw_wireframe_sphere(ax_c, radius=1.0, draw_equator=True, eq_color="#c4b5fd")
-        bg_unit_3d = self.project_orthogonal_3d(e_unit[bg_ids], basis_3d)
-        ax_c.scatter(
-            bg_unit_3d[:, 0], bg_unit_3d[:, 1], bg_unit_3d[:, 2],
-            s=8, c="#94a3b8", alpha=0.22, depthshade=False, zorder=3,
-        )
-
-        # Only draw Base cone in Panel (c) if Base regime actually carries non-trivial posterior mass (>= 0.12)
-        if alpha_0 >= 0.12:
-            self._draw_learned_cone(
-                ax_c, mu0_3d, ang_base, color="#3b82f6", weight_alpha=alpha_0, ls="--", lw=1.1
-            )
-
-        facet_colors = ("#16a34a", "#0d9488", "#d97706", "#6366f1")
-        n_draw = min(int(max_facets_to_draw), int(f_eta.size(0)))
-        facet_summaries = []
-        for fj in range(n_draw):
-            eta_j = f_eta[fj]
-            mu_j_unit = F.normalize(eta_j, dim=0)
-            # Exact natural-parameter norm on unit S^{d-1} is z_eff = facet_kappa * sqrt(d) = ||facet_eta||_2!
-            kappa_j_unit = float(f_kap[fj].item()) * sqrt_d
-            ang_j = self.vmf_half_angle(kappa_j_unit, density_ratio=density_ratio)
-            alpha_j = float(f_alpha[fj].item())
-            ent_j = int(f_ent_ids[fj].item())
-            is_tail = ent_j < 0
-
-            mu_j_3d = self.project_orthogonal_3d(mu_j_unit[None, :], basis_3d)[0]
-            col_j = "#d97706" if is_tail else facet_colors[min(fj, len(facet_colors) - 1)]
-            self._draw_learned_cone(
-                ax_c,
-                mu_j_3d,
-                ang_j,
-                color=col_j,
-                weight_alpha=min(1.0, alpha_j / max(float(f_alpha[0].item()), 1e-6)),
-                ls="--" if is_tail else "-",
-                lw=1.9 if fj == 0 else 1.4,
-            )
-            tag_j = (
-                "Residual $\\bar{R}$-Tail"
-                if is_tail
-                else self._clean_label(id2ent.get(ent_j, f"ent_{ent_j}"), 18)
-            )
-            facet_summaries.append(
-                f"F#{fj+1} ({tag_j}): $\\alpha={alpha_j:.2f}, \\theta_{{50\\%}}={math.degrees(ang_j):.1f}^\\circ$"
-            )
-
-        ax_c.scatter(*p_true_unit, s=160, marker="*", c="#16a34a", edgecolors="#052e16", linewidths=0.9, zorder=11)
-        ax_c.scatter(*p_imps_unit, s=50, marker="o", c="#94a3b8", edgecolors="#475569", linewidths=0.7, zorder=8)
-        ax_c.text2D(
-            0.5,
-            -0.02,
-            f"★ Ground Truth: {o_name} (Posterior Rank #{rec['rank_post']})",
-            transform=ax_c.transAxes,
-            fontsize=8.2,
-            fontweight="bold",
-            color="#166534",
-            ha="center",
-        )
-
-        f1_ang_deg = math.degrees(self.vmf_half_angle(float(f_kap[0].item()) * sqrt_d, density_ratio=density_ratio))
-        ax_c.set_title(
-            f"(c) vMF Mixture $P_{{\\mathrm{{post}}}}$ (Facet Specialization)\n"
-            f"Posterior Rank #{rec['rank_post']} ($\\alpha_1={float(f_alpha[0]):.2f}, \\theta_{{50\\%}}={f1_ang_deg:.1f}^\\circ$)\n"
-            f"$\\cos(\\mu_1, e_{{\\mathrm{{true}}}})={cos_mu1_true:.2f}$ (Base $\\alpha_0={alpha_0:.2f}$)",
-            fontsize=10.0,
-            fontweight="bold",
-            color="#166534",
-            pad=10,
-        )
-
-        fig.suptitle(
-            f"Orthographic Linear 3D Projection ($\\mathcal{{S}}_{{{d}}} \\to \\mathbb{{R}}^3$) — Query: ({s_name}, {r_name}, ?, t={t_val}) [{rec['regime']}]",
-            fontsize=11.6,
-            fontweight="bold",
-            color="#0f172a",
-            y=0.965,
-        )
-        fig.text(
-            0.5,
-            0.912,
-            f"Selection Rule ({disclosure['matching_queries_count']}/{disclosure['total_evaluated_queries']} = "
-            f"{100.0*disclosure['matching_queries_share']:.2f}% of evaluated test): {disclosure['selection_rule']}   |   "
-            + "  ;  ".join(facet_summaries[:2]),
-            ha="center",
-            fontsize=9.2,
-            color="#334155",
-        )
-
-        legend_handles = [
-            Line2D([0], [0], marker="*", color="w", markerfacecolor="#16a34a", markeredgecolor="#052e16", markersize=12, label=f"Ground Truth ({o_name})"),
-            Line2D([0], [0], marker="o", color="w", markerfacecolor="#dc2626", markersize=8, label=f"Base $P_0$ Top-1 Impostor ({imp_sph_name})"),
-            Patch(facecolor="#dc2626", edgecolor="#dc2626", alpha=0.30, label=f"Learned Base Cone $\\mu_0 = \\eta_0/\\|\\eta_0\\|$ ({int(density_ratio*100)}% peak contour)"),
-            Line2D([0], [0], color="#7c3aed", lw=2.0, label="Hooked RGCN Equatorial Plane $\\Pi_{\\hat{u}_r}^\\perp$ (pre $\\to$ post)"),
-            Patch(facecolor="#16a34a", edgecolor="#16a34a", alpha=0.35, label=f"Learned vMF Facet Cones $\\mu_{{q,j}}$ (sorted by $\\alpha_{{q,j}}$)"),
-        ]
-        fig.legend(
-            handles=legend_handles,
-            loc="lower center",
-            ncol=3,
-            frameon=False,
-            fontsize=8.6,
-            bbox_to_anchor=(0.5, 0.01),
-        )
-        fig.text(
-            0.5,
-            0.095,
-            "Note: Linear orthogonal projection B^T v (no hemisphere abs-folding, no radial shell remapping); interior points reflect energy in the orthogonal (d-3) subspace.",
-            ha="center",
-            fontsize=8.0,
-            style="italic",
-            color="#475569",
-        )
-
-        if save_path is not None:
-            out_p = Path(save_path)
-            out_p.parent.mkdir(parents=True, exist_ok=True)
-            fig.savefig(str(out_p), dpi=300, bbox_inches="tight")
-            if out_p.suffix.lower() != ".pdf":
-                fig.savefig(str(out_p.with_suffix(".pdf")), bbox_inches="tight")
-        if show:
-            plt.show()
-        else:
-            plt.close(fig)
 
         return {
-            "disclosure": disclosure,
-            "selected_case": {
-                "subject": s_name,
-                "relation": r_name,
-                "object": o_name,
-                "time": t_val,
-                "regime": rec["regime"],
-                "rank_post": rec["rank_post"],
-                "rank_base_sphere": rec["rank_base_sphere"],
-                "rank_base_rawnorm": rec["rank_base_rawnorm"],
-                "cos_mu0_true": cos_mu0_true,
-                "cos_mu0_imp": cos_mu0_imp,
-                "cos_mu1_true": cos_mu1_true,
-                "alpha_0": alpha_0,
-                "facet_alphas": [float(x) for x in f_alpha.tolist()],
-                "facet_kappas_unit": [float(x) * sqrt_d for x in f_kap.tolist()],
-                "hook_mean_abs_cos_pre": mean_abs_cos_pre,
-                "hook_mean_abs_cos_post": mean_abs_cos_post,
-                "final_decoder_mean_abs_cos_pole": mean_abs_cos_final,
-            },
-            "figure": fig,
+            "mechanism_report": mech_report,
+            "regime_gate_figure": fig_regime,
+            "ratk_stats": ratk_stats,
         }
+
+

@@ -139,16 +139,23 @@ class TrueAnswerMasker:
 
 
 class TKGLossComposer(nn.Module):
-    """Exact RELATE Objective:
-        `L_RELATE(theta) = L_post + gamma * L_base^EM + lambda_r * L_rel + beta * F_rel`
-    where `F_rel = L_DLM + D_KL(q_hat_tau || K_r)` (ZERO Hinge / Negative-Sampling / Extra KL Hyperparams).
+    """Unified RELATE Training Objective:
+        `L_RELATE(theta) = L_post + gamma * L_base^resp + lambda_r * L_rel + beta * L_temp`
 
-    - `L_post`      : Marginal negative log-likelihood `-log P_post(o | s, r, t)` of the spherical vMF mixture.
-    - `L_base^EM`   : Exact Bayes responsibility-weighted M-step for compositional base measure `P_0`,
-                      weighted by `gamma` (`base_weight = 0.5`).
-    - `L_rel`       : Relation prediction negative log-likelihood (`ConvTransR`), weighted by `lambda_r` (`rel_weight = 0.2`).
-    - `F_rel`       : Global relational variational free energy `L_DLM + D_KL(q_hat_tau || K_r)`,
-                      weighted by `beta` (`temporal_weight = 0.1`).
+    Components & Exact Gradient Scope:
+    - `L_post`      : Filtered mixture NLL `-log P_post(o_i | q_i, E_i) = -log P_post(o_i | q_i) + log P_post(E_i | q_i)`
+                      evaluated via global conditioning over `E_i = E \\ (True_t(q_i) \\ {o_i})` (using strictly
+                      same-snapshot answers `True_t(q_i)`, zero future/val/test leakage). Note that when `E_i != E`,
+                      `grad_theta L_post` includes the normalization gradient `grad_theta log P_post(E_i | q_i)`.
+    - `L_base^resp` : Self-normalized responsibility-weighted auxiliary loss for compositional expert `P_0`:
+                          `L_aux = (sum_i r_{0,i} [-log P_0(o_i | q_i, E_i)]) / max(sum_i r_{0,i}, delta)`
+                      where `log r_{0,i} = log alpha_0(q_i) + log P_0(o_i | q_i) - log P_post(o_i | q_i)`
+                      and `r_{0,i} = sg(exp(log r_{0,i})) in [0, 1]`. Redistributes relative gradient emphasis
+                      within each batch toward queries unexplained by historical facets (does not isolate shared
+                      encoder gradients).
+    - `L_rel`       : Filtered relation prediction NLL (`ConvTransR`), weighted by `lambda_r` (`rel_weight = 0.2`).
+    - `L_temp`      : Online multi-process predictive NLL (`dynamics_loss`) + empirical answer-lag forward KL
+                      supervision (`evidence_kernel_loss`), weighted by `beta` (`temporal_weight = 0.1`).
     """
 
     def __init__(
@@ -158,12 +165,14 @@ class TKGLossComposer(nn.Module):
         temporal_weight: float = 0.1,
         auxiliary_weights: Optional[dict[str, float]] = None,
         mask_true_answers: bool = True,
+        resp_denom_eps: float = 1e-6,
     ):
         super().__init__()
-        self.rel_weight = max(float(rel_weight), 0.0)        # lambda_r
-        self.base_weight = max(float(base_weight), 0.0)      # gamma
-        self.temporal_weight = max(float(temporal_weight), 0.0)  # beta
+        self.rel_weight = max(float(rel_weight), 0.0)
+        self.base_weight = max(float(base_weight), 0.0)
+        self.temporal_weight = max(float(temporal_weight), 0.0)
         self.mask_true_answers = bool(mask_true_answers)
+        self.resp_denom_eps = max(float(resp_denom_eps), 1e-12)
 
         self.rel_loss_fn = nn.CrossEntropyLoss()
         self.auxiliary_weights = dict(
@@ -224,21 +233,49 @@ class TKGLossComposer(nn.Module):
             pos_q.new_zeros(pos_q.shape),
         )
 
-    @staticmethod
-    def _em_responsibility_base_nll(
-        per_q_base: torch.Tensor,
-        per_q_post: torch.Tensor,
-        mix_w: Optional[torch.Tensor],
-    ) -> torch.Tensor:
-        """Exact Bayes posterior responsibility E-step & M-step for compositional base measure `P_0`:
-        `r_{0,i} = P(z_i = 0 | s_i, r_i, o_i, t) = alpha_0(q_i) * P_0(o_i | q_i) / P_post(o_i | q_i)`
-        evaluated under `stop_gradient` (exact coordinate-ascent EM E-step responsibility).
+    def _responsibility_weighted_base_nll(
+        self,
+        per_q_base_nll: torch.Tensor,
+        log_p0_tgt: torch.Tensor,
+        log_ppost_tgt: torch.Tensor,
+        comp_log_alpha: Optional[torch.Tensor] = None,
+        mix_w: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Numerically guarded log-space responsibility-weighted auxiliary loss for base expert `P_0`.
+
+        Computes in `float64` under `torch.no_grad()`:
+            `log r_{0,i} = log alpha_0(q_i) + log P_0(o_i | q_i) - log P_post(o_i | q_i)`
+            `r_{0,i} = sg(exp(log r_{0,i})) in [0, 1]`
+            `L_aux = (sum_i r_{0,i} * per_q_base_nll_i) / max(sum_i r_{0,i}, delta)`.
+        Also returns batch effective base expert utilization `U_0 = mean_i(r_{0,i})`.
         """
-        if torch.is_tensor(mix_w) and mix_w.size(0) == per_q_base.size(0):
-            log_alpha0 = mix_w[:, 0].detach().to(per_q_base.dtype).clamp_min(1e-6).log()
-            resp_0 = (log_alpha0 - per_q_base.detach() + per_q_post.detach()).clamp(max=0.0).exp()
-            return (resp_0 * per_q_base).sum() / resp_0.sum().clamp_min(1e-6)
-        return per_q_base.mean()
+        n_q = per_q_base_nll.size(0)
+        if n_q == 0:
+            z = per_q_base_nll.sum() * 0.0
+            return z, z.detach()
+
+        has_log_alpha = torch.is_tensor(comp_log_alpha) and comp_log_alpha.size(0) == n_q
+        has_mix_w = torch.is_tensor(mix_w) and mix_w.size(0) == n_q
+        if has_log_alpha or has_mix_w:
+            with torch.no_grad():
+                if has_log_alpha:
+                    log_a0 = comp_log_alpha.detach().to(torch.float64)
+                else:
+                    tiny64 = torch.finfo(torch.float64).tiny
+                    log_a0 = mix_w[:, 0].detach().to(torch.float64).clamp_min(tiny64).log()
+                lp0 = log_p0_tgt.detach().to(torch.float64)
+                lpp = log_ppost_tgt.detach().to(torch.float64)
+                # Guard only sub-1e-7 floating-point rounding above 0.0; exact theory guarantees <= 0.0
+                log_r0 = (log_a0 + lp0 - lpp).clamp(max=0.0)
+                resp_0_f64 = log_r0.exp()
+                denom_f64 = resp_0_f64.sum().clamp_min(self.resp_denom_eps)
+                norm_weights = (resp_0_f64 / denom_f64).to(per_q_base_nll.dtype)
+                util_0 = resp_0_f64.mean().to(per_q_base_nll.dtype)
+            loss_base = (norm_weights.double() * per_q_base_nll.double()).sum().to(per_q_base_nll.dtype)
+            return loss_base, util_0
+
+        ones_util = per_q_base_nll.new_ones(())
+        return per_q_base_nll.mean(), ones_util
 
     def forward(
         self,
@@ -252,37 +289,53 @@ class TKGLossComposer(nn.Module):
         comp_pair_scores = aux.get("comp_pair_ent_score", None)
         q_to_pair = aux.get("q_to_pair", None)
         mix_w = aux.get("facet_mixture_weights", None)
+        comp_log_alpha = aux.get("comp_log_alpha", None)
 
         target_ent = target_quads[:, 2]
         target_rel = target_quads[:, 1]
 
-        use_pair_fast = (
-            self.mask_true_answers
-            and torch.is_tensor(pair_scores)
-            and torch.is_tensor(q_to_pair)
-        )
+        use_pair_fast = torch.is_tensor(pair_scores) and torch.is_tensor(q_to_pair)
+        standalone_base_nll = None
 
         if use_pair_fast:
-            p_ans, o_ans, rel_rows, rel_cols = TrueAnswerMasker.cached_pair_answer_masks(
-                target_quads, q_to_pair
-            )
-            rel_masked = rel_score.clone()
-            rel_masked[rel_rows, rel_cols] = -torch.inf
-            rel_nll = self.rel_loss_fn(rel_masked, target_rel)
-
-            per_q_post = self._pair_masked_nll(
-                pair_scores, q_to_pair, target_ent, p_ans, o_ans
-            )
+            if self.mask_true_answers:
+                p_ans, o_ans, rel_rows, rel_cols = TrueAnswerMasker.cached_pair_answer_masks(
+                    target_quads, q_to_pair
+                )
+                rel_masked = rel_score.clone()
+                rel_masked[rel_rows, rel_cols] = -torch.inf
+                rel_nll = self.rel_loss_fn(rel_masked, target_rel)
+                per_q_post = self._pair_masked_nll(
+                    pair_scores, q_to_pair, target_ent, p_ans, o_ans
+                )
+            else:
+                p_ans = o_ans = None
+                rel_nll = self.rel_loss_fn(rel_score, target_rel)
+                per_q_post = -pair_scores[q_to_pair, target_ent]
             post_nll = per_q_post.mean()
 
-            if torch.is_tensor(comp_pair_scores) and self.base_weight > 0.0:
-                per_q_base = self._pair_masked_nll(
-                    comp_pair_scores, q_to_pair, target_ent, p_ans, o_ans
+            if torch.is_tensor(comp_pair_scores):
+                log_p0_pair = F.log_softmax(comp_pair_scores, dim=-1)
+                per_q_base = (
+                    self._pair_masked_nll(log_p0_pair, q_to_pair, target_ent, p_ans, o_ans)
+                    if self.mask_true_answers
+                    else -log_p0_pair[q_to_pair, target_ent]
                 )
-                base_nll = self._em_responsibility_base_nll(per_q_base, per_q_post, mix_w)
-                ent_nll = post_nll + self.base_weight * base_nll
+                standalone_base_nll = per_q_base.detach().mean()
+                if self.base_weight > 0.0:
+                    log_p0_tgt = log_p0_pair[q_to_pair, target_ent]
+                    log_ppost_tgt = pair_scores[q_to_pair, target_ent]
+                    base_nll, base_util = self._responsibility_weighted_base_nll(
+                        per_q_base, log_p0_tgt, log_ppost_tgt, comp_log_alpha=comp_log_alpha, mix_w=mix_w
+                    )
+                    ent_nll = post_nll + self.base_weight * base_nll
+                else:
+                    base_nll = post_nll.detach() * 0.0
+                    base_util = post_nll.new_ones(())
+                    ent_nll = post_nll
             else:
                 base_nll = post_nll.detach() * 0.0
+                base_util = post_nll.new_ones(())
                 ent_nll = post_nll
         else:
             if ent_score is None and torch.is_tensor(pair_scores) and torch.is_tensor(q_to_pair):
@@ -291,34 +344,59 @@ class TKGLossComposer(nn.Module):
             if comp_ent_score is None and torch.is_tensor(comp_pair_scores) and torch.is_tensor(q_to_pair):
                 comp_ent_score = comp_pair_scores[q_to_pair]
 
+            log_ppost_all = F.log_softmax(ent_score, dim=-1)
+            log_p0_all = (
+                F.log_softmax(comp_ent_score, dim=-1)
+                if torch.is_tensor(comp_ent_score)
+                else None
+            )
+
             if self.mask_true_answers:
                 ent_rows, ent_cols, rel_rows, rel_cols = TrueAnswerMasker.cached_snapshot_masks(
                     target_quads
                 )
-                ent_masked = ent_score.clone()
+                ent_masked = log_ppost_all.clone()
                 ent_masked[ent_rows, ent_cols] = -torch.inf
-                if torch.is_tensor(comp_ent_score):
-                    comp_masked = comp_ent_score.clone()
+                if log_p0_all is not None:
+                    comp_masked = log_p0_all.clone()
                     comp_masked[ent_rows, ent_cols] = -torch.inf
                 else:
                     comp_masked = None
                 rel_masked = rel_score.clone()
                 rel_masked[rel_rows, rel_cols] = -torch.inf
+                per_q_post = F.cross_entropy(ent_masked, target_ent, reduction="none")
             else:
-                ent_masked = ent_score
-                comp_masked = comp_ent_score if torch.is_tensor(comp_ent_score) else None
+                comp_masked = log_p0_all
                 rel_masked = rel_score
+                per_q_post = F.nll_loss(log_ppost_all, target_ent, reduction="none")
 
-            per_q_post = F.cross_entropy(ent_masked, target_ent, reduction="none")
             post_nll = per_q_post.mean()
             rel_nll = self.rel_loss_fn(rel_masked, target_rel)
 
-            if comp_masked is not None and self.base_weight > 0.0:
-                per_q_base = F.cross_entropy(comp_masked, target_ent, reduction="none")
-                base_nll = self._em_responsibility_base_nll(per_q_base, per_q_post, mix_w)
-                ent_nll = post_nll + self.base_weight * base_nll
+            if comp_masked is not None and log_p0_all is not None:
+                per_q_base = (
+                    F.cross_entropy(comp_masked, target_ent, reduction="none")
+                    if self.mask_true_answers
+                    else F.nll_loss(log_p0_all, target_ent, reduction="none")
+                )
+                standalone_base_nll = per_q_base.detach().mean()
+                if self.base_weight > 0.0:
+                    ar = torch.arange(target_ent.size(0), device=target_ent.device)
+                    base_nll, base_util = self._responsibility_weighted_base_nll(
+                        per_q_base,
+                        log_p0_all[ar, target_ent],
+                        log_ppost_all[ar, target_ent],
+                        comp_log_alpha=comp_log_alpha,
+                        mix_w=mix_w,
+                    )
+                    ent_nll = post_nll + self.base_weight * base_nll
+                else:
+                    base_nll = post_nll.detach() * 0.0
+                    base_util = post_nll.new_ones(())
+                    ent_nll = post_nll
             else:
                 base_nll = post_nll.detach() * 0.0
+                base_util = post_nll.new_ones(())
                 ent_nll = post_nll
 
         predictive_loss = ent_nll + self.rel_weight * rel_nll
@@ -329,6 +407,8 @@ class TKGLossComposer(nn.Module):
             "predictive": predictive_loss.detach(),
             "entity_nll": post_nll.detach(),
             "base_em_nll": base_nll.detach(),
+            "standalone_base_nll": standalone_base_nll if standalone_base_nll is not None else post_nll.detach(),
+            "base_utilization": base_util,
             "relation_nll": rel_nll.detach(),
         }
 
