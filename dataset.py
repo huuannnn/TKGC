@@ -7,6 +7,7 @@ from typing import Any
 import numpy as np
 from torch.utils.data import DataLoader, Dataset
 
+from history_ops import CausalHistoryStream
 from TKG import Quadruple, TemporalKnowledgeGraph
 import utils
 
@@ -65,12 +66,7 @@ def build_readable_maps(dataset: Any) -> tuple[dict[int, str], dict[int, str]]:
 
 
 class TKGDataset(Dataset):
-    """Snapshot-based Temporal Knowledge Graph dataset with local and global history windows.
-
-    Supports direct dict-unpacking (`TKGDataset(**dataset_config, mode="train")`), even after
-    derived metadata keys (`raw_num_rels`, `num_times`, `time_interval`) have been populated
-    into `dataset_config`.
-    """
+    """Snapshot-based Temporal Knowledge Graph dataset with local, global, and causal prefix views."""
 
     def __init__(
         self,
@@ -105,7 +101,9 @@ class TKGDataset(Dataset):
         if preloaded is not None:
             self.train_quads, self.valid_quads, self.test_quads = preloaded
             if mode == "valid" and not self.valid_quads:
-                raise FileNotFoundError(f"Required split file not found: {os.path.join(self.data_path, 'valid.txt')}")
+                raise FileNotFoundError(
+                    f"Required split file not found: {os.path.join(self.data_path, 'valid.txt')}"
+                )
         else:
             self.train_quads = self._load_split("train", required=True)
             self.valid_quads = self._load_split("valid", required=(mode == "valid"))
@@ -148,6 +146,7 @@ class TKGDataset(Dataset):
         self.target_indices = list(range(target_start + warmup, target_start + target_count))
         self.times = self.target_indices
         self._cached_time_interval: float | None = None
+        self.causal_stream = CausalHistoryStream.from_tkg(self.msg_graph, self.joint_times)
 
         if len(self.target_indices) == 0:
             raise ValueError(
@@ -249,6 +248,7 @@ class TKGDataset(Dataset):
             dilate_len=1,
         )
         global_history_times = self.joint_times[global_start:target_idx]
+        causal_view = self.causal_stream.at(target_idx)
 
         return (
             history,
@@ -259,30 +259,13 @@ class TKGDataset(Dataset):
             target_time,
             global_history,
             global_history_times,
+            causal_view,
         )
 
     @staticmethod
     def collate_fn(batch):
-        (
-            histories,
-            targets,
-            target_quads,
-            history_quads,
-            history_times,
-            target_times,
-            global_histories,
-            global_history_times,
-        ) = zip(*batch)
-        return (
-            list(histories),
-            list(targets),
-            list(target_quads),
-            list(history_quads),
-            list(history_times),
-            list(target_times),
-            list(global_histories),
-            list(global_history_times),
-        )
+        cols = list(zip(*batch))
+        return tuple(list(c) for c in cols)
 
     def get_loader(self, batch_size: int = 1, num_workers: int = 0) -> DataLoader:
         return DataLoader(
@@ -294,7 +277,9 @@ class TKGDataset(Dataset):
         )
 
     @classmethod
-    def build_splits_and_update_config(cls, dataset_config: dict) -> tuple["TKGDataset", "TKGDataset | None", "TKGDataset"]:
+    def build_splits_and_update_config(
+        cls, dataset_config: dict
+    ) -> tuple["TKGDataset", "TKGDataset | None", "TKGDataset"]:
         """Instantiate train/valid/test splits from `dataset_config` (loading files once) and populate metadata."""
         train_ds = cls(**dataset_config, mode="train")
         shared_splits = (train_ds.train_quads, train_ds.valid_quads, train_ds.test_quads)

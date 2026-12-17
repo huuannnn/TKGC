@@ -105,8 +105,14 @@ class Trainer:
             min_lr=float(self.train_config.get("min_lr", 1e-6)),
         )
 
+    @staticmethod
+    def _extract_causal_view(batch):
+        if len(batch) >= 9 and batch[8] is not None:
+            return batch[8][0]
+        return None
+
     def _prepare_batch(self, batch):
-        if len(batch) == 8:
+        if len(batch) >= 8:
             (
                 history_graph_batches,
                 _target_graph_batches,
@@ -116,7 +122,7 @@ class Trainer:
                 target_time_batches,
                 global_history_batches,
                 global_history_time_batches,
-            ) = batch
+            ) = batch[:8]
         elif len(batch) == 5:
             (
                 history_graph_batches,
@@ -184,10 +190,13 @@ class Trainer:
             global_history,
             global_history_times,
         ) = self._prepare_batch(batch)
+        causal_view = self._extract_causal_view(batch)
 
-        kw = {}
+        kw: dict[str, Any] = {}
         if return_pair_only and getattr(self.model, "_supports_pair_only", False):
             kw["_return_pair_only"] = True
+        if causal_view is not None and getattr(self.model, "_supports_causal_view", False):
+            kw["causal_view"] = causal_view
 
         out = self.model(
             history_graphs=history_graphs,
