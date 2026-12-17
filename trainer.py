@@ -215,20 +215,11 @@ class Trainer:
 
         ent_score, rel_score, target_quads = self._forward_batch(batch, return_pair_only=True)
 
-        sans_generator = None
-        if not train:
-            validation_seed = int(self.train_config.get("sans_validation_seed", 42))
-            target_time_raw = batch[5][0] if len(batch) == 8 and batch[5] is not None else batch[4][0]
-            snapshot_time = int(target_time_raw.item() if torch.is_tensor(target_time_raw) else target_time_raw)
-            sans_generator = torch.Generator(device=rel_score.device)
-            sans_generator.manual_seed((validation_seed + snapshot_time) % (2**63 - 1))
-
         loss, components = self.loss_composer(
             ent_score=ent_score,
             rel_score=rel_score,
             target_quads=target_quads,
             auxiliary=self._last_auxiliary,
-            sans_generator=sans_generator,
         )
         self.last_loss_components = components
 
