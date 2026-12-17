@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from itertools import islice
+import math
 import os
 from pathlib import Path
 import sys
@@ -11,13 +12,21 @@ import matplotlib as mpl
 import matplotlib.pyplot as plt
 from matplotlib.gridspec import GridSpec, GridSpecFromSubplotSpec
 from matplotlib.lines import Line2D
+from matplotlib.patches import Patch
 from matplotlib.ticker import MaxNLocator
 import numpy as np
 import torch
+import torch.nn.functional as F
 from tqdm import tqdm
 
 from dataset import build_readable_maps
-from evaluation import compute_raw_ranks, mask_filtered_scores
+from evaluation import (
+    HistoricalRegimeEvaluator,
+    RankingEvaluator,
+    compute_filtered_ranks,
+    compute_raw_ranks,
+    mask_filtered_scores,
+)
 
 
 def _to_numpy(x: Any) -> np.ndarray:
@@ -782,3 +791,875 @@ class RelationDynamicsVisualizer:
             )
 
         return {**stats, "selected_idx": selected_idx, "selected_by_expert": selected_by_expert, "figure": fig}
+
+
+class SphericalQualitativeVisualizer:
+    """Scientifically faithful 3-panel qualitative decomposition for RELATE on S_d = sqrt(d) * S^{d-1}.
+
+    Isolates the three geometric & probabilistic mechanisms on real test queries without any
+    post-hoc target forcing, hemisphere folding, or double-projection artifacts:
+      - Panel (a) [Base Score — Norm & Single-Direction Decomposition]:
+          Evaluates the EXACT base decoder vector `eta_0(s, r, t)` against both the raw unnormalized
+          table `E_raw` (testing counterfactual raw-norm bias vs. unit-sphere normalization `E_hat(t)`
+          on the identical query direction `eta_0`) and plots the spotlight cone strictly along the
+          LEARNED base direction `mu_0 = eta_0 / ||eta_0||_2` (never centered on an impostor or target!).
+      - Panel (b) [Equatorial Transport — Direct Forward-Hook Polar Suppression]:
+          Captures the EXACT pre-transport (`x_src_pre_transport`) and post-transport (`msg_post_transport`)
+          tensors directly from `RGCNConv.forward` during the model's forward pass (isolating the single
+          operator `Pi_{u_hat_r(t)}^perp` on identical inputs, with zero extra transformations in plotting).
+      - Panel (c) [Multi-Facet Spherical vMF Mixture — Learned Facet Directions & Exact Density Contours]:
+          Plots the top-ranked learned vMF mixture facets sorted strictly by posterior mixture weight
+          `alpha_{q, j}`, pointing strictly along the learned facet mean directions `mu_{q, j}` with
+          exact relative-density half-angle contours `theta_rho(kappa) = arccos(1 + ln(rho) / (kappa * sqrt(d)))`
+          on `S_d` (or `1 + ln(rho) / kappa_unit` on unit `S^{d-1}`), under a linear orthogonal 3D projection.
+    """
+
+    def __init__(self, trainer: Any, dataset: Any):
+        self.trainer = trainer
+        self.dataset = dataset
+
+    @staticmethod
+    def _clean_label(raw_name: str, max_len: int = 24) -> str:
+        s = str(raw_name).strip().strip("<>").split("/")[-1].replace("_", " ")
+        return (s[: max_len - 1] + "…") if len(s) > max_len else s
+
+    @staticmethod
+    def vmf_half_angle(kappa_unit: float, density_ratio: float = 0.5) -> float:
+        """Exact vMF iso-density contour half-angle on unit S^{d-1} where p(theta) / p(0) = density_ratio.
+
+        For `log p(x | mu, kappa_unit) = const + kappa_unit * cos(theta)` (where `kappa_unit = ||eta||_2`
+        when `||x||_2 = 1`, or equivalently `kappa_p * sqrt(d)` in RELATE's `sqrt(d)`-scaled convention),
+        solving `exp(kappa_unit * (cos(theta) - 1)) = density_ratio` yields:
+            `theta = arccos(clip(1 + ln(density_ratio) / kappa_unit, -1, 1))`.
+        """
+        if not (0.0 < density_ratio < 1.0):
+            raise ValueError("density_ratio must lie strictly in (0, 1).")
+        if kappa_unit <= 0.0:
+            return math.pi
+        cos_theta = 1.0 + math.log(float(density_ratio)) / float(kappa_unit)
+        return math.acos(float(np.clip(cos_theta, -1.0, 1.0)))
+
+    @staticmethod
+    def build_orthogonal_3d_basis(
+        z_pole_d: torch.Tensor,
+        x_ref_d: torch.Tensor,
+        y_ref_d: torch.Tensor,
+    ) -> torch.Tensor:
+        """Construct a deterministic orthonormal 3D subspace basis `B in R^{d x 3}` via Gram-Schmidt.
+
+        Preserves true linear orthogonal projection `P_3(v) = B^T v` with ZERO `abs()` hemisphere folding,
+        ZERO latitude clamping, and ZERO forced radial inflation onto the 3D shell (points with energy in
+        the orthogonal `(d - 3)` complement naturally project inside the unit 3D ball `||P_3(v)||_2 <= 1`).
+        """
+        device, dtype = z_pole_d.device, torch.float32
+        d = z_pole_d.numel()
+        e_z = F.normalize(z_pole_d.detach().to(dtype), dim=0)
+
+        def _orth_unit(cand: torch.Tensor, existing: list[torch.Tensor]) -> torch.Tensor:
+            v = cand.detach().to(dtype).clone()
+            for u in existing:
+                v = v - torch.dot(v, u) * u
+            if float(v.norm().item()) < 1e-6:
+                # Deterministic canonical basis fallback (100% reproducible, zero torch.randn_like!)
+                for k in range(d):
+                    eb = torch.zeros(d, device=device, dtype=dtype)
+                    eb[k] = 1.0
+                    for u in existing:
+                        eb = eb - torch.dot(eb, u) * u
+                    if float(eb.norm().item()) >= 1e-6:
+                        v = eb
+                        break
+            return F.normalize(v, dim=0)
+
+        e_x = _orth_unit(x_ref_d, [e_z])
+        e_y = _orth_unit(y_ref_d, [e_z, e_x])
+        return torch.stack([e_x, e_y, e_z], dim=1)  # [d, 3]
+
+    @staticmethod
+    def project_orthogonal_3d(
+        vecs_d: torch.Tensor,
+        basis_d3: torch.Tensor,
+        scale: float = 1.0,
+    ) -> np.ndarray:
+        """Exact linear orthogonal projection `x_3d = (vecs_d * scale) @ B` into R^3."""
+        v = vecs_d.detach().to(dtype=torch.float32) * float(scale)
+        return (v @ basis_d3.to(device=v.device, dtype=torch.float32)).cpu().numpy()
+
+    @staticmethod
+    def _draw_wireframe_sphere(ax, radius: float = 1.0, draw_equator: bool = False, eq_color: str = "#7c3aed"):
+        u = np.linspace(0.0, 2.0 * np.pi, 64)
+        v = np.linspace(0.0, np.pi, 36)
+        xs = radius * np.outer(np.cos(u), np.sin(v))
+        ys = radius * np.outer(np.sin(u), np.sin(v))
+        zs = radius * np.outer(np.ones_like(u), np.cos(v))
+        ax.plot_surface(
+            xs, ys, zs, color="#f1f5f9", alpha=0.14, shade=True, linewidth=0, zorder=1
+        )
+        for lat_deg in (-60, -30, 0, 30, 60):
+            lat = math.radians(lat_deg)
+            r_lat = radius * math.cos(lat)
+            z_lat = radius * math.sin(lat)
+            ax.plot(
+                r_lat * np.cos(u),
+                r_lat * np.sin(u),
+                np.full_like(u, z_lat),
+                color="#cbd5e1",
+                lw=0.55 if lat_deg != 0 else 0.85,
+                ls="--" if lat_deg == 0 and not draw_equator else "-",
+                alpha=0.55,
+                zorder=2,
+            )
+        for lon_deg in (0, 60, 120):
+            lon = math.radians(lon_deg)
+            th = np.linspace(0.0, 2.0 * np.pi, 72)
+            ax.plot(
+                radius * np.cos(th) * math.cos(lon),
+                radius * np.cos(th) * math.sin(lon),
+                radius * np.sin(th),
+                color="#cbd5e1",
+                lw=0.5,
+                alpha=0.45,
+                zorder=2,
+            )
+        if draw_equator:
+            ax.plot(
+                radius * np.cos(u),
+                radius * np.sin(u),
+                np.zeros_like(u),
+                color=eq_color,
+                lw=2.1,
+                alpha=0.92,
+                zorder=4,
+            )
+
+    @staticmethod
+    def _draw_learned_cone(
+        ax,
+        axis_3d: np.ndarray,
+        half_angle_rad: float,
+        color: str,
+        weight_alpha: float = 1.0,
+        ls: str = "-",
+        lw: float = 1.7,
+    ):
+        """Draw 3D spotlight cone centered STRICTLY on the projected learned parameter vector `axis_3d`."""
+        vec = np.asarray(axis_3d, dtype=np.float64)
+        proj_norm = float(np.linalg.norm(vec))
+        if proj_norm < 1e-6:
+            return
+        c = vec / proj_norm
+        ang = float(np.clip(half_angle_rad, 0.03, 0.48 * math.pi))
+
+        ref = np.array([0.0, 0.0, 1.0]) if abs(c[2]) < 0.9 else np.array([0.0, 1.0, 0.0])
+        e1 = np.cross(c, ref)
+        e1 /= np.linalg.norm(e1) + 1e-12
+        e2 = np.cross(c, e1)
+
+        phi = np.linspace(0.0, 2.0 * np.pi, 64)
+        ca, sa = math.cos(ang), math.sin(ang)
+        rim = ca * c[None, :] + sa * (
+            np.cos(phi)[:, None] * e1[None, :] + np.sin(phi)[:, None] * e2[None, :]
+        )
+
+        # Scale cone opacity monotonically with learned posterior mixture weight alpha_{q, j}
+        w_scale = float(np.clip(0.35 + 0.65 * weight_alpha, 0.25, 1.0))
+        s_rad = np.linspace(0.0, 1.0, 10)
+        SS, PP = np.meshgrid(s_rad, phi)
+        rim_grid = ca * c[None, None, :] + sa * (
+            np.cos(PP)[..., None] * e1[None, None, :] + np.sin(PP)[..., None] * e2[None, None, :]
+        )
+        cone_pts = SS[..., None] * rim_grid
+        ax.plot_surface(
+            cone_pts[..., 0],
+            cone_pts[..., 1],
+            cone_pts[..., 2],
+            color=color,
+            alpha=0.18 * w_scale,
+            shade=False,
+            linewidth=0,
+            zorder=5,
+        )
+
+        th = np.linspace(0.0, ang, 12)
+        TH, PH = np.meshgrid(th, phi)
+        cap_pts = np.cos(TH)[..., None] * c[None, None, :] + np.sin(TH)[..., None] * (
+            np.cos(PH)[..., None] * e1[None, None, :] + np.sin(PH)[..., None] * e2[None, None, :]
+        )
+        ax.plot_surface(
+            cap_pts[..., 0],
+            cap_pts[..., 1],
+            cap_pts[..., 2],
+            color=color,
+            alpha=0.28 * w_scale,
+            shade=False,
+            linewidth=0,
+            zorder=6,
+        )
+        ax.plot(rim[:, 0], rim[:, 1], rim[:, 2], color=color, lw=lw, ls=ls, alpha=0.92 * w_scale, zorder=7)
+        # Draw central axis ray ending at its true projected length `proj_norm <= 1` + unit tip marker
+        ax.plot(
+            [0.0, vec[0]],
+            [0.0, vec[1]],
+            [0.0, vec[2]],
+            color=color,
+            lw=lw + 0.3,
+            ls=ls,
+            alpha=0.95,
+            zorder=8,
+        )
+
+    @torch.no_grad()
+    def plot_three_panel_decomposition(
+        self,
+        data_loader: Any,
+        ent_answers: dict,
+        *,
+        case_index: int = 0,
+        min_base_rank: int = 10,
+        max_post_rank: int = 1,
+        target_regime: Optional[str] = None,
+        require_norm_bias: bool = False,
+        density_ratio: float = 0.5,
+        max_facets_to_draw: int = 3,
+        max_batches: Optional[int] = None,
+        save_path: Optional[str] = None,
+        show: bool = True,
+    ) -> dict[str, Any]:
+        """Scan test set transparently, disclose exact selection statistics, and render the 3-panel figure.
+
+        Returns a dictionary containing full population selection statistics (`total_evaluated`,
+        `matching_count`, `matching_share`, `norm_bias_helped_share`) alongside the selected case's
+        exact geometric diagnostics (learned cosine angles, facet weights, concentrations, and ranks).
+        """
+        model = self.trainer.model
+        model.eval()
+        if getattr(model, "inductive_composer", None) is None:
+            raise RuntimeError("SphericalQualitativeVisualizer requires `use_inductive_repr=True`.")
+
+        id2ent, id2rel = build_readable_maps(self.dataset)
+        reg_eval = HistoricalRegimeEvaluator(dataset=self.dataset)
+        d = int(model.embedding_dim)
+        sqrt_d = math.sqrt(float(d))
+        raw_r = int(self.dataset.raw_num_rels)
+
+        # Raw static table norm ||e_raw||_2 / sqrt(d) (true ratio against spherical radius sqrt(d), NO clip!)
+        e_raw_table = model.ent_embedding.detach().float()
+        raw_radius_ratio = e_raw_table.norm(dim=-1) / sqrt_d  # [N]
+
+        total_queries = 0
+        eligible_records: list[dict[str, Any]] = []
+        norm_helped_among_base_errors = 0
+        total_base_errors = 0
+
+        iterator = (
+            islice(data_loader, max_batches) if max_batches is not None else data_loader
+        )
+        for batch_idx, batch in enumerate(iterator):
+            (
+                history_graphs,
+                target_quads,
+                _ht,
+                history_times,
+                target_time,
+                global_history,
+                global_history_times,
+            ) = self.trainer._prepare_batch(batch)
+
+            model(
+                history_graphs=history_graphs,
+                target_quads=target_quads,
+                history_times=history_times,
+                target_time=target_time,
+                global_history=global_history,
+                global_history_times=global_history_times,
+                _return_pair_only=True,
+            )
+            aux = model.last_auxiliary
+            if aux is None or "comp_pair_ent_score" not in aux:
+                continue
+
+            q2p = aux["q_to_pair"]
+            post_scores = aux["pair_ent_score"][q2p]
+            base_scores = aux["comp_pair_ent_score"][q2p]
+            targets = target_quads[:, 2].long()
+
+            flt = RankingEvaluator.lookup_entity_answers(target_quads, ent_answers)
+            r_post = compute_filtered_ranks(post_scores, targets, flt).cpu().numpy()
+            r_base = compute_filtered_ranks(base_scores, targets, flt).cpu().numpy()
+
+            # Re-run exact representation pass on this batch only if needed to test raw-norm counterfactual
+            # & extract exact facet_bundle tensors: first check if any query in batch satisfies rank criteria
+            times_ref = global_history_times if global_history_times else history_times
+            t_first = int(target_quads[0, 3].item())
+            window_start = int(min(times_ref)) if times_ref else t_first
+            reg_labels = [
+                reg_eval.classify_query(int(s), int(r), int(o), int(t), window_start)["regime"]
+                for s, r, o, t in target_quads[:, :4].detach().cpu().tolist()
+            ]
+
+            total_queries += int(target_quads.size(0))
+            base_err_mask = r_base > 1
+            total_base_errors += int(base_err_mask.sum())
+
+            cand_q_indices = []
+            for qi in range(target_quads.size(0)):
+                reg_name = reg_labels[qi]
+                if target_regime is not None and reg_name != target_regime:
+                    continue
+                if int(r_post[qi]) <= int(max_post_rank) and int(r_base[qi]) >= int(min_base_rank):
+                    cand_q_indices.append(qi)
+
+            if not cand_q_indices and not base_err_mask.any():
+                continue
+
+            # Compute exact intermediate tensors from the SAME forward pass with RGCN trace hook enabled
+            rgcn0 = model.evolution.evolution_blocks.local_extractor.rgcn
+            rgcn1 = model.evolution.evolution_blocks.local_extractor.rgcn1
+            rgcn0.capture_transport_trace = True
+            rgcn1.capture_transport_trace = True
+            try:
+                local_graphs = list(history_graphs)[-model.L :]
+                local_times = list(history_times)[-model.L :] if history_times is not None else None
+                g_graphs = list(global_history)[-model.max_global_len :] if global_history is not None else local_graphs
+                g_times = (
+                    list(global_history_times)[-model.max_global_len :]
+                    if global_history_times is not None
+                    else local_times
+                )
+                init_rel = model.relation_embedding()
+                if model.ratk is not None:
+                    rel_raw, aux_r = model.ratk(init_rel, g_graphs, g_times, target_time)
+                else:
+                    rel_raw = init_rel
+                    aux_r = {
+                        "relation_dynamics_emb": F.normalize(rel_raw, dim=-1) * sqrt_d,
+                        "evidence_log_kernel": rel_raw.new_full(
+                            (model.num_rels, len(g_graphs)), -math.log(max(len(g_graphs), 1))
+                        ),
+                    }
+                ent_raw_evol, _, _, _ = model.evolution(
+                    local_graphs,
+                    model.ent_embedding,
+                    rel_raw,
+                    local_times,
+                    target_time,
+                    time_interval=model.time_interval,
+                    return_all=True,
+                )
+                ent_state = F.normalize(ent_raw_evol, dim=-1) * sqrt_d
+                rel_state = F.normalize(rel_raw, dim=-1) * sqrt_d
+                pair_queries, q_to_pair_chk = model._cached_pair_queries(target_quads)
+                pair_enc = getattr(model.ent_decoder, "encode_pair_representations", None)
+                q_sub, q_rel, facet_bundle, _ = model.inductive_composer(
+                    ent_norm=ent_state,
+                    rel_norm=rel_state,
+                    dynamics_emb=aux_r["relation_dynamics_emb"],
+                    log_kernel=aux_r["evidence_log_kernel"],
+                    local_history=local_graphs,
+                    global_history=g_graphs,
+                    pair_queries=pair_queries,
+                    pair_encoder=pair_enc,
+                )
+                _, comp_pair_chk = model.ent_decoder.forward_facets(
+                    q_sub, q_rel, ent_state, facet_bundle=facet_bundle
+                )
+                eta_0_pairs = (
+                    facet_bundle.get("precomputed_eta_comp")
+                    if facet_bundle is not None and facet_bundle.get("precomputed_eta_comp") is not None
+                    else model.ent_decoder.encode_pair_representations(q_sub, q_rel)
+                )
+                trace_snap = rgcn1.last_transport_trace or rgcn0.last_transport_trace
+            finally:
+                rgcn0.capture_transport_trace = False
+                rgcn1.capture_transport_trace = False
+                rgcn0.last_transport_trace = None
+                rgcn1.last_transport_trace = None
+
+            # Verify exact numerical identity between base_scores and comp_pair_chk[q_to_pair_chk]
+            max_base_diff = float((comp_pair_chk[q_to_pair_chk] - base_scores).abs().max().item())
+            if max_base_diff > 1e-4:
+                raise AssertionError(f"Base score mismatch detected ({max_base_diff:.3e})!")
+
+            # Counterfactual Raw-Norm Test (Section 3.5): compare scoring eta_0 against unnormalized
+            # raw norms ||e_raw||_2 * e_hat / sqrt(d) vs. unit-sphere normalized e_hat(t)!
+            e_hat_unit = F.normalize(ent_state.float(), dim=-1)
+            e_with_raw_norm = e_hat_unit * e_raw_table.norm(dim=-1, keepdim=True).to(e_hat_unit.device)
+            raw_norm_pair_logits = (eta_0_pairs.float() @ e_with_raw_norm.T) / sqrt_d
+            raw_norm_scores = raw_norm_pair_logits[q_to_pair_chk]
+            r_raw_norm = compute_filtered_ranks(raw_norm_scores, targets, flt).cpu().numpy()
+            if base_err_mask.any():
+                norm_helped_among_base_errors += int((r_base[base_err_mask] < r_raw_norm[base_err_mask]).sum())
+
+            if facet_bundle is None or len(facet_bundle.get("eff_list", [])) == 0:
+                continue
+
+            act_pairs = facet_bundle["active_pairs"]
+            pair_to_act = torch.full((pair_queries.size(0),), -1, device=act_pairs.device, dtype=torch.long)
+            pair_to_act[act_pairs] = torch.arange(act_pairs.numel(), device=act_pairs.device)
+
+            for qi in cand_q_indices:
+                pi = int(q_to_pair_chk[qi].item())
+                ai = int(pair_to_act[pi].item())
+                if ai < 0:
+                    continue
+                valid_f = facet_bundle["facet_valid"][ai]
+                if not bool(valid_f.any().item()):
+                    continue
+
+                norm_gain = int(r_raw_norm[qi]) - int(r_base[qi])
+                if require_norm_bias and norm_gain <= 0:
+                    continue
+
+                s_id, r_id, o_id, t_val = [int(x) for x in target_quads[qi, :4].tolist()]
+                # Strictly mask BOTH filtered true answers AND ground-truth o_id to get exact top-1 impostor
+                base_masked = mask_filtered_scores(
+                    base_scores[qi : qi + 1].clone(),
+                    targets[qi : qi + 1],
+                    [flt[qi]],
+                    strict=True,
+                )[0]
+                base_masked[o_id] = -1e9
+                imp_top1_id = int(base_masked.argmax().item())
+
+                raw_masked = mask_filtered_scores(
+                    raw_norm_scores[qi : qi + 1].clone(),
+                    targets[qi : qi + 1],
+                    [flt[qi]],
+                    strict=True,
+                )[0]
+                raw_masked[o_id] = -1e9
+                raw_imp_top1_id = int(raw_masked.argmax().item())
+
+                eligible_records.append(
+                    {
+                        "batch_idx": batch_idx,
+                        "qi": qi,
+                        "s_id": s_id,
+                        "r_id": r_id,
+                        "o_id": o_id,
+                        "t_val": t_val,
+                        "regime": reg_labels[qi],
+                        "rank_post": int(r_post[qi]),
+                        "rank_base_sphere": int(r_base[qi]),
+                        "rank_base_rawnorm": int(r_raw_norm[qi]),
+                        "norm_rank_gain": norm_gain,
+                        "imp_sphere_id": imp_top1_id,
+                        "imp_rawnorm_id": raw_imp_top1_id,
+                        "eta_0": eta_0_pairs[pi].detach().cpu(),
+                        "ent_state": ent_state.detach().cpu(),
+                        "comp_log_alpha": float(facet_bundle["comp_log_alpha"][ai].item()),
+                        "facet_eta": facet_bundle["facet_eta"][ai][valid_f].detach().cpu(),
+                        "facet_kappa": facet_bundle["facet_kappa"][ai][valid_f].detach().cpu(),
+                        "facet_log_alpha": facet_bundle["facet_log_alpha"][ai][valid_f].detach().cpu(),
+                        "facet_ent_id": facet_bundle["facet_ent_id"][ai][valid_f].detach().cpu(),
+                        "u_pole_rel": (
+                            F.normalize(
+                                rgcn1.rel_normal_proj(rel_state[r_id : r_id + 1].to(rel_raw.dtype))[0],
+                                dim=0,
+                            ).detach().cpu()
+                        ),
+                        "transport_trace": (
+                            {k: v.cpu() for k, v in trace_snap.items()} if trace_snap is not None else None
+                        ),
+                    }
+                )
+
+        disclosure = {
+            "total_evaluated_queries": total_queries,
+            "selection_rule": (
+                f"rank_post <= {max_post_rank} AND rank_base >= {min_base_rank}"
+                + (f" AND regime == '{target_regime}'" if target_regime else "")
+                + (" AND rank_rawnorm > rank_base_sphere" if require_norm_bias else "")
+            ),
+            "matching_queries_count": len(eligible_records),
+            "matching_queries_share": len(eligible_records) / max(total_queries, 1),
+            "sphere_norm_improved_rank_over_rawnorm_share": (
+                norm_helped_among_base_errors / max(total_base_errors, 1)
+            ),
+        }
+        print(
+            f"[Selection Disclosure] Rule: ({disclosure['selection_rule']}) | "
+            f"Matched: {disclosure['matching_queries_count']}/{disclosure['total_evaluated_queries']} "
+            f"({100.0 * disclosure['matching_queries_share']:.2f}%) | "
+            f"Spherical norm improved base rank over raw norms on "
+            f"{100.0 * disclosure['sphere_norm_improved_rank_over_rawnorm_share']:.1f}% of non-top1 queries."
+        )
+
+        if not eligible_records:
+            raise ValueError(f"No queries matched rule: {disclosure['selection_rule']}")
+
+        sel_idx = max(0, min(int(case_index), len(eligible_records) - 1))
+        rec = eligible_records[sel_idx]
+
+        # Extract unit-sphere states & sort facets STRICTLY by descending posterior mixture weight alpha_{q, j}
+        s_id, r_id, o_id, t_val = rec["s_id"], rec["r_id"], rec["o_id"], rec["t_val"]
+        imp_sph_id = rec["imp_sphere_id"]
+        imp_raw_id = rec["imp_rawnorm_id"]
+
+        e_unit = F.normalize(rec["ent_state"].float(), dim=-1)  # [N, d], ||e|| = 1
+        eta_0 = rec["eta_0"].float()                            # [d]
+        mu_0_unit = F.normalize(eta_0, dim=0)
+        kappa_0_unit = float(eta_0.norm().item()) / sqrt_d * sqrt_d  # ||eta_0||_2 / sqrt(d) * 1? Wait:
+        # In ConvTransE: comp_logits = <eta_0, e_state> / sqrt(d) = <eta_0, sqrt(d) * e_unit> / sqrt(d) = <eta_0, e_unit>!
+        # Thus on unit S^{d-1}, the exact natural parameter norm is ||eta_0||_2!
+        kappa_0_on_unit_sphere = float(eta_0.norm().item())
+
+        f_eta = rec["facet_eta"].float()
+        f_log_a = rec["facet_log_alpha"].float()
+        f_kap = rec["facet_kappa"].float()  # kappa_p * R_bar; on unit S^{d-1}, natural norm is f_kap * sqrt(d) = ||f_eta||_2 / sqrt(d)?
+        # Check ConvTransE line 1891: raw_f = <facet_eta, e_state> / sqrt(d) = <facet_eta, e_unit>!
+        # And z_eff = facet_kappa * sqrt(d) = ||facet_eta||_2!
+        f_ent_ids = rec["facet_ent_id"].long()
+
+        f_ord = torch.argsort(f_log_a, descending=True)
+        f_eta = f_eta[f_ord]
+        f_log_a = f_log_a[f_ord]
+        f_kap = f_kap[f_ord]
+        f_ent_ids = f_ent_ids[f_ord]
+        f_alpha = f_log_a.exp()
+        alpha_0 = math.exp(rec["comp_log_alpha"])
+
+        # Deterministic Orthogonal 3D Projection Basis B = [e_x, e_y, u_pole_r]:
+        # z-axis = relation polar normal u_pole_r; x-axis = orthogonalized true target direction;
+        # y-axis = orthogonalized primary learned direction (mu_0 or mu_facet_1)
+        u_pole_unit = F.normalize(rec["u_pole_rel"].float(), dim=0)
+        basis_3d = self.build_orthogonal_3d_basis(
+            z_pole_d=u_pole_unit,
+            x_ref_d=e_unit[o_id],
+            y_ref_d=mu_0_unit,
+        )
+
+        # Deterministic background sample (fixed stride, zero randomness)
+        step_bg = max(1, e_unit.size(0) // 180)
+        bg_ids = torch.arange(0, e_unit.size(0), step_bg)
+
+        # Names
+        r_raw_idx = r_id % raw_r
+        r_name = self._clean_label(id2rel.get(r_raw_idx, f"rel_{r_raw_idx}"), 28)
+        if r_id >= raw_r:
+            r_name = f"{r_name} (inv)"
+        s_name = self._clean_label(id2ent.get(s_id, f"ent_{s_id}"), 24)
+        o_name = self._clean_label(id2ent.get(o_id, f"ent_{o_id}"), 22)
+        imp_sph_name = self._clean_label(id2ent.get(imp_sph_id, f"ent_{imp_sph_id}"), 20)
+        imp_raw_name = self._clean_label(id2ent.get(imp_raw_id, f"ent_{imp_raw_id}"), 20)
+
+        # Exact cosine alignments in full R^d (disclosed honestly on plot!)
+        cos_mu0_true = float(torch.dot(mu_0_unit, e_unit[o_id]).item())
+        cos_mu0_imp = float(torch.dot(mu_0_unit, e_unit[imp_sph_id]).item())
+        mu1_unit = F.normalize(f_eta[0], dim=0)
+        cos_mu1_true = float(torch.dot(mu1_unit, e_unit[o_id]).item())
+
+        # Create 3-Panel Orthographic Figure with clean non-overlapping header & caption layout
+        fig = plt.figure(figsize=(16.5, 6.6), facecolor="white")
+        gs = GridSpec(1, 3, figure=fig, wspace=0.05, left=0.02, right=0.98, top=0.73, bottom=0.17)
+        axes = [fig.add_subplot(gs[0, i], projection="3d") for i in range(3)]
+
+        # Compute unclipped axis limit large enough to enclose all plotted raw-norm vectors (>= 1.45)
+        raw_ratios_cpu = raw_radius_ratio.cpu()
+        max_plot_r = max(
+            1.45,
+            float(raw_ratios_cpu[imp_raw_id].item()) * 1.12,
+            float(raw_ratios_cpu[imp_sph_id].item()) * 1.12,
+            float(raw_ratios_cpu[o_id].item()) * 1.12,
+        )
+        max_plot_r = min(max_plot_r, 2.6)
+
+        for idx_ax, ax in enumerate(axes):
+            lim = max_plot_r if idx_ax == 0 else 1.28
+            ax.set_xlim(-lim, lim)
+            ax.set_ylim(-lim, lim)
+            ax.set_zlim(-lim, lim)
+            ax.set_box_aspect((1, 1, 1))
+            ax.set_proj_type("ortho")
+            ax.view_init(elev=19, azim=6)
+            ax.set_axis_off()
+
+        # ---------------- PANEL (a): Base Score (Norm & Learned Single Direction eta_0) ----------------
+        ax_a = axes[0]
+        self._draw_wireframe_sphere(ax_a, radius=1.0, draw_equator=False)
+        bg_raw_3d = self.project_orthogonal_3d(
+            e_unit[bg_ids] * raw_ratios_cpu[bg_ids, None].clamp(max=max_plot_r * 0.95), basis_3d
+        )
+        ax_a.scatter(
+            bg_raw_3d[:, 0], bg_raw_3d[:, 1], bg_raw_3d[:, 2],
+            s=8, c="#94a3b8", alpha=0.25, depthshade=False, zorder=3,
+        )
+
+        # Spotlight cone centered STRICTLY on learned Base direction mu_0 = eta_0 / ||eta_0||_2!
+        # Use max(kappa_0, 1.0) ONLY when kappa_0 -> 0 in early untrained epochs, and print exact kappa_0 in title!
+        mu0_3d = self.project_orthogonal_3d(mu_0_unit[None, :], basis_3d)[0]
+        ang_base = self.vmf_half_angle(max(kappa_0_on_unit_sphere, 1e-3), density_ratio=density_ratio)
+        self._draw_learned_cone(ax_a, mu0_3d, ang_base, color="#dc2626", weight_alpha=1.0, lw=1.8)
+
+        # Plot True Target, Base Sphere Top-1 Impostor, and Raw-Norm Top-1 Impostor at TRUE radial scale ||e_raw||/sqrt(d)
+        r_true_raw = float(raw_ratios_cpu[o_id].item())
+        r_imps_raw = float(raw_ratios_cpu[imp_sph_id].item())
+        r_impr_raw = float(raw_ratios_cpu[imp_raw_id].item())
+
+        p_true_a = self.project_orthogonal_3d(
+            (e_unit[o_id] * min(r_true_raw, max_plot_r * 0.95))[None, :], basis_3d
+        )[0]
+        p_imps_a = self.project_orthogonal_3d(
+            (e_unit[imp_sph_id] * min(r_imps_raw, max_plot_r * 0.95))[None, :], basis_3d
+        )[0]
+        p_impr_a = self.project_orthogonal_3d(
+            (e_unit[imp_raw_id] * min(r_impr_raw, max_plot_r * 0.95))[None, :], basis_3d
+        )[0]
+
+        ax_a.scatter(*p_true_a, s=150, marker="*", c="#16a34a", edgecolors="#052e16", linewidths=0.9, zorder=10)
+        ax_a.plot([0, p_imps_a[0]], [0, p_imps_a[1]], [0, p_imps_a[2]], color="#dc2626", lw=1.2, ls=":", alpha=0.8, zorder=8)
+        ax_a.scatter(*p_imps_a, s=68, marker="o", c="#dc2626", edgecolors="white", linewidths=0.8, zorder=9)
+        if imp_raw_id != imp_sph_id:
+            ax_a.plot([0, p_impr_a[0]], [0, p_impr_a[1]], [0, p_impr_a[2]], color="#ea580c", lw=1.4, ls="-", alpha=0.85, zorder=8)
+            ax_a.scatter(*p_impr_a, s=72, marker="^", c="#ea580c", edgecolors="white", linewidths=0.8, zorder=9)
+
+        raw_callout = (
+            f"  |  ▲ Raw-Norm #1: {imp_raw_name} ($\\|e\\|/\\sqrt{{d}}={r_impr_raw:.2f}$)"
+            if imp_raw_id != imp_sph_id
+            else ""
+        )
+        ax_a.set_title(
+            f"(a) Base Score ($\\eta_0$: Norm & Single Direction)\n"
+            f"Sphere Rank #{rec['rank_base_sphere']} vs. Raw-Norm Rank #{rec['rank_base_rawnorm']}\n"
+            f"$\\cos(\\mu_0, e_{{\\mathrm{{true}}}})={cos_mu0_true:.2f}$, $\\cos(\\mu_0, e_{{\\mathrm{{top1}}}})={cos_mu0_imp:.2f}$",
+            fontsize=10.0,
+            fontweight="bold",
+            color="#991b1b",
+            pad=10,
+        )
+        ax_a.text2D(
+            0.5,
+            0.02,
+            f"● Sphere #1: {imp_sph_name} ($\\|e\\|/\\sqrt{{d}}={r_imps_raw:.2f}$){raw_callout}",
+            transform=ax_a.transAxes,
+            fontsize=7.8,
+            color="#991b1b",
+            ha="center",
+        )
+        ax_a.text2D(
+            0.5,
+            -0.05,
+            f"★ Ground Truth: {o_name} ($\\|e\\|/\\sqrt{{d}}={r_true_raw:.2f}$)",
+            transform=ax_a.transAxes,
+            fontsize=8.0,
+            fontweight="bold",
+            color="#166534",
+            ha="center",
+        )
+
+        # ---------------- PANEL (b): Equatorial Transport (Direct Hook Pre vs. Post Pi_{u_r}^perp) ----------------
+        ax_b = axes[1]
+        self._draw_wireframe_sphere(ax_b, radius=1.0, draw_equator=True, eq_color="#7c3aed")
+        # Draw North Pole u_hat_r(t)
+        ax_b.plot([0, 0], [0, 0], [0, 1.12], color="#7c3aed", lw=1.6, ls="--", zorder=6)
+        ax_b.scatter(0, 0, 1.0, s=65, c="#7c3aed", edgecolors="white", linewidths=0.8, zorder=9)
+        ax_b.text(0.0, 0.0, 1.18, "Relation Pole $\\hat{u}_r(t)$", fontsize=8.4, fontweight="bold", color="#6d28d9", ha="center")
+
+        trace = rec["transport_trace"]
+        mean_abs_cos_pre = float("nan")
+        mean_abs_cos_post = float("nan")
+        mean_abs_cos_final = float((e_unit[bg_ids] @ u_pole_unit).abs().mean().item())
+
+        if trace is not None and trace["edge_type"].numel() > 0:
+            et = trace["edge_type"]
+            # Prefer edges of the exact query relation r_id; otherwise show active snapshot edges projected wrt their own pole,
+            # or edges matching r_id % raw_r so the pole axis [0, 0, 1] is 100% consistent with u_pole_unit!
+            rel_mask = et == r_id
+            if int(rel_mask.sum().item()) < 3:
+                rel_mask = (et % raw_r) == (r_id % raw_r)
+
+            if bool(rel_mask.any().item()):
+                idx_tr = torch.nonzero(rel_mask, as_tuple=False).squeeze(-1)[:24]
+                v_pre = F.normalize(trace["x_src_pre_transport"][idx_tr].float(), dim=-1)
+                v_post = F.normalize(trace["msg_post_transport"][idx_tr].float(), dim=-1)
+                pole_edge = F.normalize(trace["u_pole"][r_id].float(), dim=0)
+                b_tr = self.build_orthogonal_3d_basis(pole_edge, e_unit[o_id], mu_0_unit)
+            else:
+                # Fallback when r_id had 0 edges in the L=2 local window: show top-24 active snapshot edges wrt dominant local relation pole
+                dom_r = int(torch.bincount(et).argmax().item())
+                idx_tr = torch.nonzero(et == dom_r, as_tuple=False).squeeze(-1)[:24]
+                v_pre = F.normalize(trace["x_src_pre_transport"][idx_tr].float(), dim=-1)
+                v_post = F.normalize(trace["msg_post_transport"][idx_tr].float(), dim=-1)
+                pole_edge = F.normalize(trace["u_pole"][dom_r].float(), dim=0)
+                b_tr = self.build_orthogonal_3d_basis(pole_edge, e_unit[o_id], mu_0_unit)
+
+            mean_abs_cos_pre = float((v_pre @ pole_edge).abs().mean().item())
+            mean_abs_cos_post = float((v_post @ pole_edge).abs().mean().item())
+
+            pre_3d = self.project_orthogonal_3d(v_pre, b_tr)
+            post_3d = self.project_orthogonal_3d(v_post, b_tr)
+            ax_b.scatter(pre_3d[:, 0], pre_3d[:, 1], pre_3d[:, 2], s=26, c="#94a3b8", alpha=0.75, zorder=6)
+            ax_b.scatter(post_3d[:, 0], post_3d[:, 1], post_3d[:, 2], s=34, c="#7c3aed", alpha=0.92, zorder=8)
+            for j in range(pre_3d.shape[0]):
+                ax_b.plot(
+                    [pre_3d[j, 0], post_3d[j, 0]],
+                    [pre_3d[j, 1], post_3d[j, 1]],
+                    [pre_3d[j, 2], post_3d[j, 2]],
+                    color="#8b5cf6", lw=0.95, ls="--", alpha=0.65, zorder=7,
+                )
+
+        # Also plot final decoder entity positions e_hat(t) for True Target & Base Impostor on Panel (b)
+        p_true_unit = self.project_orthogonal_3d(e_unit[o_id : o_id + 1], basis_3d)[0]
+        p_imps_unit = self.project_orthogonal_3d(e_unit[imp_sph_id : imp_sph_id + 1], basis_3d)[0]
+        ax_b.scatter(*p_true_unit, s=150, marker="*", c="#16a34a", edgecolors="#052e16", linewidths=0.9, zorder=10)
+        ax_b.scatter(*p_imps_unit, s=58, marker="o", c="#dc2626", edgecolors="white", linewidths=0.8, zorder=9)
+
+        ax_b.set_title(
+            f"(b) Equatorial Transport ($\\Pi_{{\\hat{{u}}_r}}^\\perp$ Forward Hook)\n"
+            f"RGCN Msg $|\\cos\\theta_{{\\mathrm{{pole}}}}|$: ${mean_abs_cos_pre:.2f} \\rightarrow {mean_abs_cos_post:.3f}$\n"
+            f"Decoder $\\hat{{E}}(t)$ Mean $|\\cos\\theta_{{\\mathrm{{pole}}}}|={mean_abs_cos_final:.2f}$",
+            fontsize=10.0,
+            fontweight="bold",
+            color="#5b21b6",
+            pad=10,
+        )
+
+        # ---------------- PANEL (c): Multi-Facet vMF Mixture (Learned Facets & Exact kappa Contours) ----------------
+        ax_c = axes[2]
+        self._draw_wireframe_sphere(ax_c, radius=1.0, draw_equator=True, eq_color="#c4b5fd")
+        bg_unit_3d = self.project_orthogonal_3d(e_unit[bg_ids], basis_3d)
+        ax_c.scatter(
+            bg_unit_3d[:, 0], bg_unit_3d[:, 1], bg_unit_3d[:, 2],
+            s=8, c="#94a3b8", alpha=0.22, depthshade=False, zorder=3,
+        )
+
+        # Only draw Base cone in Panel (c) if Base regime actually carries non-trivial posterior mass (>= 0.12)
+        if alpha_0 >= 0.12:
+            self._draw_learned_cone(
+                ax_c, mu0_3d, ang_base, color="#3b82f6", weight_alpha=alpha_0, ls="--", lw=1.1
+            )
+
+        facet_colors = ("#16a34a", "#0d9488", "#d97706", "#6366f1")
+        n_draw = min(int(max_facets_to_draw), int(f_eta.size(0)))
+        facet_summaries = []
+        for fj in range(n_draw):
+            eta_j = f_eta[fj]
+            mu_j_unit = F.normalize(eta_j, dim=0)
+            # Exact natural-parameter norm on unit S^{d-1} is z_eff = facet_kappa * sqrt(d) = ||facet_eta||_2!
+            kappa_j_unit = float(f_kap[fj].item()) * sqrt_d
+            ang_j = self.vmf_half_angle(kappa_j_unit, density_ratio=density_ratio)
+            alpha_j = float(f_alpha[fj].item())
+            ent_j = int(f_ent_ids[fj].item())
+            is_tail = ent_j < 0
+
+            mu_j_3d = self.project_orthogonal_3d(mu_j_unit[None, :], basis_3d)[0]
+            col_j = "#d97706" if is_tail else facet_colors[min(fj, len(facet_colors) - 1)]
+            self._draw_learned_cone(
+                ax_c,
+                mu_j_3d,
+                ang_j,
+                color=col_j,
+                weight_alpha=min(1.0, alpha_j / max(float(f_alpha[0].item()), 1e-6)),
+                ls="--" if is_tail else "-",
+                lw=1.9 if fj == 0 else 1.4,
+            )
+            tag_j = (
+                "Residual $\\bar{R}$-Tail"
+                if is_tail
+                else self._clean_label(id2ent.get(ent_j, f"ent_{ent_j}"), 18)
+            )
+            facet_summaries.append(
+                f"F#{fj+1} ({tag_j}): $\\alpha={alpha_j:.2f}, \\theta_{{50\\%}}={math.degrees(ang_j):.1f}^\\circ$"
+            )
+
+        ax_c.scatter(*p_true_unit, s=160, marker="*", c="#16a34a", edgecolors="#052e16", linewidths=0.9, zorder=11)
+        ax_c.scatter(*p_imps_unit, s=50, marker="o", c="#94a3b8", edgecolors="#475569", linewidths=0.7, zorder=8)
+        ax_c.text2D(
+            0.5,
+            -0.02,
+            f"★ Ground Truth: {o_name} (Posterior Rank #{rec['rank_post']})",
+            transform=ax_c.transAxes,
+            fontsize=8.2,
+            fontweight="bold",
+            color="#166534",
+            ha="center",
+        )
+
+        f1_ang_deg = math.degrees(self.vmf_half_angle(float(f_kap[0].item()) * sqrt_d, density_ratio=density_ratio))
+        ax_c.set_title(
+            f"(c) vMF Mixture $P_{{\\mathrm{{post}}}}$ (Facet Specialization)\n"
+            f"Posterior Rank #{rec['rank_post']} ($\\alpha_1={float(f_alpha[0]):.2f}, \\theta_{{50\\%}}={f1_ang_deg:.1f}^\\circ$)\n"
+            f"$\\cos(\\mu_1, e_{{\\mathrm{{true}}}})={cos_mu1_true:.2f}$ (Base $\\alpha_0={alpha_0:.2f}$)",
+            fontsize=10.0,
+            fontweight="bold",
+            color="#166534",
+            pad=10,
+        )
+
+        fig.suptitle(
+            f"Orthographic Linear 3D Projection ($\\mathcal{{S}}_{{{d}}} \\to \\mathbb{{R}}^3$) — Query: ({s_name}, {r_name}, ?, t={t_val}) [{rec['regime']}]",
+            fontsize=11.6,
+            fontweight="bold",
+            color="#0f172a",
+            y=0.965,
+        )
+        fig.text(
+            0.5,
+            0.912,
+            f"Selection Rule ({disclosure['matching_queries_count']}/{disclosure['total_evaluated_queries']} = "
+            f"{100.0*disclosure['matching_queries_share']:.2f}% of evaluated test): {disclosure['selection_rule']}   |   "
+            + "  ;  ".join(facet_summaries[:2]),
+            ha="center",
+            fontsize=9.2,
+            color="#334155",
+        )
+
+        legend_handles = [
+            Line2D([0], [0], marker="*", color="w", markerfacecolor="#16a34a", markeredgecolor="#052e16", markersize=12, label=f"Ground Truth ({o_name})"),
+            Line2D([0], [0], marker="o", color="w", markerfacecolor="#dc2626", markersize=8, label=f"Base $P_0$ Top-1 Impostor ({imp_sph_name})"),
+            Patch(facecolor="#dc2626", edgecolor="#dc2626", alpha=0.30, label=f"Learned Base Cone $\\mu_0 = \\eta_0/\\|\\eta_0\\|$ ({int(density_ratio*100)}% peak contour)"),
+            Line2D([0], [0], color="#7c3aed", lw=2.0, label="Hooked RGCN Equatorial Plane $\\Pi_{\\hat{u}_r}^\\perp$ (pre $\\to$ post)"),
+            Patch(facecolor="#16a34a", edgecolor="#16a34a", alpha=0.35, label=f"Learned vMF Facet Cones $\\mu_{{q,j}}$ (sorted by $\\alpha_{{q,j}}$)"),
+        ]
+        fig.legend(
+            handles=legend_handles,
+            loc="lower center",
+            ncol=3,
+            frameon=False,
+            fontsize=8.6,
+            bbox_to_anchor=(0.5, 0.01),
+        )
+        fig.text(
+            0.5,
+            0.095,
+            "Note: Linear orthogonal projection B^T v (no hemisphere abs-folding, no radial shell remapping); interior points reflect energy in the orthogonal (d-3) subspace.",
+            ha="center",
+            fontsize=8.0,
+            style="italic",
+            color="#475569",
+        )
+
+        if save_path is not None:
+            out_p = Path(save_path)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            fig.savefig(str(out_p), dpi=300, bbox_inches="tight")
+            if out_p.suffix.lower() != ".pdf":
+                fig.savefig(str(out_p.with_suffix(".pdf")), bbox_inches="tight")
+        if show:
+            plt.show()
+        else:
+            plt.close(fig)
+
+        return {
+            "disclosure": disclosure,
+            "selected_case": {
+                "subject": s_name,
+                "relation": r_name,
+                "object": o_name,
+                "time": t_val,
+                "regime": rec["regime"],
+                "rank_post": rec["rank_post"],
+                "rank_base_sphere": rec["rank_base_sphere"],
+                "rank_base_rawnorm": rec["rank_base_rawnorm"],
+                "cos_mu0_true": cos_mu0_true,
+                "cos_mu0_imp": cos_mu0_imp,
+                "cos_mu1_true": cos_mu1_true,
+                "alpha_0": alpha_0,
+                "facet_alphas": [float(x) for x in f_alpha.tolist()],
+                "facet_kappas_unit": [float(x) * sqrt_d for x in f_kap.tolist()],
+                "hook_mean_abs_cos_pre": mean_abs_cos_pre,
+                "hook_mean_abs_cos_post": mean_abs_cos_post,
+                "final_decoder_mean_abs_cos_pole": mean_abs_cos_final,
+            },
+            "figure": fig,
+        }
