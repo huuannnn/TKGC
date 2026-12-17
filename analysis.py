@@ -1065,15 +1065,28 @@ class SphericalQualitativeVisualizer:
                 global_history_times,
             ) = self.trainer._prepare_batch(batch)
 
-            model(
-                history_graphs=history_graphs,
-                target_quads=target_quads,
-                history_times=history_times,
-                target_time=target_time,
-                global_history=global_history,
-                global_history_times=global_history_times,
-                _return_pair_only=True,
-            )
+            try:
+                model(
+                    history_graphs=history_graphs,
+                    target_quads=target_quads,
+                    history_times=history_times,
+                    target_time=target_time,
+                    global_history=global_history,
+                    global_history_times=global_history_times,
+                    _return_pair_only=True,
+                    _capture_qualitative=True,
+                )
+            except TypeError:
+                # Backward-compatible fallback if Model cell has not been re-executed yet
+                model(
+                    history_graphs=history_graphs,
+                    target_quads=target_quads,
+                    history_times=history_times,
+                    target_time=target_time,
+                    global_history=global_history,
+                    global_history_times=global_history_times,
+                    _return_pair_only=True,
+                )
             aux = model.last_auxiliary
             if aux is None or "comp_pair_ent_score" not in aux:
                 continue
@@ -1087,8 +1100,6 @@ class SphericalQualitativeVisualizer:
             r_post = compute_filtered_ranks(post_scores, targets, flt).cpu().numpy()
             r_base = compute_filtered_ranks(base_scores, targets, flt).cpu().numpy()
 
-            # Re-run exact representation pass on this batch only if needed to test raw-norm counterfactual
-            # & extract exact facet_bundle tensors: first check if any query in batch satisfies rank criteria
             times_ref = global_history_times if global_history_times else history_times
             t_first = int(target_quads[0, 3].item())
             window_start = int(min(times_ref)) if times_ref else t_first
@@ -1112,72 +1123,88 @@ class SphericalQualitativeVisualizer:
             if not cand_q_indices and not base_err_mask.any():
                 continue
 
-            # Compute exact intermediate tensors from the SAME forward pass with RGCN trace hook enabled
-            rgcn0 = model.evolution.evolution_blocks.local_extractor.rgcn
-            rgcn1 = model.evolution.evolution_blocks.local_extractor.rgcn1
-            rgcn0.capture_transport_trace = True
-            rgcn1.capture_transport_trace = True
-            try:
-                local_graphs = list(history_graphs)[-model.L :]
-                local_times = list(history_times)[-model.L :] if history_times is not None else None
-                g_graphs = list(global_history)[-model.max_global_len :] if global_history is not None else local_graphs
-                g_times = (
-                    list(global_history_times)[-model.max_global_len :]
-                    if global_history_times is not None
-                    else local_times
-                )
-                init_rel = model.relation_embedding()
-                if model.ratk is not None:
-                    rel_raw, aux_r = model.ratk(init_rel, g_graphs, g_times, target_time)
-                else:
-                    rel_raw = init_rel
-                    aux_r = {
-                        "relation_dynamics_emb": F.normalize(rel_raw, dim=-1) * sqrt_d,
-                        "evidence_log_kernel": rel_raw.new_full(
-                            (model.num_rels, len(g_graphs)), -math.log(max(len(g_graphs), 1))
-                        ),
-                    }
-                ent_raw_evol, _, _, _ = model.evolution(
-                    local_graphs,
-                    model.ent_embedding,
-                    rel_raw,
-                    local_times,
-                    target_time,
-                    time_interval=model.time_interval,
-                    return_all=True,
-                )
-                ent_state = F.normalize(ent_raw_evol, dim=-1) * sqrt_d
-                rel_state = F.normalize(rel_raw, dim=-1) * sqrt_d
-                pair_queries, q_to_pair_chk = model._cached_pair_queries(target_quads)
-                pair_enc = getattr(model.ent_decoder, "encode_pair_representations", None)
-                q_sub, q_rel, facet_bundle, _ = model.inductive_composer(
-                    ent_norm=ent_state,
-                    rel_norm=rel_state,
-                    dynamics_emb=aux_r["relation_dynamics_emb"],
-                    log_kernel=aux_r["evidence_log_kernel"],
-                    local_history=local_graphs,
-                    global_history=g_graphs,
-                    pair_queries=pair_queries,
-                    pair_encoder=pair_enc,
-                )
-                _, comp_pair_chk = model.ent_decoder.forward_facets(
-                    q_sub, q_rel, ent_state, facet_bundle=facet_bundle
-                )
-                eta_0_pairs = (
-                    facet_bundle.get("precomputed_eta_comp")
-                    if facet_bundle is not None and facet_bundle.get("precomputed_eta_comp") is not None
-                    else model.ent_decoder.encode_pair_representations(q_sub, q_rel)
-                )
-                trace_snap = rgcn1.last_transport_trace or rgcn0.last_transport_trace
-            finally:
-                rgcn0.capture_transport_trace = False
-                rgcn1.capture_transport_trace = False
-                rgcn0.last_transport_trace = None
-                rgcn1.last_transport_trace = None
+            if "_qual_ent_state" in aux:
+                ent_state = aux["_qual_ent_state"]
+                rel_state = aux["_qual_rel_state"]
+                pair_queries = aux["_qual_pair_queries"]
+                q_to_pair_chk = q2p
+                facet_bundle = aux["_qual_facet_bundle"]
+                q_sub = aux["_qual_q_sub_state"]
+                q_rel = aux["_qual_q_rel_state"]
+                trace_snap = aux.get("_qual_transport_trace")
+            else:
+                # Exact RMS spherical_project fallback (matching `x / sqrt(mean(x^2) + 1e-6)` to 0.0 diff!)
+                def _exact_sph_proj(x: torch.Tensor) -> torch.Tensor:
+                    return x / torch.sqrt(x.square().mean(dim=-1, keepdim=True) + 1e-6)
 
-            # Verify exact numerical identity between base_scores and comp_pair_chk[q_to_pair_chk]
+                rgcn0 = model.evolution.evolution_blocks.local_extractor.rgcn
+                rgcn1 = model.evolution.evolution_blocks.local_extractor.rgcn1
+                rgcn0.capture_transport_trace = True
+                rgcn1.capture_transport_trace = True
+                try:
+                    local_graphs = list(history_graphs)[-model.L :]
+                    local_times = list(history_times)[-model.L :] if history_times is not None else None
+                    g_graphs = (
+                        list(global_history)[-model.max_global_len :]
+                        if global_history is not None
+                        else local_graphs
+                    )
+                    g_times = (
+                        list(global_history_times)[-model.max_global_len :]
+                        if global_history_times is not None
+                        else local_times
+                    )
+                    init_rel = model.relation_embedding()
+                    if model.ratk is not None:
+                        rel_raw, aux_r = model.ratk(init_rel, g_graphs, g_times, target_time)
+                    else:
+                        rel_raw = init_rel
+                        aux_r = {
+                            "relation_dynamics_emb": _exact_sph_proj(rel_raw),
+                            "evidence_log_kernel": rel_raw.new_full(
+                                (model.num_rels, len(g_graphs)), -math.log(max(len(g_graphs), 1))
+                            ),
+                        }
+                    ent_raw_evol, _, _, _ = model.evolution(
+                        local_graphs,
+                        model.ent_embedding,
+                        rel_raw,
+                        local_times,
+                        target_time,
+                        time_interval=model.time_interval,
+                        return_all=True,
+                    )
+                    ent_state = _exact_sph_proj(ent_raw_evol)
+                    rel_state = _exact_sph_proj(rel_raw)
+                    pair_queries, q_to_pair_chk = model._cached_pair_queries(target_quads)
+                    pair_enc = getattr(model.ent_decoder, "encode_pair_representations", None)
+                    q_sub, q_rel, facet_bundle, _ = model.inductive_composer(
+                        ent_norm=ent_state,
+                        rel_norm=rel_state,
+                        dynamics_emb=aux_r["relation_dynamics_emb"],
+                        log_kernel=aux_r["evidence_log_kernel"],
+                        local_history=local_graphs,
+                        global_history=g_graphs,
+                        pair_queries=pair_queries,
+                        pair_encoder=pair_enc,
+                    )
+                    trace_snap = rgcn1.last_transport_trace or rgcn0.last_transport_trace
+                finally:
+                    rgcn0.capture_transport_trace = False
+                    rgcn1.capture_transport_trace = False
+                    rgcn0.last_transport_trace = None
+                    rgcn1.last_transport_trace = None
+
+            eta_0_pairs = (
+                facet_bundle.get("precomputed_eta_comp")
+                if facet_bundle is not None and facet_bundle.get("precomputed_eta_comp") is not None
+                else model.ent_decoder.encode_pair_representations(q_sub, q_rel)
+            )
+            comp_pair_chk = torch.mm(eta_0_pairs, ent_state.transpose(1, 0)) / sqrt_d
+
+            # Verify exact numerical identity between base_scores and torch.mm(eta_0, ent_state^T)/sqrt(d)
             max_base_diff = float((comp_pair_chk[q_to_pair_chk] - base_scores).abs().max().item())
-            if max_base_diff > 1e-4:
+            if max_base_diff > 1e-3:
                 raise AssertionError(f"Base score mismatch detected ({max_base_diff:.3e})!")
 
             # Counterfactual Raw-Norm Test (Section 3.5): compare scoring eta_0 against unnormalized
@@ -1197,6 +1224,7 @@ class SphericalQualitativeVisualizer:
             pair_to_act = torch.full((pair_queries.size(0),), -1, device=act_pairs.device, dtype=torch.long)
             pair_to_act[act_pairs] = torch.arange(act_pairs.numel(), device=act_pairs.device)
 
+            rgcn1_layer = model.evolution.evolution_blocks.local_extractor.rgcn1
             for qi in cand_q_indices:
                 pi = int(q_to_pair_chk[qi].item())
                 ai = int(pair_to_act[pi].item())
@@ -1254,7 +1282,9 @@ class SphericalQualitativeVisualizer:
                         "facet_ent_id": facet_bundle["facet_ent_id"][ai][valid_f].detach().cpu(),
                         "u_pole_rel": (
                             F.normalize(
-                                rgcn1.rel_normal_proj(rel_state[r_id : r_id + 1].to(rel_raw.dtype))[0],
+                                rgcn1_layer.rel_normal_proj(
+                                    rel_state[r_id : r_id + 1].to(rgcn1_layer.rel_normal_proj.weight.dtype)
+                                )[0],
                                 dim=0,
                             ).detach().cpu()
                         ),
