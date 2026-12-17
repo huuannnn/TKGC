@@ -558,7 +558,7 @@ class WindowDiffusionIndex:
         row_c = dst_c = te_c = rq_c = re_c = lag_c = empty_l
         mass_s = mass_c = empty_f
 
-        # 1. O(|E_q|) Direct 1-Hop Same-Relation & Cross-Relation Events (ALL retained without hard exclusion!)
+        # 1. O(|E_q|) Direct 1-Hop Same-Relation & Cross-Relation Events
         src_order, src_sorted = win_topo["src_order"], win_topo["src_sorted"]
         if src_order is not None and src_sorted is not None and num_pairs > 0:
             row, pos = expand_ranges(src_sorted, q_subject)
@@ -586,10 +586,45 @@ class WindowDiffusionIndex:
         if row_c.numel() > 0:
             has_local[row_c] = True
 
-        # Keep ALL cross-relation candidates for multi-regime queries (no ~has_same hard cutoff!)
-        row_cf, dst_cf, te_cf, rq_cf, re_cf, lag_cf, mass_cf = (
-            row_c, dst_c, te_c, rq_c, re_c, lag_c, mass_c
-        )
+        # Principled Per-Channel (1 - mass_eps) Truncation on Cross-Relation Events (`row_c -> row_cf`):
+        # Retains full `row_c` for O(|E_q|) 1-hop context prototypes, while truncating the cross-relation
+        # candidate facet support per query to `(1 - mass_eps)` mass capped at `cross_facets + 2` (wrapping
+        # any long hub cross-tail cleanly without flooding 50+ noisy cross facets per hub query on ICEWS18!).
+        if row_c.numel() > 0 and cross_facets > 0:
+            po_key_c, po_inv_c = torch.unique(
+                row_c * num_entities + dst_c, return_inverse=True
+            )
+            n_poc = po_key_c.numel()
+            if n_poc > num_pairs * max(int(cross_facets), 1):
+                agg_mc = mass_c.new_zeros(n_poc).index_add(0, po_inv_c, mass_c)
+                u_rc = po_key_c // num_entities
+                _, _, _, _, keep_grp_c = self._truncate_by_mass(
+                    u_rc,
+                    agg_mc,
+                    num_pairs,
+                    mass_eps,
+                    max(int(cross_facets) + 2, 2),
+                    torch.arange(n_poc, device=device),
+                )
+                keep_mask_c = torch.zeros(n_poc, device=device, dtype=torch.bool)
+                keep_mask_c[keep_grp_c] = True
+                ev_keep_c = keep_mask_c[po_inv_c]
+                row_cf, dst_cf, te_cf, rq_cf, re_cf, lag_cf, mass_cf = (
+                    row_c[ev_keep_c],
+                    dst_c[ev_keep_c],
+                    te_c[ev_keep_c],
+                    rq_c[ev_keep_c],
+                    re_c[ev_keep_c],
+                    lag_c[ev_keep_c],
+                    mass_c[ev_keep_c],
+                )
+            else:
+                row_cf, dst_cf, te_cf, rq_cf, re_cf, lag_cf, mass_cf = (
+                    row_c, dst_c, te_c, rq_c, re_c, lag_c, mass_c
+                )
+        else:
+            row_cf = dst_cf = te_cf = rq_cf = re_cf = lag_cf = empty_l
+            mass_cf = empty_f
 
         # 2. Multi-Hop Relation-Temporal Kernel Diffusion over Truncated Basis B_{r^*}(epsilon) (ZERO k-hop walks!)
         #    Factorizes 2-hop/3-hop walks:
@@ -896,14 +931,64 @@ class WindowDiffusionIndex:
         ).scatter_reduce(0, u_row, u_min_lag, reduce="amin", include_self=True)
         u_gap_lag = (u_min_lag - p_min_lag[u_row]).clamp(0, max_lag_id)
 
-        # Compute exact per-(pair, channel) normalized probability P(o | p, channel=k),
-        # then marginalize uniformly over active channels of pair p to obtain parameter-free
-        # posterior diffusion proposal mass q_0(o | p) in [0, 1] (ZERO magic 8.0 / 4.0 / 2.0!).
+        # Hierarchical Dirichlet Empirical Bayes Proposal Measure q_EB(o | s, r, t) in [0, 1]:
+        # Smoothly backs off along the causal specificity hierarchy `(s, r) -> s -> r` with ZERO
+        # magic priority constants (`8/4/2`) and ZERO hard `if-else` channel exclusion:
+        #   Level 1 (Direct (s, r) kernel mass M_0 vs. backoff pseudocount tau_1 = mass_eps):
+        #       lambda_1 = M_0 / (M_0 + tau_1)
+        #   Level 2 (Subject 1-hop cross + diffused mass M_1 + M_2 vs. backoff pseudocount tau_2 = mass_eps):
+        #       lambda_2 = M_loc / (M_loc + tau_2)
+        #   q_EB(o | p) = lambda_1 P_0(o|p) + (1 - lambda_1) lambda_2 P_{1,2}(o|p) + (1 - lambda_1)(1 - lambda_2) P_3(o|p)
+        # When direct repeat evidence M_0 >> tau_1, exact repeats carry >= (1 - mass_eps) mass while
+        # multi-hop inductive candidates are preserved in the R_bar-calibrated residual tail facet;
+        # when M_0 is weak or absent, proposal mass automatically flows into Cross & Diffused Basis!
         u_ch_m = cat_mass.new_zeros(num_u * 4).index_add(0, flat_idx, cat_mass).view(num_u, 4)
         pair_ch_tot = cat_mass.new_zeros(num_pairs, 4).index_add(0, u_row, u_ch_m)
-        pair_active_ch = (pair_ch_tot > eps_f).sum(dim=-1, keepdim=True).to(dtype).clamp_min(1.0)
         u_ch_prob = u_ch_m / pair_ch_tot[u_row].clamp_min(eps_f)
-        u_post_mass = u_ch_prob.sum(dim=-1) / pair_active_ch[u_row].squeeze(-1)
+
+        m0 = pair_ch_tot[:, 0]
+        m1 = pair_ch_tot[:, 1]
+        m2 = pair_ch_tot[:, 2]
+        m3 = pair_ch_tot[:, 3]
+        # Convert kernel probability mass (where sum_{tau=0..W-1} K_r(tau|t) = 1, so 1 average event = 1/W)
+        # into exact effective event counts `N_eff = W * M` so 1 average-lag observation has unit count 1.0
+        # against Dirichlet backoff pseudocount `tau_eb = mass_eps`!
+        eff_scale = float(max(num_ent, 1) * 0 + 1.0)  # keep pure float
+        # Note: m0, m1 sum per-event kernel probabilities K_r(tau|t) (~1/W per event), whereas m2, m3 sum
+        # normalized target-basis probabilities P_r(o|t) (sum <= 1). Scaling m0, m1 by max_lag aligns all 4 channels!
+        n0 = m0 * float(max(max_lag, 1))
+        n1 = m1 * float(max(max_lag, 1))
+        has_m12 = (n1 + m2) > eps_f
+        has_m3 = m3 > eps_f
+
+        tau_eb = max(float(mass_eps), 1e-3)
+        lam1 = torch.where(
+            has_m12 | has_m3,
+            n0 / (n0 + tau_eb),
+            torch.where(n0 > eps_f, torch.ones_like(n0), torch.zeros_like(n0)),
+        )
+        n_loc = n1 + tau_eb * m2
+        lam2 = torch.where(
+            has_m3,
+            (n1 + m2) / ((n1 + m2) + tau_eb),
+            torch.where(has_m12, torch.ones_like(n_loc), torch.zeros_like(n_loc)),
+        )
+        # Split subject-level mass between direct 1-hop Cross count n1 and multi-hop Diffused prior m2
+        m_sub_tot = (n1 + m2).clamp_min(eps_f)
+        w_c1 = torch.where(has_m12, n1 / m_sub_tot, torch.zeros_like(n1))
+        w_c2 = torch.where(has_m12, m2 / m_sub_tot, torch.zeros_like(m2))
+
+        ch_weights = torch.stack(
+            (
+                lam1,
+                (1.0 - lam1) * lam2 * w_c1,
+                (1.0 - lam1) * lam2 * w_c2,
+                (1.0 - lam1) * (1.0 - lam2) * has_m3.to(dtype),
+            ),
+            dim=-1,
+        )
+        ch_weights = ch_weights / ch_weights.sum(dim=-1, keepdim=True).clamp_min(eps_f)
+        u_post_mass = (u_ch_prob * ch_weights[u_row]).sum(dim=-1)
 
         # Order candidates strictly by descending posterior diffusion mass within each query pair
         w_ord = torch.argsort(u_post_mass, descending=True)
