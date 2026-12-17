@@ -992,7 +992,7 @@ def prepare_posterior_component_terms(
     """Prepare per-component discrete categorical log-posterior parameters matching `ConvTransE.forward_facets`."""
     device = base_pair_scores.device
     d = e_hat_candidates.size(-1)
-    inv_d = 1.0 / float(d)
+    inv_sqrt_d = 1.0 / math.sqrt(float(d))
 
     if facet_bundle is None or len(facet_bundle.get("eff_list", [])) == 0:
         return {"has_active": False, "active_pairs": torch.empty(0, device=device, dtype=torch.long)}
@@ -1017,7 +1017,7 @@ def prepare_posterior_component_terms(
         n_act, b_max, dim_d = facet_eta.shape
         raw_all = torch.mm(facet_eta.reshape(-1, dim_d), e_hat_candidates.float().T).view(
             n_act, b_max, -1
-        ) * inv_d
+        ) * inv_sqrt_d
         log_z_facet = torch.logsumexp(raw_all, dim=-1)
 
     return {
@@ -1471,7 +1471,7 @@ def plot_spherical_mechanism_diagnostics(
                     if bundle is not None and bundle.get("precomputed_eta_comp") is not None
                     else model.ent_decoder.encode_pair_representations(q_sub_state, q_rel_state)
                 )
-                base_pair = torch.mm(eta_tmp, ent_state.transpose(1, 0)) * (1.0 / float(d))
+                base_pair = torch.mm(eta_tmp, ent_state.transpose(1, 0)) * inv_sqrt_d
             else:
                 raise RuntimeError(
                     f"Batch {num_seen_batches - 1}: Active facets exist, but `comp_pair_ent_score` is missing. "
@@ -1536,7 +1536,7 @@ def plot_spherical_mechanism_diagnostics(
             e_unit = F.normalize(ent_state.detach().float(), dim=-1)
             eta_0_q = eta_0_pairs[q2p]
             eta_0_norm = eta_0_q.norm(dim=-1)
-            beta_0_q = (eta_0_norm * inv_sqrt_d).cpu().numpy().astype(np.float64)
+            beta_0_q = eta_0_norm.cpu().numpy().astype(np.float64)
             beta_q_all_list.append(beta_0_q)
             hw_base_deg, _ = compute_vmf_half_peak_angle_deg(beta_0_q)
             half_peak_base_all_list.append(hw_base_deg)
@@ -1600,7 +1600,7 @@ def plot_spherical_mechanism_diagnostics(
                 if bool(f_val_b.any().item()):
                     f_eids_b = bundle["facet_ent_id"]
                     rbar_b = (bundle["facet_dir"].detach().float().norm(dim=-1) * inv_sqrt_d)
-                    kap_u_b = bundle["facet_kappa"].detach().float()
+                    kap_u_b = (bundle["facet_kappa"].detach().float() * sqrt_d)
                     top_m = f_val_b & (f_eids_b >= 0)
                     tail_m = f_val_b & (f_eids_b < 0)
                     n_top_b = int(top_m.sum().item())
@@ -1677,7 +1677,7 @@ def plot_spherical_mechanism_diagnostics(
                         tgt_v = targets[iq_v]
                         tgt_ehat = ent_state.detach().float()[tgt_v]
                         log_base_c = comp_info["log_p_comp"][q2p[iq_v], tgt_v] + c_loga
-                        raw_f_tgt = torch.einsum("mbd,md->mb", f_eta, tgt_ehat) * (1.0 / float(d))
+                        raw_f_tgt = torch.einsum("mbd,md->mb", f_eta, tgt_ehat) * inv_sqrt_d
                         log_facets_c = ((raw_f_tgt - log_zf) + f_loga).masked_fill(~f_val, float("-inf"))
                         log_facets_sum = torch.logsumexp(log_facets_c, dim=1)
                         log_tot_recon = torch.logaddexp(log_base_c, log_facets_sum)
@@ -1692,7 +1692,7 @@ def plot_spherical_mechanism_diagnostics(
                         f_mu = F.normalize(f_eta, dim=-1)
                         cos_f_all = torch.einsum("mbd,md->mb", f_mu, tgt_u[iq_v]).clamp(-1.0, 1.0)
                         ar_d = torch.arange(iq_v.numel(), device=f_eta.device)
-                        kap_unit_f = f_kap2d
+                        kap_unit_f = f_kap2d * sqrt_d
 
                         j_oracle = cos_f_all.masked_fill(~vdir_f, -2.0).argmax(dim=1)
                         ang_oracle = torch.rad2deg(torch.acos(cos_f_all[ar_d, j_oracle])).cpu().numpy().astype(np.float64)

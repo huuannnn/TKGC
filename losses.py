@@ -147,12 +147,12 @@ class TKGLossComposer(nn.Module):
                       evaluated via global conditioning over `E_i = E \\ (True_t(q_i) \\ {o_i})` (using strictly
                       same-snapshot answers `True_t(q_i)`, zero future/val/test leakage). Note that when `E_i != E`,
                       `grad_theta L_post` includes the normalization gradient `grad_theta log P_post(E_i | q_i)`.
-    - `L_base^resp` : Self-normalized responsibility-weighted auxiliary loss for compositional expert `P_0`:
-                          `L_aux = (sum_i r_{0,i} [-log P_0(o_i | q_i, E_i)]) / max(sum_i r_{0,i}, delta)`
+    - `L_base^resp` : Absolute responsibility-weighted auxiliary loss for compositional expert `P_0`:
+                          `L_aux = (1 / N) * sum_{i=1}^N r_{0,i} [-log P_0(o_i | q_i, E_i)]`
                       where `log r_{0,i} = log alpha_0(q_i) + log P_0(o_i | q_i) - log P_post(o_i | q_i)`
-                      and `r_{0,i} = sg(exp(log r_{0,i})) in [0, 1]`. Redistributes relative gradient emphasis
-                      within each batch toward queries unexplained by historical facets (does not isolate shared
-                      encoder gradients).
+                      and `r_{0,i} = sg(exp(log r_{0,i})) in [0, 1]`. Dividing by `N` (rather than `sum_i r_{0,i}`)
+                      eliminates `0/0` division when `sum_i r_{0,i} -> 0`, preserves true expected complete-data
+                      log-likelihood scaling, and prevents amplifying rare outlier gradients by `1 / U_0`.
     - `L_rel`       : Filtered relation prediction NLL (`ConvTransR`), weighted by `lambda_r` (`rel_weight = 0.2`).
     - `L_temp`      : Online multi-process predictive NLL (`dynamics_loss`) + empirical answer-lag forward KL
                       supervision (`evidence_kernel_loss`), weighted by `beta` (`temporal_weight = 0.1`).
@@ -241,13 +241,14 @@ class TKGLossComposer(nn.Module):
         comp_log_alpha: Optional[torch.Tensor] = None,
         mix_w: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Numerically guarded log-space responsibility-weighted auxiliary loss for base expert `P_0`.
+        """Exact `1 / N` absolute responsibility-weighted auxiliary loss for base expert `P_0`.
 
         Computes in `float64` under `torch.no_grad()`:
             `log r_{0,i} = log alpha_0(q_i) + log P_0(o_i | q_i) - log P_post(o_i | q_i)`
             `r_{0,i} = sg(exp(log r_{0,i})) in [0, 1]`
-            `L_aux = (sum_i r_{0,i} * per_q_base_nll_i) / max(sum_i r_{0,i}, delta)`.
-        Also returns batch effective base expert utilization `U_0 = mean_i(r_{0,i})`.
+            `L_aux = (1 / N) * sum_{i=1}^N r_{0,i} * per_q_base_nll_i`.
+        Dividing by batch size `N >= 1` is strictly free of `0/0` underflow hazards when `r_{0,i} -> 0`
+        and avoids `1 / U_0` gradient explosion on rare non-repeat training triples.
         """
         n_q = per_q_base_nll.size(0)
         if n_q == 0:
@@ -265,13 +266,11 @@ class TKGLossComposer(nn.Module):
                     log_a0 = mix_w[:, 0].detach().to(torch.float64).clamp_min(tiny64).log()
                 lp0 = log_p0_tgt.detach().to(torch.float64)
                 lpp = log_ppost_tgt.detach().to(torch.float64)
-                # Guard only sub-1e-7 floating-point rounding above 0.0; exact theory guarantees <= 0.0
                 log_r0 = (log_a0 + lp0 - lpp).clamp(max=0.0)
                 resp_0_f64 = log_r0.exp()
-                denom_f64 = resp_0_f64.sum().clamp_min(self.resp_denom_eps)
-                norm_weights = (resp_0_f64 / denom_f64).to(per_q_base_nll.dtype)
                 util_0 = resp_0_f64.mean().to(per_q_base_nll.dtype)
-            loss_base = (norm_weights.double() * per_q_base_nll.double()).sum().to(per_q_base_nll.dtype)
+                weights = resp_0_f64.to(per_q_base_nll.dtype)
+            loss_base = (weights.double() * per_q_base_nll.double()).mean().to(per_q_base_nll.dtype)
             return loss_base, util_0
 
         ones_util = per_q_base_nll.new_ones(())

@@ -251,10 +251,11 @@ class WindowDiffusionIndex:
            `P_tilde_{r'}(o | t) = P_{r'}(o | t) 1[o in B_{r'}] / P_{r'}(B_{r'})`
        with exact conditional total-variation error:
            `||P_{r'} - P_tilde_{r'}||_TV = 1 - P_{r'}(B_{r'}) = eps_tilde_{r'}`.
-    3. **Dimension-Normalized Exponential Tilting with Concentration-Dependent TV Bound**:
+    3. **Canonical Spherical Exponential Tilting with Concentration-Dependent TV Bound**:
        Using `T_avail(r, r' | t)` renormalized strictly over `r' in R_avail(t)` (when non-empty) and
-       natural parameter `eta_0(q) in R^d` (`beta_q = ||eta_0(q)||_2 / sqrt(d)`), candidates in
-       `B_{r^*}` are reweighted via `w_q(o) = exp(<eta_0(q), e_hat_o(t)> / d)`, satisfying:
+       natural parameter `eta_0(q) in R^d` (`beta_q = ||eta_0(q)||_2`), candidates in `B_{r^*}` are
+       reweighted via `w_q(o) = exp(<eta_0(q), e_hat_o(t)> / sqrt(d)) = exp(beta_q * cos(theta(q, o)))`,
+       matching `ConvTransE`'s exact `1 / sqrt(d)` natural-parameter scaling and satisfying:
            `||P_{q, r^*} - P_tilde_{q, r^*}||_TV <= (eps_tilde_{r^*} * exp(2 * beta_q)) / ((1 - eps_tilde_{r^*}) + eps_tilde_{r^*} * exp(2 * beta_q))`.
     """
 
@@ -529,9 +530,9 @@ class WindowDiffusionIndex:
         """Exponentially Tilted Query-Aligned Basis Retrieval in tiled `O(|P| * M * B_r)` batched GEMM.
 
         Given truncated relation target prior `P_tilde_{r^*}(o | t)` over `o in B_{r^*}` and neural
-        query natural parameter `eta_0(p) in R^d`, tilts `P_tilde_{r^*}` by the dimension-free inner
-        product `<eta_0(p), e_hat_o(t)> / d = beta_p * cos(theta(p, o))` (`beta_p = ||eta_0(p)||_2 / sqrt(d)`):
-            `log w(o | p, r^*) = log P_tilde_{r^*}(o | t) + <eta_0(p), e_hat_o(t)> / d`
+        query natural parameter `eta_0(p) in R^d`, tilts `P_tilde_{r^*}` by the canonical inner product
+        `<eta_0(p), e_hat_o(t)> / sqrt(d) = beta_p * cos(theta(p, o))` (`beta_p = ||eta_0(p)||_2`):
+            `log w(o | p, r^*) = log P_tilde_{r^*}(o | t) + <eta_0(p), e_hat_o(t)> / sqrt(d)`
         and returns the top-`k_per_req` tilted basis candidates and their normalized probabilities.
         """
         device = req_pairs.device
@@ -544,7 +545,7 @@ class WindowDiffusionIndex:
             return empty_l, empty_l, empty_l, empty_l, empty_f
 
         d = ent_norm.size(-1)
-        inv_d = 1.0 / float(d)
+        inv_sqrt_d = 1.0 / math.sqrt(float(d))
         top_rel = role_topo["top_rel"]
         cnt_top = role_topo["cnt_top"]
         rk_top = role_topo["rk_top"]
@@ -612,7 +613,7 @@ class WindowDiffusionIndex:
 
             k_emb = ent_norm[dst_sub]  # [T_b, hi, d]
             log_post = (
-                torch.bmm(q_tiled[m], k_emb.transpose(1, 2)) * inv_d
+                torch.bmm(q_tiled[m], k_emb.transpose(1, 2)) * inv_sqrt_d
                 + logp_sub[:, None, :]
             )  # [T_b, q_tile, hi]
             post_prob = torch.softmax(log_post, dim=-1)
