@@ -1,0 +1,130 @@
+{
+  "meta": {
+    "id": "relate-spherical-vmf",
+    "title": "Spherical Riemannian Transport and Multi-Facet vMF Mixture Geometry",
+    "system": {
+      "name": "RELATE",
+      "one_liner": "End-to-end spherical Riemannian evolution and kernel-diffused multi-facet vMF mixture for compact TKGC"
+    },
+    "kind": "mechanism",
+    "figure_kind": "mechanism",
+    "venue_style": "acm",
+    "column": "double",
+    "width_pt": 504,
+    "max_height_pt": 230,
+    "template": "mechanism",
+    "direction": "left-right",
+    "panels": 3,
+    "palette": "categorical-outline",
+    "font": "helvetica",
+    "step_markers": "none",
+    "language": "en",
+    "version": 1,
+    "mechanism": {
+      "group": "comparison",
+      "groups": ["anatomy"],
+      "worked_example": false,
+      "base": "other",
+      "arrangement": "panels-row",
+      "frame_template": "aligned",
+      "delta_marking": "colour",
+      "zoom_callout": false,
+      "notes": "Three aligned geometric hypersphere panels comparing single-cap rank bottleneck, Riemannian equatorial/tangent transport, and multi-facet spherical vMF mixture decoding."
+    },
+    "caption_draft": "Geometric methodology on the scaled hypersphere S_d = sqrt(d) S^{d-1} (d = 32). (a) Single-vector decoders form one convex spherical cap that swallows intermediate false positives. (b) RELATE evolves entities on S_d via equatorial hyperplane projection and tangent-space retraction. (c) Multi-facet vMF mixture decoding with epsilon-mass truncation and R-bar tail calibration isolates multi-regime targets."
+  },
+  "panels": [
+    {
+      "id": "p-single",
+      "label": "(a) Single-Cap Bottleneck (Baseline)",
+      "axis": "part",
+      "view": "other",
+      "panel_label": "(a)",
+      "order": 0,
+      "verdict": "✗ False-positive contamination"
+    },
+    {
+      "id": "p-riemann",
+      "label": "(b) Riemannian Tangent Transport (Ours)",
+      "axis": "part",
+      "view": "other",
+      "panel_label": "(b)",
+      "order": 1,
+      "verdict": "✓ Manifold & dispersion invariant"
+    },
+    {
+      "id": "p-vmf",
+      "label": "(c) Multi-Facet Spherical vMF (Ours)",
+      "axis": "part",
+      "view": "other",
+      "panel_label": "(c)",
+      "order": 2,
+      "verdict": "✓ Multi-regime separation (d = 32)"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "verdict-single",
+      "label": "Single convex cap swallows impostors",
+      "kind": "compute",
+      "panel": "p-single",
+      "role": "baseline",
+      "legend_ref": "leg-fp",
+      "order": 0
+    },
+    {
+      "id": "verdict-riemann",
+      "label": "Equatorial & tangent retraction",
+      "kind": "compute",
+      "panel": "p-riemann",
+      "role": "novel",
+      "legend_ref": "leg-comp",
+      "order": 1
+    },
+    {
+      "id": "verdict-vmf",
+      "label": "Disjoint multi-regime vMF caps",
+      "kind": "compute",
+      "panel": "p-vmf",
+      "role": "novel",
+      "legend_ref": "leg-true",
+      "order": 2
+    }
+  ],
+  "annotations": [
+    {
+      "id": "ann-tail",
+      "text": "R-bar tail",
+      "kind": "label",
+      "panel": "p-vmf",
+      "anchor": "verdict-vmf",
+      "legend_ref": "leg-tail"
+    }
+  ],
+  "legend": {
+    "mode": "explicit",
+    "placement": "below",
+    "items": [
+      {
+        "id": "leg-true",
+        "label": "True regime targets & vMF caps",
+        "swatch": { "kind": "fill", "role": "#dcfce7" }
+      },
+      {
+        "id": "leg-comp",
+        "label": "Compositional base / tangent plane",
+        "swatch": { "kind": "fill", "role": "#dbeafe" }
+      },
+      {
+        "id": "leg-tail",
+        "label": "Calibrated tail cap",
+        "swatch": { "kind": "fill", "role": "#fef3c7" }
+      },
+      {
+        "id": "leg-fp",
+        "label": "False positives / single-cap error",
+        "swatch": { "kind": "fill", "role": "#fee2e2" }
+      }
+    ]
+  }
+}
