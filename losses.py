@@ -139,7 +139,17 @@ class TrueAnswerMasker:
 
 
 class TKGLossComposer(nn.Module):
-    """Unified Bayesian EM Fact Log-Likelihood & Relational Variational Free Energy (ZERO Hinge/Negative-Sampling)."""
+    """Exact RELATE Objective:
+        `L_RELATE(theta) = L_post + gamma * L_base^EM + lambda_r * L_rel + beta * F_rel`
+    where `F_rel = L_DLM + D_KL(q_hat_tau || K_r)` (ZERO Hinge / Negative-Sampling / Extra KL Hyperparams).
+
+    - `L_post`      : Marginal negative log-likelihood `-log P_post(o | s, r, t)` of the spherical vMF mixture.
+    - `L_base^EM`   : Exact Bayes responsibility-weighted M-step for compositional base measure `P_0`,
+                      weighted by `gamma` (`base_weight = 0.5`).
+    - `L_rel`       : Relation prediction negative log-likelihood (`ConvTransR`), weighted by `lambda_r` (`rel_weight = 0.2`).
+    - `F_rel`       : Global relational variational free energy `L_DLM + D_KL(q_hat_tau || K_r)`,
+                      weighted by `beta` (`temporal_weight = 0.1`).
+    """
 
     def __init__(
         self,
@@ -150,9 +160,9 @@ class TKGLossComposer(nn.Module):
         mask_true_answers: bool = True,
     ):
         super().__init__()
-        self.rel_weight = max(float(rel_weight), 0.0)
-        self.base_weight = max(float(base_weight), 0.0)
-        self.temporal_weight = max(float(temporal_weight), 0.0)
+        self.rel_weight = max(float(rel_weight), 0.0)        # lambda_r
+        self.base_weight = max(float(base_weight), 0.0)      # gamma
+        self.temporal_weight = max(float(temporal_weight), 0.0)  # beta
         self.mask_true_answers = bool(mask_true_answers)
 
         self.rel_loss_fn = nn.CrossEntropyLoss()
@@ -167,23 +177,24 @@ class TKGLossComposer(nn.Module):
 
     @classmethod
     def from_config(cls, train_config: dict) -> "TKGLossComposer":
-        temp_w = float(train_config.get("temporal_weight", 0.1))
+        beta = float(train_config.get("temporal_weight", 0.1))
         aux_weights = {
-            "dynamics_loss": float(train_config.get("dynamics_weight", temp_w)),
-            "evidence_kernel_loss": float(train_config.get("evidence_kernel_weight", temp_w)),
+            "dynamics_loss": float(train_config.get("dynamics_weight", beta)),
+            "evidence_kernel_loss": float(train_config.get("evidence_kernel_weight", beta)),
         }
         extra_aux = train_config.get("auxiliary_weights")
         if isinstance(extra_aux, dict):
             for key, weight in extra_aux.items():
                 aux_weights[str(key)] = float(weight)
 
-        base_w = float(
+        gamma = float(
             train_config.get("base_weight", train_config.get("comp_ent_ratio", 0.5))
         )
+        lambda_r = float(train_config.get("rel_weight", 0.2))
         return cls(
-            rel_weight=float(train_config.get("rel_weight", 0.2)),
-            base_weight=base_w,
-            temporal_weight=temp_w,
+            rel_weight=lambda_r,
+            base_weight=gamma,
+            temporal_weight=beta,
             auxiliary_weights=aux_weights,
             mask_true_answers=bool(train_config.get("mask_true_answers", True)),
         )
@@ -196,6 +207,12 @@ class TKGLossComposer(nn.Module):
         p_ans: torch.Tensor,
         o_ans: torch.Tensor,
     ) -> torch.Tensor:
+        """Exact categorical NLL `-log P(o_i | q_i)` normalized over `{o_i} U Neg(q_i)`.
+
+        Note: `pair_scores` can be either unnormalized logits or log-probabilities; subtracting
+        `pos_q` from `logaddexp(pos_q, lse_neg)` cancels any additive per-query constant and equals
+        `softplus(lse_neg - pos_q)` identically!
+        """
         masked_ps = pair_scores.clone()
         masked_ps[p_ans, o_ans] = -torch.inf
         lse_neg = torch.logsumexp(masked_ps, dim=-1)
@@ -213,11 +230,12 @@ class TKGLossComposer(nn.Module):
         per_q_post: torch.Tensor,
         mix_w: Optional[torch.Tensor],
     ) -> torch.Tensor:
-        """Exact Bayes posterior responsibility M-step for base measure P_0:
-        r_{0,i} = P(z_i = 0 | s_i, r_i, o_i, t) = alpha_0(q_i) * P_0(o_i) / P_post(o_i).
+        """Exact Bayes posterior responsibility E-step & M-step for compositional base measure `P_0`:
+        `r_{0,i} = P(z_i = 0 | s_i, r_i, o_i, t) = alpha_0(q_i) * P_0(o_i | q_i) / P_post(o_i | q_i)`
+        evaluated under `stop_gradient` (exact coordinate-ascent EM E-step responsibility).
         """
         if torch.is_tensor(mix_w) and mix_w.size(0) == per_q_base.size(0):
-            log_alpha0 = mix_w[:, 0].to(per_q_base.dtype).clamp_min(1e-6).log()
+            log_alpha0 = mix_w[:, 0].detach().to(per_q_base.dtype).clamp_min(1e-6).log()
             resp_0 = (log_alpha0 - per_q_base.detach() + per_q_post.detach()).clamp(max=0.0).exp()
             return (resp_0 * per_q_base).sum() / resp_0.sum().clamp_min(1e-6)
         return per_q_base.mean()
@@ -314,14 +332,18 @@ class TKGLossComposer(nn.Module):
             "relation_nll": rel_nll.detach(),
         }
 
+        f_rel = zero
         for aux_key, weight in self.auxiliary_weights.items():
             term = aux.get(aux_key, zero)
             if not torch.is_tensor(term):
                 term = total_loss.new_tensor(float(term))
             if weight != 0.0:
                 total_loss = total_loss + float(weight) * term
+            if aux_key in ("dynamics_loss", "evidence_kernel_loss"):
+                f_rel = f_rel + term.detach()
             short_name = aux_key[:-5] if aux_key.endswith("_loss") else aux_key
             components[short_name] = term.detach()
 
+        components["F_rel"] = f_rel
         components["total"] = total_loss.detach()
         return total_loss, components
