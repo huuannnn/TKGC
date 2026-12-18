@@ -428,16 +428,53 @@ class WindowDiffusionIndex:
                 else torch.empty(0, device=device, dtype=torch.long)
             )
 
-            # 2. Structural unique (r, o) grouping (kernel-independent O(|E_K|) index, cached across epochs!)
+            # 2. Structural unique (r, o) grouping + Bipartite (s, r, o) Peer Co-Transition Index
+            #    (kernel-independent O(|E_K| log |E_K|) topology, cached across epochs!)
             rd_struct = None
+            peer_struct = None
             if (use_role or use_basis) and rel.numel() > 0:
-                rd_key, rd_inv = torch.unique(rel * num_entities + dst, return_inverse=True)
+                rd_key_val = rel * num_entities + dst
+                rd_key, rd_inv = torch.unique(rd_key_val, return_inverse=True)
                 n_u = rd_key.numel()
                 rd_lag = torch.full(
                     (n_u,), max_lag - 1, device=device, dtype=torch.long
                 ).scatter_reduce(0, rd_inv, lag_step, reduce="amin", include_self=True)
                 u_rel, u_dst = rd_key // num_entities, rd_key % num_entities
                 rd_struct = (n_u, rd_inv, u_rel, u_dst, rd_lag)
+
+                # Unique (s, r, o) bipartite edges within window K for 3-hop peer co-action:
+                #   (s, r) --[anchor x]--> (r, x) --[peer s' != s]--> (s', r) --[novel o]--> o
+                sr_each = src * num_rels + rel
+                sro_each = sr_each * num_entities + dst
+                u_sro, sro_inv = torch.unique(sro_each, return_inverse=True)
+                n_sro = u_sro.numel()
+                u_sr = u_sro // num_entities
+                u_s = u_sr // num_rels
+                u_r = u_sr % num_rels
+                u_o = u_sro % num_entities
+                u_ro = u_r * num_entities + u_o
+                u_rd_idx = torch.searchsorted(rd_key, u_ro).clamp(max=max(n_u - 1, 0))
+                u_min_lag = torch.full(
+                    (n_sro,), max_lag - 1, device=device, dtype=torch.long
+                ).scatter_reduce(0, sro_inv, lag_step, reduce="amin", include_self=True)
+                _, u_ro_grp = torch.unique(u_ro, return_inverse=True)
+                _, u_sr_grp = torch.unique(u_sr, return_inverse=True)
+                peer_struct = {
+                    "n_sro": n_sro,
+                    "sro_inv": sro_inv,
+                    "u_sro": u_sro,
+                    "u_sr": u_sr,
+                    "u_s": u_s,
+                    "u_r": u_r,
+                    "u_o": u_o,
+                    "u_ro": u_ro,
+                    "u_rd_idx": u_rd_idx,
+                    "u_min_lag": u_min_lag,
+                    "u_ro_grp": u_ro_grp,
+                    "u_sr_grp": u_sr_grp,
+                    "n_ro_grp": int(u_ro_grp.max().item()) + 1 if n_sro > 0 else 0,
+                    "n_sr_grp": int(u_sr_grp.max().item()) + 1 if n_sro > 0 else 0,
+                }
 
             topo = {
                 "hist_sig": hist_sig,
@@ -448,6 +485,7 @@ class WindowDiffusionIndex:
                 "src_order": src_order,
                 "src_sorted": src_sorted,
                 "rd_struct": rd_struct,
+                "peer_struct": peer_struct,
             }
             if cacheable:
                 self._win_cache[sig] = (tuple(weakref.ref(g.edge_attr) for g in snapshots), topo)
@@ -514,7 +552,75 @@ class WindowDiffusionIndex:
                 "max_cnt_top": max_cnt_top,
             }
 
-        return {**topo, "role_topo": role_topo}
+        # 4. Build Kernel-Weighted Bipartite Peer Co-Transition Tables for 3-hop Collaborative Induction
+        peer_topo = None
+        peer_struct = topo.get("peer_struct")
+        if use_basis and peer_struct is not None and role_topo is not None and peer_struct["n_sro"] > 0:
+            n_sro = peer_struct["n_sro"]
+            sro_inv = peer_struct["sro_inv"]
+            _, rel_ev, _, tau_ev = topo["events"]
+            if kernel is not None:
+                ev_w = kernel[rel_ev, tau_ev].to(dtype)
+            else:
+                inv_win = 1.0 / float(max(window, 1))
+                ev_w = ((tau_ev.to(dtype) + 1.0) * inv_win) / float(max(window, 1))
+
+            sro_mass = ev_w.new_zeros(n_sro).index_add(0, sro_inv, ev_w)
+            u_ro_grp = peer_struct["u_ro_grp"]
+            u_sr_grp = peer_struct["u_sr_grp"]
+            n_ro_grp = peer_struct["n_ro_grp"]
+            n_sr_grp = peer_struct["n_sr_grp"]
+
+            # Exact unpruned bipartite transition denominators Z_{r,x} and Z_{s',r} (anti-hub normalized!)
+            ro_tot_mass = sro_mass.new_zeros(n_ro_grp).index_add(0, u_ro_grp, sro_mass)
+            sr_tot_mass = sro_mass.new_zeros(n_sr_grp).index_add(0, u_sr_grp, sro_mass)
+            p_peer_given_ro = torch.where(
+                ro_tot_mass[u_ro_grp] > 0,
+                sro_mass / ro_tot_mass[u_ro_grp].clamp_min(torch.finfo(dtype).tiny),
+                torch.zeros_like(sro_mass),
+            )
+            p_obj_given_sr = torch.where(
+                sr_tot_mass[u_sr_grp] > 0,
+                sro_mass / sr_tot_mass[u_sr_grp].clamp_min(torch.finfo(dtype).tiny),
+                torch.zeros_like(sro_mass),
+            )
+
+            # Bounded top-degree tables sorted by key so `expand_ranges` works in O(1) binary search:
+            # - `ro -> top 32 peer subjects s'`
+            # - `sr -> top 16 candidate objects o`
+            ro_g_keep, ro_p_keep, ro_key_keep, ro_s_keep = self._topk_per_group(
+                u_ro_grp,
+                p_peer_given_ro,
+                n_ro_grp,
+                32,
+                peer_struct["u_ro"],
+                peer_struct["u_s"],
+            )
+            del ro_g_keep
+            sr_g_keep, sr_p_keep, sr_key_keep, sr_o_keep, sr_rd_keep, sr_lag_keep = self._topk_per_group(
+                u_sr_grp,
+                p_obj_given_sr,
+                n_sr_grp,
+                16,
+                peer_struct["u_sr"],
+                peer_struct["u_o"],
+                peer_struct["u_rd_idx"],
+                peer_struct["u_min_lag"],
+            )
+            del sr_g_keep
+
+            peer_topo = {
+                "ro_keys": ro_key_keep.contiguous(),
+                "ro_peer_s": ro_s_keep,
+                "ro_peer_prob": ro_p_keep,
+                "sr_keys": sr_key_keep.contiguous(),
+                "sr_obj": sr_o_keep,
+                "sr_obj_prob": sr_p_keep,
+                "sr_rd_idx": sr_rd_keep,
+                "sr_lag": sr_lag_keep,
+            }
+
+        return {**topo, "role_topo": role_topo, "peer_topo": peer_topo}
 
     @staticmethod
     def _select_query_aligned_basis(
@@ -685,8 +791,10 @@ class WindowDiffusionIndex:
           - Channel 0 (`same`): Direct 1-hop same-relation events `(s, r, o, tau)` weighted by `K_r(tau | t)`.
           - Channel 1 (`cross`): Direct 1-hop cross-relation events `(s, r', o, tau)` (`r' != r`) weighted by
             `sqrt(K_r(tau | t) * K_{r'}(tau | t)) * T(r, r')`.
-          - Channel 2 (`bridge`): Reversible Markov relation bridge `(F_s @ T)[r^*] * T(r, r^*)` retrieving
-            exponentially tilted novel candidates from `B_{r^*}` (excluding self-loops and in-window repeats).
+          - Channel 2 (`bridge` / `peer`): Kernel-weighted Bipartite Peer Co-Transition Bridge
+            `(s, r') --[anchor x]--> (r', x) --[peer s' != s]--> (s', r) --[novel o]--> o`
+            with exact anti-hub degree normalization, canonical `1/sqrt(d)` exponential tilting, and fallback
+            to the Available-Support Relation Markov Bridge for queries without active 3-hop peer paths.
           - Channel 3 (`range`): Exponentially tilted marginal relation basis `P_tilde_{q, r}(o | t)` over `B_r`.
         """
         q_subject, q_relation = pair_queries[:, 0], pair_queries[:, 1]
@@ -813,147 +921,314 @@ class WindowDiffusionIndex:
                     unif_avail = avail_rel_mask.to(dtype)[None, :] / float(n_avail_rels)
                     t_avail = torch.where(t_row_sum > 0, t_masked / t_row_sum.clamp_min(eps_f), unif_avail)
 
-                # (A) Subject-conditioned Markov Relation Bridge over R_avail(t) (Channel 2)
+                # (A) Kernel-Weighted Bipartite Peer Co-Transition Bridge + Available-Support Relation Fallback (Channel 2)
                 if use_basis and basis_facets > 0 and has_local.any():
-                    local_pairs = torch.nonzero(has_local, as_tuple=False).squeeze(-1)
-                    n_loc = local_pairs.numel()
-                    pair_to_loc = torch.full((num_pairs,), -1, device=device, dtype=torch.long)
-                    pair_to_loc[local_pairs] = torch.arange(n_loc, device=device)
+                    peer_topo = win_topo.get("peer_topo")
+                    has_peer_cands = torch.zeros(num_pairs, device=device, dtype=torch.bool)
+                    pr_b_parts, cand_o_parts, cand_idx_parts, cand_lag_parts, cand_mass_parts = (
+                        [],
+                        [],
+                        [],
+                        [],
+                        [],
+                    )
 
-                    foot_mat = k_mat.new_zeros(n_loc, num_rels)
-                    if row_s.numel() > 0:
-                        loc_s = pair_to_loc[row_s]
-                        foot_mat.index_put_((loc_s, rq_s), mass_s, accumulate=True)
-                    if row_c.numel() > 0:
-                        loc_c = pair_to_loc[row_c]
-                        foot_mat.index_put_(
-                            (loc_c, re_c), k_mat[re_c, te_c], accumulate=True
+                    # (A.1) 3-Hop Bipartite Peer Co-Transition: (s, r') -> x <- (s', r') => (s', r) -> novel o
+                    #       Prioritizes exact same-relation co-action `(s, r) -> x <- (s', r)` and blends
+                    #       cross-relation anchors `(s, r') -> x` weighted by `T_avail(r, r')`.
+                    if peer_topo is not None and (row_s.numel() > 0 or row_cf.numel() > 0):
+                        anc_row_l, anc_rel_l, anc_obj_l, anc_w_l = [], [], [], []
+                        if row_s.numel() > 0:
+                            anc_row_l.append(row_s)
+                            anc_rel_l.append(rq_s)
+                            anc_obj_l.append(dst_s)
+                            anc_w_l.append(mass_s)
+                        if row_cf.numel() > 0:
+                            anc_row_l.append(row_cf)
+                            anc_rel_l.append(re_cf)
+                            anc_obj_l.append(dst_cf)
+                            anc_w_l.append(mass_cf * t_mat[rq_cf, re_cf])
+
+                        a_row = torch.cat(anc_row_l)
+                        a_ro = torch.cat(anc_rel_l) * num_entities + torch.cat(anc_obj_l)
+                        a_w = torch.cat(anc_w_l)
+                        n_ro_space = num_rels * num_entities
+                        aro_key, aro_inv = torch.unique(
+                            a_row * n_ro_space + a_ro, return_inverse=True
                         )
-                    foot_sum = foot_mat.sum(dim=-1)
-                    pos_loc = foot_sum > 0
-                    if pos_loc.any():
-                        local_pairs = local_pairs[pos_loc]
-                        foot_norm = foot_mat[pos_loc] / foot_sum[pos_loc, None]
-                        n_loc_pos = local_pairs.numel()
+                        aro_mass = a_w.new_zeros(aro_key.numel()).index_add(0, aro_inv, a_w)
+                        u_arow = aro_key // n_ro_space
+                        u_aro = aro_key % n_ro_space
+                        row_tot_a = aro_mass.new_zeros(num_pairs).index_add(0, u_arow, aro_mass)
+                        pos_a = row_tot_a[u_arow] > 0
+                        if pos_a.any():
+                            u_arow = u_arow[pos_a]
+                            u_aro = u_aro[pos_a]
+                            p_anc = aro_mass[pos_a] / row_tot_a[u_arow].clamp_min(eps_f)
 
-                        # Transition strictly into R_avail(t): entries outside R_avail(t) are identically 0.0
-                        qr_loc = q_relation[local_pairs]
-                        coupled_affinity = (foot_norm @ t_avail) * t_avail[qr_loc]
-                        coupled_affinity = coupled_affinity.masked_fill(~avail_rel_mask[None, :], 0.0)
-
-                        m_rel = max(1, min(int(diffused_rel_topk), n_avail_rels))
-                        aff_vals, aff_rels = torch.topk(coupled_affinity, k=m_rel, dim=-1)
-                        row_aff_sum = aff_vals.sum(dim=-1, keepdim=True)
-                        valid_aff = (aff_vals > 0) & (row_aff_sum > 0)
-                        if valid_aff.any():
-                            aff_prob = torch.where(
-                                row_aff_sum > 0,
-                                aff_vals / row_aff_sum.clamp_min(eps_f),
-                                torch.zeros_like(aff_vals),
+                            # Retain top-8 recent/high-mass anchors x per query pair for bounded complexity
+                            kp_row, kp_prob, kp_ro = self._topk_per_group(
+                                u_arow, p_anc, num_pairs, 8, u_aro
                             )
-                            loc_idx_grid = (
-                                torch.arange(n_loc_pos, device=device)[:, None]
-                                .expand(n_loc_pos, m_rel)[valid_aff]
-                            )
-                            q_bridge_pairs = local_pairs[loc_idx_grid]
-                            q_bridge_rels = aff_rels[valid_aff]
-                            q_bridge_w = aff_prob[valid_aff]
+                            # Hop 2: shared anchor `(r', x) -> peer subject s' != s`
+                            r2_idx, p2_pos = expand_ranges(peer_topo["ro_keys"], kp_ro)
+                            if r2_idx.numel() > 0:
+                                p_pair = kp_row[r2_idx]
+                                peer_s = peer_topo["ro_peer_s"][p2_pos]
+                                valid_peer = peer_s != q_subject[p_pair]
+                                if valid_peer.any():
+                                    p_pair = p_pair[valid_peer]
+                                    peer_s = peer_s[valid_peer]
+                                    w_peer = kp_prob[r2_idx][valid_peer] * peer_topo["ro_peer_prob"][p2_pos][valid_peer]
 
-                            if use_spherical_align:
-                                pr_b, cand_o, cand_idx, cand_lag, cand_mass = (
-                                    self._select_query_aligned_basis(
-                                        role_topo,
-                                        q_bridge_pairs,
-                                        q_bridge_rels,
-                                        q_bridge_w,
-                                        q_tilt_vec,
-                                        ent_norm,
-                                        k_per_req=max(int(basis_facets), 1),
-                                        num_rels=num_rels,
+                                    # Deduplicate `(query_pair, peer_s)` across multiple shared anchors x!
+                                    ps_key, ps_inv = torch.unique(
+                                        p_pair * num_entities + peer_s, return_inverse=True
                                     )
+                                    ps_w = w_peer.new_zeros(ps_key.numel()).index_add(0, ps_inv, w_peer)
+                                    u_ppair = ps_key // num_entities
+                                    u_peers = ps_key % num_entities
+
+                                    # Cap to top-32 peer subjects s' per query pair
+                                    sp_pair, sp_w, sp_s = self._topk_per_group(
+                                        u_ppair, ps_w, num_pairs, 32, u_peers
+                                    )
+                                    peer_sr_req = sp_s * num_rels + q_relation[sp_pair]
+
+                                    # Hop 3: `(peer_s, q_relation) -> candidate novel object o`
+                                    r3_idx, p3_pos = expand_ranges(peer_topo["sr_keys"], peer_sr_req)
+                                    if r3_idx.numel() > 0:
+                                        c_pair = sp_pair[r3_idx]
+                                        c_obj = peer_topo["sr_obj"][p3_pos]
+                                        c_w = sp_w[r3_idx] * peer_topo["sr_obj_prob"][p3_pos]
+                                        c_rd = peer_topo["sr_rd_idx"][p3_pos]
+                                        c_lag = peer_topo["sr_lag"][p3_pos]
+
+                                        nov_p = (c_obj != q_subject[c_pair]) & (c_w > 0)
+                                        if srd_key.numel() > 0:
+                                            c_srd = (
+                                                q_subject[c_pair] * num_rels + q_relation[c_pair]
+                                            ) * num_entities + c_obj
+                                            idx_srd_p = torch.searchsorted(
+                                                srd_key, c_srd
+                                            ).clamp(max=srd_key.numel() - 1)
+                                            nov_p = nov_p & (srd_key[idx_srd_p] != c_srd)
+
+                                        if nov_p.any():
+                                            c_pair = c_pair[nov_p]
+                                            c_obj = c_obj[nov_p]
+                                            c_w = c_w[nov_p]
+                                            c_rd = c_rd[nov_p]
+                                            c_lag = c_lag[nov_p]
+
+                                            # Aggregate co-transition prior mass P_peer(o | q) per unique (pair, o)
+                                            po_p_key, po_p_inv = torch.unique(
+                                                c_pair * num_entities + c_obj, return_inverse=True
+                                            )
+                                            n_pop = po_p_key.numel()
+                                            pop_mass = c_w.new_zeros(n_pop).index_add(0, po_p_inv, c_w)
+                                            pop_lag = torch.full(
+                                                (n_pop,), max_lag - 1, device=device, dtype=torch.long
+                                            ).scatter_reduce(
+                                                0, po_p_inv, c_lag, reduce="amin", include_self=True
+                                            )
+                                            ord_pm = torch.argsort(c_w, descending=True)
+                                            ord_pg = torch.argsort(po_p_inv[ord_pm], stable=True)
+                                            perm_pop = ord_pm[ord_pg]
+                                            pop_sorted = po_p_inv[perm_pop]
+                                            first_pop = torch.ones(
+                                                pop_sorted.numel(), device=device, dtype=torch.bool
+                                            )
+                                            if pop_sorted.numel() > 1:
+                                                first_pop[1:] = pop_sorted[1:] != pop_sorted[:-1]
+                                            pop_rd = c_rd[perm_pop[first_pop]]
+                                            pop_pair = po_p_key // num_entities
+                                            pop_obj = po_p_key % num_entities
+
+                                            # Canonical exponential tilting on S_d:
+                                            #   log w_peer(o | q) = log P_tilde_peer(o | q) + <eta_0(q), e_hat_o(t)> / sqrt(d)
+                                            pair_tot_pop = pop_mass.new_zeros(num_pairs).index_add(
+                                                0, pop_pair, pop_mass
+                                            )
+                                            p_prior_pop = pop_mass / pair_tot_pop[pop_pair].clamp_min(eps_f)
+                                            if use_spherical_align:
+                                                inv_sqrt_d = 1.0 / math.sqrt(float(ent_norm.size(-1)))
+                                                tilt_dot = (
+                                                    q_tilt_vec[pop_pair].to(dtype) * ent_norm[pop_obj]
+                                                ).sum(dim=-1) * inv_sqrt_d
+                                                log_tilted = p_prior_pop.clamp_min(eps_f).log() + tilt_dot
+                                                max_lt = log_tilted.new_full((num_pairs,), -torch.inf).scatter_reduce(
+                                                    0, pop_pair, log_tilted, reduce="amax", include_self=True
+                                                )
+                                                max_lt = torch.where(
+                                                    torch.isfinite(max_lt), max_lt, torch.zeros_like(max_lt)
+                                                )
+                                                exp_lt = (log_tilted - max_lt[pop_pair]).exp()
+                                                sum_lt = exp_lt.new_zeros(num_pairs).index_add(0, pop_pair, exp_lt)
+                                                tilted_prob = exp_lt / sum_lt[pop_pair].clamp_min(eps_f)
+                                                # Preserve total bipartite bridge evidence scale while tilting candidate distribution
+                                                pop_final_mass = pair_tot_pop[pop_pair].clamp(max=1.0) * tilted_prob
+                                            else:
+                                                pop_final_mass = pop_mass
+
+                                            has_peer_cands[pop_pair] = True
+                                            pr_b_parts.append(pop_pair)
+                                            cand_o_parts.append(pop_obj)
+                                            cand_idx_parts.append(pop_rd)
+                                            cand_lag_parts.append(pop_lag)
+                                            cand_mass_parts.append(pop_final_mass)
+
+                    # (A.2) Fallback to Available-Support Relation Markov Bridge ONLY for local queries without 3-hop peer paths
+                    fallback_mask = has_local & (~has_peer_cands)
+                    if fallback_mask.any():
+                        local_pairs = torch.nonzero(fallback_mask, as_tuple=False).squeeze(-1)
+                        n_loc = local_pairs.numel()
+                        pair_to_loc = torch.full((num_pairs,), -1, device=device, dtype=torch.long)
+                        pair_to_loc[local_pairs] = torch.arange(n_loc, device=device)
+
+                        foot_mat = k_mat.new_zeros(n_loc, num_rels)
+                        if row_s.numel() > 0:
+                            loc_s = pair_to_loc[row_s]
+                            ms_fb = loc_s >= 0
+                            if ms_fb.any():
+                                foot_mat.index_put_((loc_s[ms_fb], rq_s[ms_fb]), mass_s[ms_fb], accumulate=True)
+                        if row_c.numel() > 0:
+                            loc_c = pair_to_loc[row_c]
+                            mc_fb = loc_c >= 0
+                            if mc_fb.any():
+                                foot_mat.index_put_(
+                                    (loc_c[mc_fb], re_c[mc_fb]), k_mat[re_c[mc_fb], te_c[mc_fb]], accumulate=True
                                 )
-                            else:
-                                kb = rk_r < max(int(basis_facets), 1)
-                                b_rel, b_dst, b_idx, b_prob, b_lag = (
-                                    top_rel[kb].contiguous(),
-                                    top_dst[kb],
-                                    top_idx[kb],
-                                    top_prob[kb],
-                                    top_lag[kb],
+                        foot_sum = foot_mat.sum(dim=-1)
+                        pos_loc = foot_sum > 0
+                        if pos_loc.any():
+                            local_pairs = local_pairs[pos_loc]
+                            foot_norm = foot_mat[pos_loc] / foot_sum[pos_loc, None]
+                            n_loc_pos = local_pairs.numel()
+
+                            # Transition strictly into R_avail(t): entries outside R_avail(t) are identically 0.0
+                            qr_loc = q_relation[local_pairs]
+                            coupled_affinity = (foot_norm @ t_avail) * t_avail[qr_loc]
+                            coupled_affinity = coupled_affinity.masked_fill(~avail_rel_mask[None, :], 0.0)
+
+                            m_rel = max(1, min(int(diffused_rel_topk), n_avail_rels))
+                            aff_vals, aff_rels = torch.topk(coupled_affinity, k=m_rel, dim=-1)
+                            row_aff_sum = aff_vals.sum(dim=-1, keepdim=True)
+                            valid_aff = (aff_vals > 0) & (row_aff_sum > 0)
+                            if valid_aff.any():
+                                aff_prob = torch.where(
+                                    row_aff_sum > 0,
+                                    aff_vals / row_aff_sum.clamp_min(eps_f),
+                                    torch.zeros_like(aff_vals),
                                 )
-                                if b_rel.numel() > 0:
-                                    br_row, pos_bb = expand_ranges(b_rel, q_bridge_rels)
-                                    pr_b = q_bridge_pairs[br_row]
-                                    cand_o = b_dst[pos_bb]
-                                    cand_idx = b_idx[pos_bb]
-                                    cand_lag = b_lag[pos_bb]
-                                    cand_mass = q_bridge_w[br_row] * b_prob[pos_bb]
+                                loc_idx_grid = (
+                                    torch.arange(n_loc_pos, device=device)[:, None]
+                                    .expand(n_loc_pos, m_rel)[valid_aff]
+                                )
+                                q_bridge_pairs = local_pairs[loc_idx_grid]
+                                q_bridge_rels = aff_rels[valid_aff]
+                                q_bridge_w = aff_prob[valid_aff]
+
+                                if use_spherical_align:
+                                    fb_pr, fb_o, fb_idx, fb_lag, fb_mass = (
+                                        self._select_query_aligned_basis(
+                                            role_topo,
+                                            q_bridge_pairs,
+                                            q_bridge_rels,
+                                            q_bridge_w,
+                                            q_tilt_vec,
+                                            ent_norm,
+                                            k_per_req=max(int(basis_facets), 1),
+                                            num_rels=num_rels,
+                                        )
+                                    )
                                 else:
-                                    pr_b = cand_o = cand_idx = cand_lag = empty_l
-                                    cand_mass = empty_f
+                                    kb = rk_r < max(int(basis_facets), 1)
+                                    b_rel, b_dst, b_idx, b_prob, b_lag = (
+                                        top_rel[kb].contiguous(),
+                                        top_dst[kb],
+                                        top_idx[kb],
+                                        top_prob[kb],
+                                        top_lag[kb],
+                                    )
+                                    if b_rel.numel() > 0:
+                                        br_row, pos_bb = expand_ranges(b_rel, q_bridge_rels)
+                                        fb_pr = q_bridge_pairs[br_row]
+                                        fb_o = b_dst[pos_bb]
+                                        fb_idx = b_idx[pos_bb]
+                                        fb_lag = b_lag[pos_bb]
+                                        fb_mass = q_bridge_w[br_row] * b_prob[pos_bb]
+                                    else:
+                                        fb_pr = fb_o = fb_idx = fb_lag = empty_l
+                                        fb_mass = empty_f
 
-                            if pr_b.numel() > 0:
-                                nov = (cand_o != q_subject[pr_b]) & (cand_mass > 0)
-                                if srd_key.numel() > 0:
-                                    cand_srd = (
-                                        q_subject[pr_b] * num_rels + q_relation[pr_b]
-                                    ) * num_entities + cand_o
-                                    idx_srd = torch.searchsorted(
-                                        srd_key, cand_srd
-                                    ).clamp(max=srd_key.numel() - 1)
-                                    is_repeat_in_win = srd_key[idx_srd] == cand_srd
-                                    nov = nov & (~is_repeat_in_win)
+                                if fb_pr.numel() > 0:
+                                    nov_fb = (fb_o != q_subject[fb_pr]) & (fb_mass > 0)
+                                    if srd_key.numel() > 0:
+                                        cand_srd = (
+                                            q_subject[fb_pr] * num_rels + q_relation[fb_pr]
+                                        ) * num_entities + fb_o
+                                        idx_srd = torch.searchsorted(
+                                            srd_key, cand_srd
+                                        ).clamp(max=srd_key.numel() - 1)
+                                        nov_fb = nov_fb & (srd_key[idx_srd] != cand_srd)
+                                    if nov_fb.any():
+                                        pr_b_parts.append(fb_pr[nov_fb])
+                                        cand_o_parts.append(fb_o[nov_fb])
+                                        cand_idx_parts.append(fb_idx[nov_fb])
+                                        cand_lag_parts.append(fb_lag[nov_fb])
+                                        cand_mass_parts.append(fb_mass[nov_fb])
 
-                                if nov.any():
-                                    pr_b = pr_b[nov]
-                                    cand_o = cand_o[nov]
-                                    cand_idx = cand_idx[nov]
-                                    cand_lag = cand_lag[nov]
-                                    cand_mass = cand_mass[nov]
+                    if pr_b_parts:
+                        pr_b = torch.cat(pr_b_parts)
+                        cand_o = torch.cat(cand_o_parts)
+                        cand_idx = torch.cat(cand_idx_parts)
+                        cand_lag = torch.cat(cand_lag_parts)
+                        cand_mass = torch.cat(cand_mass_parts)
 
-                                    po_key, po_inv = torch.unique(
-                                        pr_b * num_entities + cand_o, return_inverse=True
-                                    )
-                                    n_po = po_key.numel()
-                                    agg_mass = cand_mass.new_zeros(n_po).index_add(
-                                        0, po_inv, cand_mass
-                                    )
-                                    agg_lag = torch.full(
-                                        (n_po,), max_lag - 1, device=device, dtype=torch.long
-                                    ).scatter_reduce(
-                                        0, po_inv, cand_lag, reduce="amin", include_self=True
-                                    )
-                                    ord_m = torch.argsort(cand_mass, descending=True)
-                                    ord_g = torch.argsort(po_inv[ord_m], stable=True)
-                                    perm_po = ord_m[ord_g]
-                                    po_sorted = po_inv[perm_po]
-                                    first_po = torch.ones(
-                                        po_sorted.numel(), device=device, dtype=torch.bool
-                                    )
-                                    if po_sorted.numel() > 1:
-                                        first_po[1:] = po_sorted[1:] != po_sorted[:-1]
-                                    rep_idx = cand_idx[perm_po[first_po]]
+                        po_key, po_inv = torch.unique(
+                            pr_b * num_entities + cand_o, return_inverse=True
+                        )
+                        n_po = po_key.numel()
+                        agg_mass = cand_mass.new_zeros(n_po).index_add(
+                            0, po_inv, cand_mass
+                        )
+                        agg_lag = torch.full(
+                            (n_po,), max_lag - 1, device=device, dtype=torch.long
+                        ).scatter_reduce(
+                            0, po_inv, cand_lag, reduce="amin", include_self=True
+                        )
+                        ord_m = torch.argsort(cand_mass, descending=True)
+                        ord_g = torch.argsort(po_inv[ord_m], stable=True)
+                        perm_po = ord_m[ord_g]
+                        po_sorted = po_inv[perm_po]
+                        first_po = torch.ones(
+                            po_sorted.numel(), device=device, dtype=torch.bool
+                        )
+                        if po_sorted.numel() > 1:
+                            first_po[1:] = po_sorted[1:] != po_sorted[:-1]
+                        rep_idx = cand_idx[perm_po[first_po]]
 
-                                    u_pr = po_key // num_entities
-                                    u_co = po_key % num_entities
-                                    (
-                                        row_b,
-                                        mass_b,
-                                        _,
-                                        _,
-                                        dst_b,
-                                        rd_idx_b,
-                                        lag_b,
-                                    ) = self._truncate_by_mass(
-                                        u_pr,
-                                        agg_mass,
-                                        num_pairs,
-                                        mass_eps,
-                                        basis_facets,
-                                        u_co,
-                                        rep_idx,
-                                        agg_lag,
-                                    )
+                        u_pr = po_key // num_entities
+                        u_co = po_key % num_entities
+                        (
+                            row_b,
+                            mass_b,
+                            _,
+                            _,
+                            dst_b,
+                            rd_idx_b,
+                            lag_b,
+                        ) = self._truncate_by_mass(
+                            u_pr,
+                            agg_mass,
+                            num_pairs,
+                            mass_eps,
+                            basis_facets,
+                            u_co,
+                            rep_idx,
+                            agg_lag,
+                        )
 
                 # (B) Exponentially Tilted Relation Target Basis P_tilde_{q, r}(o | t) strictly for r in R_avail(t)
                 if use_role and role_facets > 0:

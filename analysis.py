@@ -2806,12 +2806,12 @@ def plot_regime_and_gate_diagnostics(
         if present_regs and all("mean_tier_weights" in reg_stats[rk] for rk in present_regs):
             xb = np.arange(len(present_regs), dtype=np.float64)
             tw_mat = np.array([reg_stats[rk]["mean_tier_weights"] for rk in present_regs], dtype=np.float64)
-            # Channels: 0=Base P_0, 1=Same-Rel, 2=Cross-Rel, 3=Diffused Basis, 4=Range Prior
+            # Channels: 0=Base P_0, 1=Same-Rel, 2=Cross-Rel, 3=Peer Co-Transition Bridge, 4=Range Prior
             ch_names = (
                 r"Base $P_0$",
                 "Same-Rel",
                 "Cross-Rel",
-                r"Basis $\mathcal{B}_r$",
+                "Peer Bridge",
                 "Range Prior",
             )
             ch_cols = (pal["subtle"], pal["green"], pal["teal"], pal["blue"], pal["amber"])
