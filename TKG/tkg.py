@@ -104,12 +104,17 @@ class TemporalKnowledgeGraph:
         chunks = torch.split(quadruples_tensor, counts.tolist(), dim=0)
 
         snapshots = []
+        seen_before = torch.zeros(self.num_nodes, dtype=torch.bool)
         for chunk in chunks:
             edge_index = torch.stack((chunk[:, 0], chunk[:, 2]), dim=0).contiguous()
             rel = chunk[:, 1].contiguous()
-            snapshots.append(
-                Data(edge_index=edge_index, edge_attr=rel, num_nodes=self.num_nodes)
-            )
+            snap = Data(edge_index=edge_index, edge_attr=rel, num_nodes=self.num_nodes)
+            if edge_index.numel() > 0:
+                seen_before[edge_index[0]] = True
+                seen_before[edge_index[1]] = True
+            # Cumulative entity visibility strictly through this snapshot (<= this snapshot's timestamp)
+            snap.seen_entities_through = seen_before.clone()
+            snapshots.append(snap)
         return snapshots, snapshot_times
 
     def get_quadruples_at(self, idx: int) -> torch.Tensor:

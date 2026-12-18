@@ -571,43 +571,29 @@ class WindowDiffusionIndex:
             n_ro_grp = peer_struct["n_ro_grp"]
             n_sr_grp = peer_struct["n_sr_grp"]
 
-            # Exact unpruned bipartite transition denominators Z_{r,x} and Z_{s',r} (anti-hub normalized!)
-            ro_tot_mass = sro_mass.new_zeros(n_ro_grp).index_add(0, u_ro_grp, sro_mass)
-            sr_tot_mass = sro_mass.new_zeros(n_sr_grp).index_add(0, u_sr_grp, sro_mass)
-            p_peer_given_ro = torch.where(
-                ro_tot_mass[u_ro_grp] > 0,
-                sro_mass / ro_tot_mass[u_ro_grp].clamp_min(torch.finfo(dtype).tiny),
-                torch.zeros_like(sro_mass),
-            )
-            p_obj_given_sr = torch.where(
-                sr_tot_mass[u_sr_grp] > 0,
-                sro_mass / sr_tot_mass[u_sr_grp].clamp_min(torch.finfo(dtype).tiny),
-                torch.zeros_like(sro_mass),
-            )
-
-            # Bounded top-degree tables sorted by key so `expand_ranges` works in O(1) binary search:
-            # - `ro -> top 32 peer subjects s'`
-            # - `sr -> top 16 candidate objects o`
-            ro_g_keep, ro_p_keep, ro_key_keep, ro_s_keep = self._topk_per_group(
+            # Principled (1 - mass_eps) probability-mass truncation using existing `max_basis_per_rel`
+            # (ZERO hardcoded degree caps; `_truncate_by_mass` normalizes by full unpruned Z_{r,x} and Z_{s',r}
+            #  first and returns exact renormalized conditional distributions summing to 1.0 per group):
+            _, _, ro_p_keep, _, ro_key_keep, ro_s_keep = self._truncate_by_mass(
                 u_ro_grp,
-                p_peer_given_ro,
+                sro_mass,
                 n_ro_grp,
-                32,
+                mass_eps,
+                max_basis_per_rel,
                 peer_struct["u_ro"],
                 peer_struct["u_s"],
             )
-            del ro_g_keep
-            sr_g_keep, sr_p_keep, sr_key_keep, sr_o_keep, sr_rd_keep, sr_lag_keep = self._topk_per_group(
+            _, _, sr_p_keep, _, sr_key_keep, sr_o_keep, sr_rd_keep, sr_lag_keep = self._truncate_by_mass(
                 u_sr_grp,
-                p_obj_given_sr,
+                sro_mass,
                 n_sr_grp,
-                16,
+                mass_eps,
+                max_basis_per_rel,
                 peer_struct["u_sr"],
                 peer_struct["u_o"],
                 peer_struct["u_rd_idx"],
                 peer_struct["u_min_lag"],
             )
-            del sr_g_keep
 
             peer_topo = {
                 "ro_keys": ro_key_keep.contiguous(),
@@ -959,17 +945,16 @@ class WindowDiffusionIndex:
                         aro_mass = a_w.new_zeros(aro_key.numel()).index_add(0, aro_inv, a_w)
                         u_arow = aro_key // n_ro_space
                         u_aro = aro_key % n_ro_space
-                        row_tot_a = aro_mass.new_zeros(num_pairs).index_add(0, u_arow, aro_mass)
-                        pos_a = row_tot_a[u_arow] > 0
-                        if pos_a.any():
-                            u_arow = u_arow[pos_a]
-                            u_aro = u_aro[pos_a]
-                            p_anc = aro_mass[pos_a] / row_tot_a[u_arow].clamp_min(eps_f)
-
-                            # Retain top-8 recent/high-mass anchors x per query pair for bounded complexity
-                            kp_row, kp_prob, kp_ro = self._topk_per_group(
-                                u_arow, p_anc, num_pairs, 8, u_aro
-                            )
+                        # Principled (1 - mass_eps) probability-mass truncation on 1-hop anchors (no hardcoded cap)
+                        kp_row, _, kp_prob, _, kp_ro = self._truncate_by_mass(
+                            u_arow,
+                            aro_mass,
+                            num_pairs,
+                            mass_eps,
+                            basis_facets,
+                            u_aro,
+                        )
+                        if kp_row.numel() > 0:
                             # Hop 2: shared anchor `(r', x) -> peer subject s' != s`
                             r2_idx, p2_pos = expand_ranges(peer_topo["ro_keys"], kp_ro)
                             if r2_idx.numel() > 0:
@@ -981,7 +966,7 @@ class WindowDiffusionIndex:
                                     peer_s = peer_s[valid_peer]
                                     w_peer = kp_prob[r2_idx][valid_peer] * peer_topo["ro_peer_prob"][p2_pos][valid_peer]
 
-                                    # Deduplicate `(query_pair, peer_s)` across multiple shared anchors x!
+                                    # Deduplicate `(query_pair, peer_s)` across shared anchors and truncate by (1 - mass_eps)
                                     ps_key, ps_inv = torch.unique(
                                         p_pair * num_entities + peer_s, return_inverse=True
                                     )
@@ -989,9 +974,13 @@ class WindowDiffusionIndex:
                                     u_ppair = ps_key // num_entities
                                     u_peers = ps_key % num_entities
 
-                                    # Cap to top-32 peer subjects s' per query pair
-                                    sp_pair, sp_w, sp_s = self._topk_per_group(
-                                        u_ppair, ps_w, num_pairs, 32, u_peers
+                                    sp_pair, sp_w, _, _, sp_s = self._truncate_by_mass(
+                                        u_ppair,
+                                        ps_w,
+                                        num_pairs,
+                                        mass_eps,
+                                        basis_facets,
+                                        u_peers,
                                     )
                                     peer_sr_req = sp_s * num_rels + q_relation[sp_pair]
 
@@ -1021,7 +1010,7 @@ class WindowDiffusionIndex:
                                             c_rd = c_rd[nov_p]
                                             c_lag = c_lag[nov_p]
 
-                                            # Aggregate co-transition prior mass P_peer(o | q) per unique (pair, o)
+                                            # Aggregate co-transition prior mass M_peer(o | q) per unique (pair, o)
                                             po_p_key, po_p_inv = torch.unique(
                                                 c_pair * num_entities + c_obj, return_inverse=True
                                             )
@@ -1045,18 +1034,14 @@ class WindowDiffusionIndex:
                                             pop_pair = po_p_key // num_entities
                                             pop_obj = po_p_key % num_entities
 
-                                            # Canonical exponential tilting on S_d:
-                                            #   log w_peer(o | q) = log P_tilde_peer(o | q) + <eta_0(q), e_hat_o(t)> / sqrt(d)
-                                            pair_tot_pop = pop_mass.new_zeros(num_pairs).index_add(
-                                                0, pop_pair, pop_mass
-                                            )
-                                            p_prior_pop = pop_mass / pair_tot_pop[pop_pair].clamp_min(eps_f)
+                                            # Single canonical exponential tilting normalization over novel peer support:
+                                            #   P_tilde_{q, peer}(o) = Softmax_o(log M_peer(o | q) + <eta_0(q), e_hat_o(t)> / sqrt(d))
                                             if use_spherical_align:
                                                 inv_sqrt_d = 1.0 / math.sqrt(float(ent_norm.size(-1)))
                                                 tilt_dot = (
                                                     q_tilt_vec[pop_pair].to(dtype) * ent_norm[pop_obj]
                                                 ).sum(dim=-1) * inv_sqrt_d
-                                                log_tilted = p_prior_pop.clamp_min(eps_f).log() + tilt_dot
+                                                log_tilted = pop_mass.clamp_min(eps_f).log() + tilt_dot
                                                 max_lt = log_tilted.new_full((num_pairs,), -torch.inf).scatter_reduce(
                                                     0, pop_pair, log_tilted, reduce="amax", include_self=True
                                                 )
@@ -1065,11 +1050,12 @@ class WindowDiffusionIndex:
                                                 )
                                                 exp_lt = (log_tilted - max_lt[pop_pair]).exp()
                                                 sum_lt = exp_lt.new_zeros(num_pairs).index_add(0, pop_pair, exp_lt)
-                                                tilted_prob = exp_lt / sum_lt[pop_pair].clamp_min(eps_f)
-                                                # Preserve total bipartite bridge evidence scale while tilting candidate distribution
-                                                pop_final_mass = pair_tot_pop[pop_pair].clamp(max=1.0) * tilted_prob
+                                                pop_final_mass = exp_lt / sum_lt[pop_pair].clamp_min(eps_f)
                                             else:
-                                                pop_final_mass = pop_mass
+                                                pair_tot_pop = pop_mass.new_zeros(num_pairs).index_add(
+                                                    0, pop_pair, pop_mass
+                                                )
+                                                pop_final_mass = pop_mass / pair_tot_pop[pop_pair].clamp_min(eps_f)
 
                                             has_peer_cands[pop_pair] = True
                                             pr_b_parts.append(pop_pair)
