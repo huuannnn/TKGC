@@ -1125,6 +1125,18 @@ class WindowDiffusionIndex:
         ).scatter_reduce(0, u_row, u_min_lag, reduce="amin", include_self=True)
         u_gap_lag = (u_min_lag - p_min_lag[u_row]).clamp(0, max_lag_id)
 
+        # Per-(candidate, channel) minimum lag event index (for exact peak kernel mass k_{r}(min_lag))
+        ev_id = torch.arange(cat_row.numel(), device=device)
+        ord_lag = torch.argsort(cat_lag, descending=False)
+        ord_grp = torch.argsort(flat_idx[ord_lag], stable=True)
+        perm_ev = ord_lag[ord_grp]
+        grp_sorted = flat_idx[perm_ev]
+        is_first = torch.ones(grp_sorted.numel(), device=device, dtype=torch.bool)
+        if grp_sorted.numel() > 1:
+            is_first[1:] = grp_sorted[1:] != grp_sorted[:-1]
+        peak_grp_idx = grp_sorted[is_first]
+        peak_ev_idx = ev_id[perm_ev[is_first]]
+
         return {
             "n_s": n_s,
             "n_c": n_c,
@@ -1138,6 +1150,8 @@ class WindowDiffusionIndex:
             "u_dst": u_dst,
             "rd_inv": rd_inv,
             "flat_idx": flat_idx,
+            "peak_grp_idx": peak_grp_idx,
+            "peak_ev_idx": peak_ev_idx,
             "u_min_lag": u_min_lag,
             "u_gap_lag": u_gap_lag,
         }

@@ -154,8 +154,8 @@ class TKGLossComposer(nn.Module):
                       eliminates `0/0` division when `sum_i r_{0,i} -> 0`, preserves true expected complete-data
                       log-likelihood scaling, and prevents amplifying rare outlier gradients by `1 / U_0`.
     - `L_rel`       : Filtered relation prediction NLL (`ConvTransR`), weighted by `lambda_r` (`rel_weight = 0.2`).
-    - `L_temp`      : Online multi-process predictive NLL (`dynamics_loss`) + empirical answer-lag forward KL
-                      supervision (`evidence_kernel_loss`), weighted by `beta` (`temporal_weight = 0.1`).
+    - `L_temp`      : Scale-invariant relative lag KL (`dynamics_loss = D_KL(p_hat_r || K_r) >= 0`) + empirical
+                      answer-lag forward KL (`evidence_kernel_loss >= 0`), weighted by `beta` (`temporal_weight = 0.1`).
     """
 
     def __init__(

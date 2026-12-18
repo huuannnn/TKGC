@@ -87,14 +87,24 @@ class Trainer:
         )
 
     def _build_optimizer(self) -> torch.optim.Optimizer:
-        base_kwargs = {
-            "lr": float(self.train_config["lr"]),
-            "weight_decay": float(self.train_config["weight_decay"]),
+        lr = float(self.train_config["lr"])
+        wd = float(self.train_config["weight_decay"])
+        # Decouple weight decay from 0-th order manifold-projected embeddings (`spherical_project(x)` is
+        # 0-homogeneous, so L2 decay on raw tables shrinks ||x|| -> 0 and inflates effective angular step size lr/||x||!)
+        no_decay_ids = {
+            id(p)
+            for mod_name in ("entity_table", "relation_embedding")
+            for p in getattr(getattr(self.model, mod_name, None), "parameters", lambda: ())()
         }
+        decay_params = [p for p in self.model.parameters() if p.requires_grad and id(p) not in no_decay_ids]
+        nodecay_params = [p for p in self.model.parameters() if p.requires_grad and id(p) in no_decay_ids]
+        param_groups = [{"params": decay_params, "weight_decay": wd}]
+        if nodecay_params:
+            param_groups.append({"params": nodecay_params, "weight_decay": 0.0})
         try:
-            return torch.optim.Adam(self.model.parameters(), fused=True, **base_kwargs)
+            return torch.optim.AdamW(param_groups, lr=lr, fused=True)
         except (RuntimeError, TypeError):
-            return torch.optim.Adam(self.model.parameters(), **base_kwargs)
+            return torch.optim.AdamW(param_groups, lr=lr)
 
     def _build_scheduler(self):
         return torch.optim.lr_scheduler.ReduceLROnPlateau(
