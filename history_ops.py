@@ -256,12 +256,14 @@ class WindowDiffusionIndex:
            `P_tilde_{r'}(o | t) = P_{r'}(o | t) 1[o in B_{r'}] / P_{r'}(B_{r'})`
        with exact conditional total-variation error:
            `||P_{r'} - P_tilde_{r'}||_TV = 1 - P_{r'}(B_{r'}) = eps_tilde_{r'}`.
-    3. **Canonical Spherical Exponential Tilting with Concentration-Dependent TV Bound**:
-       Using `T_avail(r, r' | t)` renormalized strictly over `r' in R_avail(t)` (when non-empty) and
-       natural parameter `eta_0(q) in R^d` (`beta_q = ||eta_0(q)||_2`), candidates in `B_{r^*}` are
-       reweighted via `w_q(o) = exp(<eta_0(q), e_hat_o(t)> / sqrt(d)) = exp(beta_q * cos(theta(q, o)))`,
-       matching `ConvTransE`'s exact `1 / sqrt(d)` natural-parameter scaling and satisfying:
-           `||P_{q, r^*} - P_tilde_{q, r^*}||_TV <= (eps_tilde_{r^*} * exp(2 * beta_q)) / ((1 - eps_tilde_{r^*}) + eps_tilde_{r^*} * exp(2 * beta_q))`.
+    3. **Repeat-Subspace Orthogonal Tangential Exponential Tilting with TV Bound**:
+       Because novel-only channels (`Peer Bridge` and `Range`) explicitly exclude in-window repeat targets
+       `O_{s,r}^{(K)}(t)`, queries are tilted by the repeat-orthogonal natural parameter `eta_perp(q) in R^d`
+       (`beta_{q,perp} = ||eta_perp(q)||_2`, reducing identically to `eta_0(q)` when `O_{s,r}^{(K)}(t) = empty`).
+       Using `T_avail(r, r' | t)` renormalized strictly over `r' in R_avail(t)` (when non-empty), candidates in
+       `B_{r^*}` are reweighted via `w_q(o) = exp(<eta_perp(q), e_hat_o(t)> / sqrt(d))`, matching `ConvTransE`'s
+       exact `1 / sqrt(d)` natural-parameter scaling and satisfying:
+           `||P_{q, r^*} - P_tilde_{q, r^*}||_TV <= (eps_tilde_{r^*} * exp(2 * beta_{q,perp})) / ((1 - eps_tilde_{r^*}) + eps_tilde_{r^*} * exp(2 * beta_{q,perp}))`.
     """
 
     def __init__(self, max_entries: int = 2048):
@@ -699,14 +701,15 @@ class WindowDiffusionIndex:
         ent_norm: torch.Tensor,
         k_per_req: int,
         num_rels: int,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Exponentially Tilted Query-Aligned Basis Retrieval in tiled `O(|P| * M * B_r)` batched GEMM.
 
-        Given truncated relation target prior `P_tilde_{r^*}(o | t)` over `o in B_{r^*}` and neural
-        query natural parameter `eta_0(p) in R^d`, tilts `P_tilde_{r^*}` by the canonical inner product
-        `<eta_0(p), e_hat_o(t)> / sqrt(d) = beta_p * cos(theta(p, o))` (`beta_p = ||eta_0(p)||_2`):
-            `log w(o | p, r^*) = log P_tilde_{r^*}(o | t) + <eta_0(p), e_hat_o(t)> / sqrt(d)`
-        and returns the top-`k_per_req` tilted basis candidates and their normalized probabilities.
+        Given truncated relation target prior `P_tilde_{r^*}(o | t)` over `o in B_{r^*}` and repeat-orthogonal
+        query natural parameter `eta_perp(p) in R^d`, tilts `P_tilde_{r^*}` by the canonical inner product
+        `<eta_perp(p), e_hat_o(t)> / sqrt(d)`:
+            `log w(o | p, r^*) = log P_tilde_{r^*}(o | t) + <eta_perp(p), e_hat_o(t)> / sqrt(d)`
+        and returns the top-`k_per_req` tilted basis candidates, their normalized tilted probabilities,
+        and their structural prior weights `req_weights * P_tilde_{r^*}(o | t)` for differentiable tilting.
         """
         device = req_pairs.device
         dtype = ent_norm.dtype
@@ -715,7 +718,7 @@ class WindowDiffusionIndex:
         if n_req == 0 or k_per_req <= 0 or role_topo["max_cnt_top"] == 0:
             empty_l = torch.empty(0, device=device, dtype=torch.long)
             empty_f = torch.empty(0, device=device, dtype=dtype)
-            return empty_l, empty_l, empty_l, empty_l, empty_f
+            return empty_l, empty_l, empty_l, empty_l, empty_f, empty_f
 
         d = ent_norm.size(-1)
         inv_sqrt_d = 1.0 / math.sqrt(float(d))
@@ -765,7 +768,7 @@ class WindowDiffusionIndex:
         req_idx_tiled = torch.full((total_tiles, q_tile), -1, device=device, dtype=torch.long)
         req_idx_tiled[flat_tile_id, slot_in_tile] = torch.arange(n_req, device=device)
 
-        out_pr, out_dst, out_idx, out_lag, out_mass = [], [], [], [], []
+        out_pr, out_dst, out_idx, out_lag, out_mass, out_prior = [], [], [], [], [], []
         c1 = min(32, b_max)
         c2 = min(128, b_max)
         bounds = [(0, c1)]
@@ -803,6 +806,7 @@ class WindowDiffusionIndex:
             dst_sel = dst_sub[:, None, :].expand(-1, q_tile, -1).gather(-1, top_pos)[valid_slot]
             idx_sel = idx_sub[:, None, :].expand(-1, q_tile, -1).gather(-1, top_pos)[valid_slot]
             lag_sel = lag_sub[:, None, :].expand(-1, q_tile, -1).gather(-1, top_pos)[valid_slot]
+            prior_p_sel = logp_sub.exp()[:, None, :].expand(-1, q_tile, -1).gather(-1, top_pos)[valid_slot]
             prob_sel = top_p[valid_slot]
 
             out_pr.append(ord_pairs[req_ord_sel])
@@ -810,11 +814,12 @@ class WindowDiffusionIndex:
             out_idx.append(idx_sel)
             out_lag.append(lag_sel)
             out_mass.append(ord_weights[req_ord_sel] * prob_sel)
+            out_prior.append(ord_weights[req_ord_sel] * prior_p_sel)
 
         if not out_pr:
             empty_l = torch.empty(0, device=device, dtype=torch.long)
             empty_f = torch.empty(0, device=device, dtype=dtype)
-            return empty_l, empty_l, empty_l, empty_l, empty_f
+            return empty_l, empty_l, empty_l, empty_l, empty_f, empty_f
 
         return (
             torch.cat(out_pr),
@@ -822,6 +827,7 @@ class WindowDiffusionIndex:
             torch.cat(out_idx),
             torch.cat(out_lag),
             torch.cat(out_mass),
+            torch.cat(out_prior),
         )
 
     @torch.no_grad()
@@ -958,9 +964,9 @@ class WindowDiffusionIndex:
         role_topo = win_topo["role_topo"]
         srd_key = win_topo["srd_key"]
         row_b = dst_b = rd_idx_b = lag_b = empty_l
-        mass_b = empty_f
+        mass_b = prior_b = empty_f
         row_r = dst_r = rd_idx_r = lag_r = empty_l
-        mass_r = empty_f
+        mass_r = prior_r = empty_f
 
         q_tilt_vec = query_eta if query_eta is not None else query_target_dir
 
@@ -992,7 +998,8 @@ class WindowDiffusionIndex:
                 if use_basis and basis_facets > 0 and has_local.any():
                     peer_topo = win_topo.get("peer_topo")
                     has_peer_cands = torch.zeros(num_pairs, device=device, dtype=torch.bool)
-                    pr_b_parts, cand_o_parts, cand_idx_parts, cand_lag_parts, cand_mass_parts = (
+                    pr_b_parts, cand_o_parts, cand_idx_parts, cand_lag_parts, cand_mass_parts, cand_prior_parts = (
+                        [],
                         [],
                         [],
                         [],
@@ -1144,6 +1151,7 @@ class WindowDiffusionIndex:
                                             cand_idx_parts.append(pop_rd)
                                             cand_lag_parts.append(pop_lag)
                                             cand_mass_parts.append(pop_final_mass)
+                                            cand_prior_parts.append(pop_mass)
 
                     # (A.2) Fallback to Available-Support Relation Markov Bridge ONLY for local queries without 3-hop peer paths
                     fallback_mask = has_local & (~has_peer_cands)
@@ -1197,7 +1205,7 @@ class WindowDiffusionIndex:
                                 q_bridge_w = aff_prob[valid_aff]
 
                                 if use_spherical_align:
-                                    fb_pr, fb_o, fb_idx, fb_lag, fb_mass = (
+                                    fb_pr, fb_o, fb_idx, fb_lag, fb_mass, fb_prior = (
                                         self._select_query_aligned_basis(
                                             role_topo,
                                             q_bridge_pairs,
@@ -1225,9 +1233,10 @@ class WindowDiffusionIndex:
                                         fb_idx = b_idx[pos_bb]
                                         fb_lag = b_lag[pos_bb]
                                         fb_mass = q_bridge_w[br_row] * b_prob[pos_bb]
+                                        fb_prior = fb_mass
                                     else:
                                         fb_pr = fb_o = fb_idx = fb_lag = empty_l
-                                        fb_mass = empty_f
+                                        fb_mass = fb_prior = empty_f
 
                                 if fb_pr.numel() > 0:
                                     nov_fb = (fb_o != q_subject[fb_pr]) & (fb_mass > 0)
@@ -1245,6 +1254,7 @@ class WindowDiffusionIndex:
                                         cand_idx_parts.append(fb_idx[nov_fb])
                                         cand_lag_parts.append(fb_lag[nov_fb])
                                         cand_mass_parts.append(fb_mass[nov_fb])
+                                        cand_prior_parts.append(fb_prior[nov_fb])
 
                     if pr_b_parts:
                         pr_b = torch.cat(pr_b_parts)
@@ -1252,6 +1262,7 @@ class WindowDiffusionIndex:
                         cand_idx = torch.cat(cand_idx_parts)
                         cand_lag = torch.cat(cand_lag_parts)
                         cand_mass = torch.cat(cand_mass_parts)
+                        cand_prior = torch.cat(cand_prior_parts)
 
                         po_key, po_inv = torch.unique(
                             pr_b * num_entities + cand_o, return_inverse=True
@@ -1259,6 +1270,9 @@ class WindowDiffusionIndex:
                         n_po = po_key.numel()
                         agg_mass = cand_mass.new_zeros(n_po).index_add(
                             0, po_inv, cand_mass
+                        )
+                        agg_prior = cand_prior.new_zeros(n_po).index_add(
+                            0, po_inv, cand_prior
                         )
                         agg_lag = torch.full(
                             (n_po,), max_lag - 1, device=device, dtype=torch.long
@@ -1286,6 +1300,7 @@ class WindowDiffusionIndex:
                             dst_b,
                             rd_idx_b,
                             lag_b,
+                            prior_b,
                         ) = self._truncate_by_mass(
                             u_pr,
                             agg_mass,
@@ -1295,6 +1310,7 @@ class WindowDiffusionIndex:
                             u_co,
                             rep_idx,
                             agg_lag,
+                            agg_prior,
                         )
 
                 # (B) Exponentially Tilted Relation Target Basis P_tilde_{q, r}(o | t) strictly for r in R_avail(t)
@@ -1310,7 +1326,7 @@ class WindowDiffusionIndex:
                                 int(role_facets) + max(int(basis_facets), 16) + 1,
                                 int(role_topo["max_cnt_top"]),
                             )
-                            pr_r, cand_ro, cand_ridx, cand_rlag, cand_rmass = (
+                            pr_r, cand_ro, cand_ridx, cand_rlag, cand_rmass, cand_rprior = (
                                 self._select_query_aligned_basis(
                                     role_topo,
                                     qr_pairs,
@@ -1340,6 +1356,7 @@ class WindowDiffusionIndex:
                                         dst_r,
                                         rd_idx_r,
                                         lag_r,
+                                        prior_r,
                                     ) = self._topk_per_group(
                                         pr_r[valid_r],
                                         cand_rmass[valid_r],
@@ -1348,6 +1365,7 @@ class WindowDiffusionIndex:
                                         cand_ro[valid_r],
                                         cand_ridx[valid_r],
                                         cand_rlag[valid_r],
+                                        cand_rprior[valid_r],
                                     )
                         else:
                             kr = rk_r < int(role_facets)
@@ -1376,6 +1394,7 @@ class WindowDiffusionIndex:
                                         dst_r = cand_ro[valid_r]
                                         rd_idx_r = s_idx[pos_rr][valid_r]
                                         mass_r = s_prob[pos_rr][valid_r]
+                                        prior_r = mass_r
                                         lag_r = s_lag[pos_rr][valid_r]
 
         cand_group = (
@@ -1415,11 +1434,13 @@ class WindowDiffusionIndex:
             "dst_b": dst_b,
             "rd_idx_b": rd_idx_b,
             "mass_b": mass_b,
+            "prior_b": prior_b,
             "lag_b": lag_b,
             "row_r": row_r,
             "dst_r": dst_r,
             "rd_idx_r": rd_idx_r,
             "mass_r": mass_r,
+            "prior_r": prior_r,
             "lag_r": lag_r,
             "has_same": has_same,
             "has_local": has_local,
