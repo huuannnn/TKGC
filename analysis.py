@@ -1601,8 +1601,8 @@ def plot_spherical_mechanism_diagnostics(
                     f_eids_b = bundle["facet_ent_id"]
                     rbar_b = (bundle["facet_dir"].detach().float().norm(dim=-1) * inv_sqrt_d)
                     kap_u_b = (bundle["facet_kappa"].detach().float() * sqrt_d)
-                    top_m = f_val_b & (f_eids_b != -1)
-                    tail_m = f_val_b & (f_eids_b == -1)
+                    top_m = f_val_b & (f_eids_b >= 0)
+                    tail_m = f_val_b & (f_eids_b < 0)
                     n_top_b = int(top_m.sum().item())
                     n_tail_b = int(tail_m.sum().item())
                     total_top_facets_seen += n_top_b
@@ -1668,7 +1668,7 @@ def plot_spherical_mechanism_diagnostics(
 
                         if bundle is not None and "facet_ent_id" in bundle:
                             f_eids = bundle["facet_ent_id"][ai_v]
-                            gt_hit = ((f_eids >= 0) & (f_eids == targets[iq_v].unsqueeze(1)) & f_val).any(dim=-1)
+                            gt_hit = ((f_eids == targets[iq_v].unsqueeze(1)) & f_val).any(dim=-1)
                             gt_in_pool_q[iq_v_np] = gt_hit.cpu().numpy()
 
                         alpha_0 = c_loga.exp().clamp(0.0, 1.0)

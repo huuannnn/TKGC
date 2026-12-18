@@ -963,7 +963,11 @@ class WindowDiffusionIndex:
                             qr_pairs = torch.nonzero(valid_qr, as_tuple=False).squeeze(-1)
                             qr_rels = q_relation[qr_pairs]
                             qr_ones = ent_norm.new_ones(qr_pairs.numel())
-                            # +1 slot strictly accounts for at most 1 self-loop exclusion (o != s)
+                            # Extra headroom accounts for self-loop (o != s) and in-window repeat exclusions
+                            k_role_fetch = min(
+                                int(role_facets) + max(int(basis_facets), 16) + 1,
+                                int(role_topo["max_cnt_top"]),
+                            )
                             pr_r, cand_ro, cand_ridx, cand_rlag, cand_rmass = (
                                 self._select_query_aligned_basis(
                                     role_topo,
@@ -972,12 +976,21 @@ class WindowDiffusionIndex:
                                     qr_ones,
                                     q_tilt_vec,
                                     ent_norm,
-                                    k_per_req=int(role_facets) + 1,
+                                    k_per_req=k_role_fetch,
                                     num_rels=num_rels,
                                 )
                             )
                             if pr_r.numel() > 0:
-                                valid_r = cand_ro != q_subject[pr_r]
+                                valid_r = (cand_ro != q_subject[pr_r]) & (cand_rmass > 0)
+                                if srd_key.numel() > 0:
+                                    cand_srd_r = (
+                                        q_subject[pr_r] * num_rels + q_relation[pr_r]
+                                    ) * num_entities + cand_ro
+                                    idx_srd_r = torch.searchsorted(
+                                        srd_key, cand_srd_r
+                                    ).clamp(max=srd_key.numel() - 1)
+                                    is_rep_r = srd_key[idx_srd_r] == cand_srd_r
+                                    valid_r = valid_r & (~is_rep_r)
                                 if valid_r.any():
                                     (
                                         row_r,
@@ -1008,6 +1021,14 @@ class WindowDiffusionIndex:
                                 if pr_r.numel() > 0:
                                     cand_ro = s_dst[pos_rr]
                                     valid_r = cand_ro != q_subject[pr_r]
+                                    if srd_key.numel() > 0:
+                                        cand_srd_r = (
+                                            q_subject[pr_r] * num_rels + q_relation[pr_r]
+                                        ) * num_entities + cand_ro
+                                        idx_srd_r = torch.searchsorted(
+                                            srd_key, cand_srd_r
+                                        ).clamp(max=srd_key.numel() - 1)
+                                        valid_r = valid_r & (srd_key[idx_srd_r] != cand_srd_r)
                                     if valid_r.any():
                                         row_r = pr_r[valid_r]
                                         dst_r = cand_ro[valid_r]
