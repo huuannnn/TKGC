@@ -240,10 +240,15 @@ class WindowDiffusionIndex:
 
     Mathematical Formulation:
     -------------------------
-    1. **Available-Relation Target Distribution (`R_avail(t)`)**:
-       For each relation `r'`, let `M_{r'}(o | t) = sum_{e=(*, r', o, tau)} K_{r'}(tau | t)` and
-       `Z_{r'}(t) = sum_{o in E} M_{r'}(o | t)`. Defining `R_avail(t) = {r' : Z_{r'}(t) > 0}`,
-       the empirical target distribution is defined strictly for `r' in R_avail(t)`:
+    1. **Causal Boundary-Continued Available-Relation Target Distribution (`R_avail(t)`)**:
+       For each relation `r'`, combine in-window kernel evidence
+       `M_{r'}^{(K)}(o | t) = sum_{e=(*, r', o, tau) in H_K} K_{r'}(tau | t)` (`Z_{r'}^{(K)}(t) = sum_o M_{r'}^{(K)}(o | t)`)
+       with the strictly causal pre-window empirical target distribution `P_{r'}^{(< t_win)}(o)` (`t_win` = start of the
+       `K`-snapshot window, zero overlap with `[t_win, t)`) continued via the neural boundary kernel weight `K_{r'}(0 | t)`:
+           `M_{r'}(o | t) = M_{r'}^{(K)}(o | t) + Z_tilde_{r'}(t) * K_{r'}(0 | t) * P_{r'}^{(< t_win)}(o)`,
+       where `Z_tilde_{r'}(t) = Z_{r'}^{(K)}(t)` if `Z_{r'}^{(K)}(t) > 0` else `1` when `r'` occurred in `< t_win` (`0` otherwise).
+       Defining `Z_{r'}(t) = sum_{o in E} M_{r'}(o | t)` and `R_avail(t) = {r' : Z_{r'}(t) > 0}`,
+       the target distribution is defined strictly for `r' in R_avail(t)`:
            `P_{r'}(o | t) = M_{r'}(o | t) / Z_{r'}(t)`.
     2. **Conditional `(1 - epsilon)`-Mass Truncation (`_truncate_by_mass`)**:
        For `r' in R_avail(t)`, retains the minimal positive-mass prefix `B_{r'}` reaching `1 - epsilon`
@@ -428,63 +433,113 @@ class WindowDiffusionIndex:
                 else torch.empty(0, device=device, dtype=torch.long)
             )
 
-            # 2. Structural unique (r, o) grouping + Bipartite (s, r, o) Peer Co-Transition Index
-            #    (kernel-independent O(|E_K| log |E_K|) topology, cached across epochs!)
+            # 2. Structural unique (r, o) grouping (unifying K-window + strictly causal `< t_win` out-of-window range)
+            #    + Bipartite (s, r, o) Peer Co-Transition Index (cached across epochs!)
             rd_struct = None
             peer_struct = None
-            if (use_role or use_basis) and rel.numel() > 0:
-                rd_key_val = rel * num_entities + dst
-                rd_key, rd_inv = torch.unique(rd_key_val, return_inverse=True)
-                n_u = rd_key.numel()
-                rd_lag = torch.full(
-                    (n_u,), max_lag - 1, device=device, dtype=torch.long
-                ).scatter_reduce(0, rd_inv, lag_step, reduce="amin", include_self=True)
-                u_rel, u_dst = rd_key // num_entities, rd_key % num_entities
-                rd_struct = (n_u, rd_inv, u_rel, u_dst, rd_lag)
+            prior_range_struct = None
+            if (use_role or use_basis) and (rel.numel() > 0 or len(snapshots) > 0):
+                first_snap = snapshots[0] if len(snapshots) > 0 else None
+                cutoff_snap = getattr(first_snap, "snapshot_idx", 0) if first_snap is not None else 0
+                c_idx = getattr(first_snap, "causal_range_index", None) if first_snap is not None else None
+
+                p_ro_keys = torch.empty(0, device=device, dtype=torch.long)
+                p_ro_cnts = torch.empty(0, device=device, dtype=dtype)
+                if c_idx is not None and int(cutoff_snap) > 0:
+                    ro_ends = torch.searchsorted(
+                        c_idx["ev_combo"], c_idx["ro_base"] + int(cutoff_snap)
+                    )
+                    raw_cnts = ro_ends - c_idx["ro_starts"]
+                    pos_prior = raw_cnts > 0
+                    if bool(pos_prior.any().item()):
+                        p_rel = c_idx["u_rel"][pos_prior].to(device=device)
+                        p_dst = c_idx["u_dst"][pos_prior].to(device=device)
+                        p_ro_keys = p_rel * num_entities + p_dst
+                        p_ro_cnts = raw_cnts[pos_prior].to(device=device, dtype=dtype)
+
+                rd_key_win = (
+                    rel * num_entities + dst
+                    if rel.numel() > 0
+                    else torch.empty(0, device=device, dtype=torch.long)
+                )
+                if rd_key_win.numel() > 0 or p_ro_keys.numel() > 0:
+                    all_ro_keys = (
+                        torch.cat((rd_key_win, p_ro_keys))
+                        if p_ro_keys.numel() > 0
+                        else rd_key_win
+                    )
+                    rd_key = torch.unique(all_ro_keys)
+                    n_u = rd_key.numel()
+                    rd_inv = (
+                        torch.searchsorted(rd_key, rd_key_win)
+                        if rd_key_win.numel() > 0
+                        else torch.empty(0, device=device, dtype=torch.long)
+                    )
+                    rd_lag = torch.full(
+                        (n_u,), max_lag - 1, device=device, dtype=torch.long
+                    )
+                    if rd_inv.numel() > 0:
+                        rd_lag.scatter_reduce_(0, rd_inv, lag_step, reduce="amin", include_self=True)
+                    u_rel, u_dst = rd_key // num_entities, rd_key % num_entities
+                    rd_struct = (n_u, rd_inv, u_rel, u_dst, rd_lag)
+
+                    if p_ro_keys.numel() > 0:
+                        p_uidx = torch.searchsorted(rd_key, p_ro_keys)
+                        prior_cnt_u = p_ro_cnts.new_zeros(n_u).index_add(0, p_uidx, p_ro_cnts)
+                        prior_rel_tot = p_ro_cnts.new_zeros(num_rels).index_add(0, u_rel, prior_cnt_u)
+                        has_prior_r = prior_rel_tot[u_rel] > 0
+                        prior_prob_u = torch.where(
+                            has_prior_r,
+                            prior_cnt_u / prior_rel_tot[u_rel].clamp_min(torch.finfo(dtype).tiny),
+                            torch.zeros_like(prior_cnt_u),
+                        )
+                        prior_range_struct = (prior_prob_u, prior_rel_tot > 0)
 
                 # Unique (s, r, o) bipartite edges within window K for 3-hop peer co-action:
                 #   (s, r) --[anchor x]--> (r, x) --[peer s' != s]--> (s', r) --[novel o]--> o
-                sr_each = src * num_rels + rel
-                sro_each = sr_each * num_entities + dst
-                u_sro, sro_inv = torch.unique(sro_each, return_inverse=True)
-                n_sro = u_sro.numel()
-                u_sr = u_sro // num_entities
-                u_s = u_sr // num_rels
-                u_r = u_sr % num_rels
-                u_o = u_sro % num_entities
-                u_ro = u_r * num_entities + u_o
-                u_rd_idx = torch.searchsorted(rd_key, u_ro).clamp(max=max(n_u - 1, 0))
-                u_min_lag = torch.full(
-                    (n_sro,), max_lag - 1, device=device, dtype=torch.long
-                ).scatter_reduce(0, sro_inv, lag_step, reduce="amin", include_self=True)
-                _, u_ro_grp = torch.unique(u_ro, return_inverse=True)
-                _, u_sr_grp = torch.unique(u_sr, return_inverse=True)
-                peer_struct = {
-                    "n_sro": n_sro,
-                    "sro_inv": sro_inv,
-                    "u_sro": u_sro,
-                    "u_sr": u_sr,
-                    "u_s": u_s,
-                    "u_r": u_r,
-                    "u_o": u_o,
-                    "u_ro": u_ro,
-                    "u_rd_idx": u_rd_idx,
-                    "u_min_lag": u_min_lag,
-                    "u_ro_grp": u_ro_grp,
-                    "u_sr_grp": u_sr_grp,
-                    "n_ro_grp": int(u_ro_grp.max().item()) + 1 if n_sro > 0 else 0,
-                    "n_sr_grp": int(u_sr_grp.max().item()) + 1 if n_sro > 0 else 0,
-                }
+                if rel.numel() > 0 and rd_struct is not None:
+                    sr_each = src * num_rels + rel
+                    sro_each = sr_each * num_entities + dst
+                    u_sro, sro_inv = torch.unique(sro_each, return_inverse=True)
+                    n_sro = u_sro.numel()
+                    u_sr = u_sro // num_entities
+                    u_s = u_sr // num_rels
+                    u_r = u_sr % num_rels
+                    u_o = u_sro % num_entities
+                    u_ro = u_r * num_entities + u_o
+                    u_rd_idx = torch.searchsorted(rd_key, u_ro).clamp(max=max(n_u - 1, 0))
+                    u_min_lag = torch.full(
+                        (n_sro,), max_lag - 1, device=device, dtype=torch.long
+                    ).scatter_reduce(0, sro_inv, lag_step, reduce="amin", include_self=True)
+                    _, u_ro_grp = torch.unique(u_ro, return_inverse=True)
+                    _, u_sr_grp = torch.unique(u_sr, return_inverse=True)
+                    peer_struct = {
+                        "n_sro": n_sro,
+                        "sro_inv": sro_inv,
+                        "u_sro": u_sro,
+                        "u_sr": u_sr,
+                        "u_s": u_s,
+                        "u_r": u_r,
+                        "u_o": u_o,
+                        "u_ro": u_ro,
+                        "u_rd_idx": u_rd_idx,
+                        "u_min_lag": u_min_lag,
+                        "u_ro_grp": u_ro_grp,
+                        "u_sr_grp": u_sr_grp,
+                        "n_ro_grp": int(u_ro_grp.max().item()) + 1 if n_sro > 0 else 0,
+                        "n_sr_grp": int(u_sr_grp.max().item()) + 1 if n_sro > 0 else 0,
+                    }
 
             topo = {
                 "hist_sig": hist_sig,
                 "events": events,
-                "has_any_rel": bool(rel.numel() > 0),
+                "has_any_rel": bool(rel.numel() > 0 or prior_range_struct is not None),
                 "lag_step": lag_step,
                 "srd_key": srd_key,
                 "src_order": src_order,
                 "src_sorted": src_sorted,
                 "rd_struct": rd_struct,
+                "prior_range_struct": prior_range_struct,
                 "peer_struct": peer_struct,
             }
             if cacheable:
@@ -492,21 +547,46 @@ class WindowDiffusionIndex:
                 while len(self._win_cache) > self.max_entries:
                     self._win_cache.popitem(last=False)
 
-        # 3. Evaluate exact Relation-Temporal Target Measure M_r(o | t) = sum K_r(tau | t)
-        #    and perform principled (1 - mass_eps) probability-mass truncation!
+        # 3. Evaluate exact Relation-Temporal Target Measure combining K-window kernel evidence
+        #    with strictly causal (< t_win) out-of-window historical range weighted by K_r(tau = 0 | t),
+        #    followed by principled (1 - mass_eps) probability-mass truncation!
         role_topo = None
         rd_struct = topo["rd_struct"]
+        prior_range_struct = topo.get("prior_range_struct")
         if rd_struct is not None:
             n_u, rd_inv, u_rel, u_dst, rd_lag = rd_struct
             _, rel, _, tau = topo["events"]
             if kernel is not None:
-                edge_mass = kernel[rel, tau].to(dtype)
+                k_to = kernel.to(dtype)
+                edge_mass = k_to[rel, tau] if rel.numel() > 0 else k_to.new_empty(0)
+                oldest_k = k_to[:, 0]
             else:
                 inv_win = 1.0 / float(max(window, 1))
-                edge_mass = ((tau.to(dtype) + 1.0) * inv_win) / float(max(window, 1))
+                edge_mass = (
+                    ((tau.to(dtype) + 1.0) * inv_win) / float(max(window, 1))
+                    if rel.numel() > 0
+                    else torch.empty(0, device=device, dtype=dtype)
+                )
+                oldest_k = torch.full((num_rels,), inv_win / float(max(window, 1)), device=device, dtype=dtype)
 
-            rd_mass = edge_mass.new_zeros(n_u).index_add(0, rd_inv, edge_mass)
-            rel_total_mass = edge_mass.new_zeros(num_rels).index_add(0, u_rel, rd_mass)
+            rd_win_mass = oldest_k.new_zeros(n_u)
+            if rd_inv.numel() > 0:
+                rd_win_mass.index_add_(0, rd_inv, edge_mass)
+            rel_win_mass = oldest_k.new_zeros(num_rels).index_add(0, u_rel, rd_win_mass)
+
+            prior_prob_u = None
+            prior_rel_scale = None
+            if prior_range_struct is not None:
+                prior_prob_u, prior_has_r = prior_range_struct
+                # Neural boundary continuation mass: for relations active in K, scale by Z_r^{(K)}(t) * K_r(0 | t);
+                # for relations absent from K-window (`rel_win_mass == 0`) but observed `< t_win`, use `K_r(0 | t)`.
+                base_rel_scale = torch.where(rel_win_mass > 0, rel_win_mass * oldest_k, oldest_k)
+                prior_rel_scale = torch.where(prior_has_r, base_rel_scale, torch.zeros_like(base_rel_scale))
+                rd_mass = rd_win_mass + prior_rel_scale[u_rel] * prior_prob_u
+            else:
+                rd_mass = rd_win_mass
+
+            rel_total_mass = oldest_k.new_zeros(num_rels).index_add(0, u_rel, rd_mass)
             (
                 top_rel,
                 top_mass,
@@ -538,6 +618,7 @@ class WindowDiffusionIndex:
                 "u_rel": u_rel,
                 "u_dst": u_dst,
                 "rd_mass": rd_mass,
+                "prior_prob_u": prior_prob_u,
                 "rel_total_mass": rel_total_mass,
                 "rel_tail_mass": rel_tail_mass,
                 "avail_rel_mask": avail_rel_mask,

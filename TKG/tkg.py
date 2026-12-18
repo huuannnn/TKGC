@@ -98,14 +98,35 @@ class TemporalKnowledgeGraph:
             return [], []
 
         unique_times, counts = torch.unique_consecutive(
-            quadruples_tensor[:, 3], return_counts=True
+            quadruples_tensor[:, 3], return_counts=True, return_inverse=False
         )
         snapshot_times = unique_times.tolist()
+        num_snaps = len(snapshot_times)
         chunks = torch.split(quadruples_tensor, counts.tolist(), dim=0)
+
+        # Build compact O(|E|) binary-search index for strictly causal (< cutoff_snap) relation-range counts
+        ro_all = quadruples_tensor[:, 1] * self.num_nodes + quadruples_tensor[:, 2]
+        u_ro, ro_inv = torch.unique(ro_all, return_inverse=True)
+        n_uro = u_ro.numel()
+        snap_ids_per_ev = torch.repeat_interleave(
+            torch.arange(num_snaps, dtype=torch.long), counts
+        )
+        span = num_snaps + 1
+        ro_base = torch.arange(n_uro, dtype=torch.long) * span
+        ev_combo = torch.sort(ro_inv * span + snap_ids_per_ev).values.contiguous()
+        ro_starts = torch.searchsorted(ev_combo, ro_base).contiguous()
+        causal_range_index = {
+            "u_rel": (u_ro // self.num_nodes).contiguous(),
+            "u_dst": (u_ro % self.num_nodes).contiguous(),
+            "ro_base": ro_base.contiguous(),
+            "ev_combo": ev_combo,
+            "ro_starts": ro_starts,
+            "span": span,
+        }
 
         snapshots = []
         seen_before = torch.zeros(self.num_nodes, dtype=torch.bool)
-        for chunk in chunks:
+        for s_idx, chunk in enumerate(chunks):
             edge_index = torch.stack((chunk[:, 0], chunk[:, 2]), dim=0).contiguous()
             rel = chunk[:, 1].contiguous()
             snap = Data(edge_index=edge_index, edge_attr=rel, num_nodes=self.num_nodes)
@@ -114,6 +135,8 @@ class TemporalKnowledgeGraph:
                 seen_before[edge_index[1]] = True
             # Cumulative entity visibility strictly through this snapshot (<= this snapshot's timestamp)
             snap.seen_entities_through = seen_before.clone()
+            snap.snapshot_idx = s_idx
+            snap.causal_range_index = causal_range_index
             snapshots.append(snap)
         return snapshots, snapshot_times
 
