@@ -139,32 +139,28 @@ class TrueAnswerMasker:
 
 
 class TKGLossComposer(nn.Module):
-    """Unified RELATE Training Objective (Anti-Starvation Full-Graph Base Auxiliary Learning):
-        `L_RELATE(theta) = L_post + gamma * L_base + lambda_r * L_rel + beta * L_temp`
+    """Pure Predictive NLL Objective (Zero Auxiliary Temporal KL Losses):
+        `L_RELATE(theta) = L_post + gamma * L_base + lambda_r * L_rel`
 
     Components & Exact Gradient Scope:
-    - `L_post`      : Filtered mixture NLL `-log P_post(o_i | q_i, E_i) = -log P_post(o_i | q_i) + log P_post(E_i | q_i)`
-                      evaluated via global conditioning over `E_i = E \\ (True_t(q_i) \\ {o_i})` (using strictly
-                      same-snapshot answers `True_t(q_i)`, zero future/val/test leakage). Note that when `E_i != E`,
-                      `grad_theta L_post` includes the normalization gradient `grad_theta log P_post(E_i | q_i)`.
-    - `L_base`      : Full-population filtered base NLL `(1 / N) * sum_{i=1}^N [-log P_0(o_i | q_i, E_i)]`
-                      weighted by `gamma` (`base_weight = 0.5`). Eliminates expert starvation when historical
-                      facets dominate repeat events (`U_0 = (1 / N) * sum_i r_{0,i} << 1`), ensuring `entity_table`,
-                      `EvolutionModule`, and `ConvTransE` (`eta_0(q)`) receive structural supervision from 100%
-                      of observed graph edges while `L_post` retains exact responsibility-weighted routing.
-                      Also tracks `base_utilization` `U_0` and responsibility-weighted diagnostic `base_resp_nll`
-                      in `float64` log-space with `0/0`-free `1 / N` normalization.
-    - `L_rel`       : Filtered relation prediction NLL (`ConvTransR`), weighted by `lambda_r` (`rel_weight = 0.2`).
-    - `L_temp`      : Auxiliary temporal distribution alignment (`dynamics_loss = D_KL(p_hat_r || K_r) >= 0`,
-                      where target `p_hat_r` is invariant to uniform window-wide count rescaling) + empirical
-                      answer-lag forward KL (`evidence_kernel_loss >= 0`), weighted by `beta` (`temporal_weight = 0.1`).
+    - `L_post` : Filtered mixture NLL `-log P_post(o_i | q_i, E_i) = -log P_post(o_i | q_i) + log P_post(E_i | q_i)`
+                 evaluated via global conditioning over `E_i = E \\ (True_t(q_i) \\ {o_i})` (using strictly
+                 same-snapshot answers `True_t(q_i)`, zero future/val/test leakage). Because `GlobalRelationDynamics`
+                 (`K_r(tau | t)`, `pi_r(t)`), `EvolutionModule`, and `InductiveRepresentationComposer` are 100%
+                 end-to-end differentiable, `L_post` trains the temporal lag kernels directly from predictive
+                 likelihood without intermediate KL regularizers. Note that when `E_i != E`, `grad_theta L_post`
+                 includes the normalization gradient `grad_theta log P_post(E_i | q_i)`.
+    - `L_base` : Full-population filtered base NLL `(1 / N) * sum_{i=1}^N [-log P_0(o_i | q_i, E_i)]`
+                 weighted by `gamma` (`base_weight = 0.5`). Eliminates expert starvation when historical facets
+                 dominate repeat events (`U_0 = (1 / N) * sum_i r_{0,i} << 1`), while tracking `base_utilization`
+                 `U_0` and `base_resp_nll` in `float64` log-space (`0/0`-free `1 / N` normalization).
+    - `L_rel`  : Filtered relation prediction NLL (`ConvTransR`), weighted by `lambda_r` (`rel_weight = 0.2`).
     """
 
     def __init__(
         self,
         rel_weight: float = 0.2,
         base_weight: float = 0.5,
-        temporal_weight: float = 0.1,
         auxiliary_weights: Optional[dict[str, float]] = None,
         mask_true_answers: bool = True,
         resp_denom_eps: float = 1e-6,
@@ -172,32 +168,20 @@ class TKGLossComposer(nn.Module):
         super().__init__()
         self.rel_weight = max(float(rel_weight), 0.0)
         self.base_weight = max(float(base_weight), 0.0)
-        self.temporal_weight = max(float(temporal_weight), 0.0)
         self.mask_true_answers = bool(mask_true_answers)
         self.resp_denom_eps = max(float(resp_denom_eps), 1e-12)
 
         self.rel_loss_fn = nn.CrossEntropyLoss()
-        self.auxiliary_weights = dict(
-            auxiliary_weights
-            if auxiliary_weights is not None
-            else {
-                "dynamics_loss": self.temporal_weight,
-                "evidence_kernel_loss": self.temporal_weight,
-            }
-        )
+        self.auxiliary_weights = dict(auxiliary_weights) if auxiliary_weights is not None else {}
 
     @classmethod
     def from_config(cls, train_config: dict) -> "TKGLossComposer":
-        beta = float(train_config.get("temporal_weight", 0.1))
-        aux_weights = {
-            "dynamics_loss": float(train_config.get("dynamics_weight", beta)),
-            "evidence_kernel_loss": float(train_config.get("evidence_kernel_weight", beta)),
-        }
         extra_aux = train_config.get("auxiliary_weights")
-        if isinstance(extra_aux, dict):
-            for key, weight in extra_aux.items():
-                aux_weights[str(key)] = float(weight)
-
+        aux_weights = (
+            {str(key): float(weight) for key, weight in extra_aux.items()}
+            if isinstance(extra_aux, dict)
+            else {}
+        )
         gamma = float(
             train_config.get("base_weight", train_config.get("comp_ent_ratio", 0.5))
         )
@@ -205,7 +189,6 @@ class TKGLossComposer(nn.Module):
         return cls(
             rel_weight=lambda_r,
             base_weight=gamma,
-            temporal_weight=beta,
             auxiliary_weights=aux_weights,
             mask_true_answers=bool(train_config.get("mask_true_answers", True)),
         )
@@ -419,18 +402,14 @@ class TKGLossComposer(nn.Module):
             "relation_nll": rel_nll.detach(),
         }
 
-        f_rel = zero
         for aux_key, weight in self.auxiliary_weights.items():
             term = aux.get(aux_key, zero)
             if not torch.is_tensor(term):
                 term = total_loss.new_tensor(float(term))
             if weight != 0.0:
                 total_loss = total_loss + float(weight) * term
-            if aux_key in ("dynamics_loss", "evidence_kernel_loss"):
-                f_rel = f_rel + term.detach()
             short_name = aux_key[:-5] if aux_key.endswith("_loss") else aux_key
             components[short_name] = term.detach()
 
-        components["F_rel"] = f_rel
         components["total"] = total_loss.detach()
         return total_loss, components
