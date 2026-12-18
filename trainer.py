@@ -89,8 +89,9 @@ class Trainer:
     def _build_optimizer(self) -> torch.optim.Optimizer:
         lr = float(self.train_config["lr"])
         wd = float(self.train_config["weight_decay"])
-        # Decouple weight decay from 0-th order manifold-projected embeddings (`spherical_project(x)` is
-        # 0-homogeneous, so L2 decay on raw tables shrinks ||x|| -> 0 and inflates effective angular step size lr/||x||!)
+        # Eliminate direct L2 weight-decay shrinkage on raw embedding tables before spherical_project(x)
+        # (note: raw ambient parameter norms ||x||_2 can still drift via tangential/adaptive AdamW updates;
+        # only the projected representation ||x_hat||_2 = sqrt(d) is invariant).
         no_decay_ids = {
             id(p)
             for mod_name in ("entity_table", "relation_embedding")

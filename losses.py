@@ -155,7 +155,8 @@ class TKGLossComposer(nn.Module):
                       Also tracks `base_utilization` `U_0` and responsibility-weighted diagnostic `base_resp_nll`
                       in `float64` log-space with `0/0`-free `1 / N` normalization.
     - `L_rel`       : Filtered relation prediction NLL (`ConvTransR`), weighted by `lambda_r` (`rel_weight = 0.2`).
-    - `L_temp`      : Scale-invariant relative lag KL (`dynamics_loss = D_KL(p_hat_r || K_r) >= 0`) + empirical
+    - `L_temp`      : Auxiliary temporal distribution alignment (`dynamics_loss = D_KL(p_hat_r || K_r) >= 0`,
+                      where target `p_hat_r` is invariant to uniform window-wide count rescaling) + empirical
                       answer-lag forward KL (`evidence_kernel_loss >= 0`), weighted by `beta` (`temporal_weight = 0.1`).
     """
 
