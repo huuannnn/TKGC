@@ -139,7 +139,7 @@ class TrueAnswerMasker:
 
 
 class TKGLossComposer(nn.Module):
-    """Pure Predictive NLL Objective (Zero Auxiliary Temporal KL Losses):
+    """Pure Predictive NLL Objective with Novelty-Focused / Anti-Copy Base Supervision:
         `L_RELATE(theta) = L_post + gamma * L_base + lambda_r * L_rel`
 
     Components & Exact Gradient Scope:
@@ -150,10 +150,19 @@ class TKGLossComposer(nn.Module):
                  end-to-end differentiable, `L_post` trains the temporal lag kernels directly from predictive
                  likelihood without intermediate KL regularizers. Note that when `E_i != E`, `grad_theta L_post`
                  includes the normalization gradient `grad_theta log P_post(E_i | q_i)`.
-    - `L_base` : Full-population filtered base NLL `(1 / N) * sum_{i=1}^N [-log P_0(o_i | q_i, E_i)]`
-                 weighted by `gamma` (`base_weight = 0.5`). Eliminates expert starvation when historical facets
-                 dominate repeat events (`U_0 = (1 / N) * sum_i r_{0,i} << 1`), while tracking `base_utilization`
-                 `U_0` and `base_resp_nll` in `float64` log-space (`0/0`-free `1 / N` normalization).
+    - `L_base` : Novelty-focused / Anti-Copy responsibility-weighted base NLL (`0` extra hyperparameters):
+                     `w_{0,i} = sg(1 - r_{same,i})`,
+                     `L_base  = (1 / N) * sum_{i=1}^N w_{0,i} * [-log P_0(o_i | q_i, E_i)]`,
+                 weighted by `gamma` (`base_weight = 0.5`), where `r_{same,i}` is the exact Bayes posterior
+                 responsibility of Channel 0 (`Same-Rel` direct copy) at the observed target `o_i`:
+                     `r_{same,i} = [sum_{u in U_{q_i,same}} alpha_{q_i,same}(u) P_{q_i,u}(o_i | q_i)] / P_post(o_i | q_i)`.
+                 By Bayes partition of unity over the 5 mixture branches (`Base + Same + Cross + Peer + Range`),
+                 `1 - r_{same,i} = r_{0,i} + r_{cross,i} + r_{peer,i} + r_{range,i} >= r_{0,i} > 0`:
+                   1. Trivial in-window repeats explained by `Same-Rel` (`r_{same,i} -> 1`) naturally downweight
+                      `w_{0,i} -> 0`, preventing 90% copy gradients from dominating `P_0`'s representation capacity.
+                   2. Every non-copy event (`new_tail`, `unseen_pair`, `cross_relation`, or hard/broken repeats)
+                      satisfies `r_{same,i} ~ 0 => w_{0,i} ~ 1`, focusing `P_0` directly on inductive generalization
+                      while remaining strictly `0/0`-free (`1 / N` denominator).
     - `L_rel`  : Filtered relation prediction NLL (`ConvTransR`), weighted by `lambda_r` (`rel_weight = 0.2`).
     """
 
@@ -261,6 +270,45 @@ class TKGLossComposer(nn.Module):
         ones_util = per_q_base_nll.new_ones(())
         return per_q_base_nll.mean(), ones_util
 
+    def _anti_copy_weighted_base_nll(
+        self,
+        per_q_base_nll: torch.Tensor,
+        log_ppost_tgt: torch.Tensor,
+        log_psame_tgt: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Exact `1 / N` anti-copy responsibility-weighted loss for base expert `P_0` (ZERO extra hyperparameters).
+
+        Computes in `float64` under `torch.no_grad()`:
+            `r_{same,i} = exp(clamp(log P_{same}(o_i | q_i) - log P_post(o_i | q_i), max=0)) in [0, 1]`
+            `w_{0,i}    = sg(1 - r_{same,i}) in [0, 1]`
+            `L_base     = (1 / N) * sum_{i=1}^N w_{0,i} * per_q_base_nll_i`.
+        When Channel 0 (`Same-Rel`) has zero support for query `q_i` (`log_psame_tgt = -inf`),
+        `r_{same,i} = 0` and `w_{0,i} = 1` identically. Dividing by `N >= 1` guarantees zero `0/0` hazard.
+        """
+        n_q = per_q_base_nll.size(0)
+        if n_q == 0:
+            z = per_q_base_nll.sum() * 0.0
+            return z, z.detach()
+
+        if torch.is_tensor(log_psame_tgt) and log_psame_tgt.size(0) == n_q:
+            with torch.no_grad():
+                lps = log_psame_tgt.detach().to(torch.float64)
+                lpp = log_ppost_tgt.detach().to(torch.float64)
+                has_same = torch.isfinite(lps) & torch.isfinite(lpp)
+                log_rsame = torch.where(
+                    has_same,
+                    (lps - lpp).clamp(max=0.0),
+                    torch.full_like(lps, -torch.inf),
+                )
+                r_same_f64 = torch.where(has_same, log_rsame.exp(), torch.zeros_like(lps))
+                anti_copy_w_f64 = (1.0 - r_same_f64).clamp(0.0, 1.0)
+                noncopy_util = anti_copy_w_f64.mean().to(per_q_base_nll.dtype)
+            loss_base = (anti_copy_w_f64 * per_q_base_nll.double()).mean().to(per_q_base_nll.dtype)
+            return loss_base, noncopy_util
+
+        ones_util = per_q_base_nll.new_ones(())
+        return per_q_base_nll.mean(), ones_util
+
     def forward(
         self,
         ent_score: Optional[torch.Tensor],
@@ -271,6 +319,8 @@ class TKGLossComposer(nn.Module):
         aux = auxiliary if isinstance(auxiliary, dict) else {}
         pair_scores = aux.get("pair_ent_score", None)
         comp_pair_scores = aux.get("comp_pair_ent_score", None)
+        same_pair_lp = aux.get("same_pair_log_prob", None)
+        same_ent_lp = aux.get("same_ent_log_prob", None)
         q_to_pair = aux.get("q_to_pair", None)
         mix_w = aux.get("facet_mixture_weights", None)
         comp_log_alpha = aux.get("comp_log_alpha", None)
@@ -281,6 +331,7 @@ class TKGLossComposer(nn.Module):
         use_pair_fast = torch.is_tensor(pair_scores) and torch.is_tensor(q_to_pair)
         standalone_base_nll = None
         resp_base_nll = None
+        noncopy_util = None
 
         if use_pair_fast:
             if self.mask_true_answers:
@@ -310,12 +361,20 @@ class TKGLossComposer(nn.Module):
                 standalone_base_nll = full_base_nll.detach()
                 log_p0_tgt = log_p0_pair[q_to_pair, target_ent]
                 log_ppost_tgt = pair_scores[q_to_pair, target_ent]
+                log_psame_tgt = (
+                    same_pair_lp[q_to_pair, target_ent]
+                    if torch.is_tensor(same_pair_lp)
+                    else None
+                )
                 resp_nll_det, base_util = self._responsibility_weighted_base_nll(
                     per_q_base.detach(), log_p0_tgt, log_ppost_tgt, comp_log_alpha=comp_log_alpha, mix_w=mix_w
                 )
                 resp_base_nll = resp_nll_det.detach()
+                anti_copy_loss, noncopy_util = self._anti_copy_weighted_base_nll(
+                    per_q_base, log_ppost_tgt, log_psame_tgt=log_psame_tgt
+                )
                 if self.base_weight > 0.0:
-                    base_nll = full_base_nll
+                    base_nll = anti_copy_loss
                     ent_nll = post_nll + self.base_weight * base_nll
                 else:
                     base_nll = post_nll.detach() * 0.0
@@ -323,6 +382,7 @@ class TKGLossComposer(nn.Module):
             else:
                 base_nll = post_nll.detach() * 0.0
                 base_util = post_nll.new_ones(())
+                noncopy_util = base_util
                 ent_nll = post_nll
         else:
             if ent_score is None and torch.is_tensor(pair_scores) and torch.is_tensor(q_to_pair):
@@ -330,6 +390,8 @@ class TKGLossComposer(nn.Module):
             comp_ent_score = aux.get("comp_ent_score", None)
             if comp_ent_score is None and torch.is_tensor(comp_pair_scores) and torch.is_tensor(q_to_pair):
                 comp_ent_score = comp_pair_scores[q_to_pair]
+            if same_ent_lp is None and torch.is_tensor(same_pair_lp) and torch.is_tensor(q_to_pair):
+                same_ent_lp = same_pair_lp[q_to_pair]
 
             log_ppost_all = F.log_softmax(ent_score, dim=-1)
             log_p0_all = (
@@ -369,16 +431,25 @@ class TKGLossComposer(nn.Module):
                 full_base_nll = per_q_base.mean()
                 standalone_base_nll = full_base_nll.detach()
                 ar = torch.arange(target_ent.size(0), device=target_ent.device)
+                log_ppost_tgt = log_ppost_all[ar, target_ent]
+                log_psame_tgt = (
+                    same_ent_lp[ar, target_ent]
+                    if torch.is_tensor(same_ent_lp)
+                    else None
+                )
                 resp_nll_det, base_util = self._responsibility_weighted_base_nll(
                     per_q_base.detach(),
                     log_p0_all[ar, target_ent],
-                    log_ppost_all[ar, target_ent],
+                    log_ppost_tgt,
                     comp_log_alpha=comp_log_alpha,
                     mix_w=mix_w,
                 )
                 resp_base_nll = resp_nll_det.detach()
+                anti_copy_loss, noncopy_util = self._anti_copy_weighted_base_nll(
+                    per_q_base, log_ppost_tgt, log_psame_tgt=log_psame_tgt
+                )
                 if self.base_weight > 0.0:
-                    base_nll = full_base_nll
+                    base_nll = anti_copy_loss
                     ent_nll = post_nll + self.base_weight * base_nll
                 else:
                     base_nll = post_nll.detach() * 0.0
@@ -386,6 +457,7 @@ class TKGLossComposer(nn.Module):
             else:
                 base_nll = post_nll.detach() * 0.0
                 base_util = post_nll.new_ones(())
+                noncopy_util = base_util
                 ent_nll = post_nll
 
         predictive_loss = ent_nll + self.rel_weight * rel_nll
@@ -399,6 +471,7 @@ class TKGLossComposer(nn.Module):
             "base_resp_nll": resp_base_nll if resp_base_nll is not None else base_nll.detach(),
             "standalone_base_nll": standalone_base_nll if standalone_base_nll is not None else post_nll.detach(),
             "base_utilization": base_util,
+            "base_noncopy_utilization": noncopy_util if noncopy_util is not None else base_util,
             "relation_nll": rel_nll.detach(),
         }
 
