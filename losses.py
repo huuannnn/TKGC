@@ -139,20 +139,21 @@ class TrueAnswerMasker:
 
 
 class TKGLossComposer(nn.Module):
-    """Unified RELATE Training Objective:
-        `L_RELATE(theta) = L_post + gamma * L_base^resp + lambda_r * L_rel + beta * L_temp`
+    """Unified RELATE Training Objective (Anti-Starvation Full-Graph Base Auxiliary Learning):
+        `L_RELATE(theta) = L_post + gamma * L_base + lambda_r * L_rel + beta * L_temp`
 
     Components & Exact Gradient Scope:
     - `L_post`      : Filtered mixture NLL `-log P_post(o_i | q_i, E_i) = -log P_post(o_i | q_i) + log P_post(E_i | q_i)`
                       evaluated via global conditioning over `E_i = E \\ (True_t(q_i) \\ {o_i})` (using strictly
                       same-snapshot answers `True_t(q_i)`, zero future/val/test leakage). Note that when `E_i != E`,
                       `grad_theta L_post` includes the normalization gradient `grad_theta log P_post(E_i | q_i)`.
-    - `L_base^resp` : Absolute responsibility-weighted auxiliary loss for compositional expert `P_0`:
-                          `L_aux = (1 / N) * sum_{i=1}^N r_{0,i} [-log P_0(o_i | q_i, E_i)]`
-                      where `log r_{0,i} = log alpha_0(q_i) + log P_0(o_i | q_i) - log P_post(o_i | q_i)`
-                      and `r_{0,i} = sg(exp(log r_{0,i})) in [0, 1]`. Dividing by `N` (rather than `sum_i r_{0,i}`)
-                      eliminates `0/0` division when `sum_i r_{0,i} -> 0`, preserves true expected complete-data
-                      log-likelihood scaling, and prevents amplifying rare outlier gradients by `1 / U_0`.
+    - `L_base`      : Full-population filtered base NLL `(1 / N) * sum_{i=1}^N [-log P_0(o_i | q_i, E_i)]`
+                      weighted by `gamma` (`base_weight = 0.5`). Eliminates expert starvation when historical
+                      facets dominate repeat events (`U_0 = (1 / N) * sum_i r_{0,i} << 1`), ensuring `entity_table`,
+                      `EvolutionModule`, and `ConvTransE` (`eta_0(q)`) receive structural supervision from 100%
+                      of observed graph edges while `L_post` retains exact responsibility-weighted routing.
+                      Also tracks `base_utilization` `U_0` and responsibility-weighted diagnostic `base_resp_nll`
+                      in `float64` log-space with `0/0`-free `1 / N` normalization.
     - `L_rel`       : Filtered relation prediction NLL (`ConvTransR`), weighted by `lambda_r` (`rel_weight = 0.2`).
     - `L_temp`      : Scale-invariant relative lag KL (`dynamics_loss = D_KL(p_hat_r || K_r) >= 0`) + empirical
                       answer-lag forward KL (`evidence_kernel_loss >= 0`), weighted by `beta` (`temporal_weight = 0.1`).
@@ -295,6 +296,7 @@ class TKGLossComposer(nn.Module):
 
         use_pair_fast = torch.is_tensor(pair_scores) and torch.is_tensor(q_to_pair)
         standalone_base_nll = None
+        resp_base_nll = None
 
         if use_pair_fast:
             if self.mask_true_answers:
@@ -320,17 +322,19 @@ class TKGLossComposer(nn.Module):
                     if self.mask_true_answers
                     else -log_p0_pair[q_to_pair, target_ent]
                 )
-                standalone_base_nll = per_q_base.detach().mean()
+                full_base_nll = per_q_base.mean()
+                standalone_base_nll = full_base_nll.detach()
+                log_p0_tgt = log_p0_pair[q_to_pair, target_ent]
+                log_ppost_tgt = pair_scores[q_to_pair, target_ent]
+                resp_nll_det, base_util = self._responsibility_weighted_base_nll(
+                    per_q_base.detach(), log_p0_tgt, log_ppost_tgt, comp_log_alpha=comp_log_alpha, mix_w=mix_w
+                )
+                resp_base_nll = resp_nll_det.detach()
                 if self.base_weight > 0.0:
-                    log_p0_tgt = log_p0_pair[q_to_pair, target_ent]
-                    log_ppost_tgt = pair_scores[q_to_pair, target_ent]
-                    base_nll, base_util = self._responsibility_weighted_base_nll(
-                        per_q_base, log_p0_tgt, log_ppost_tgt, comp_log_alpha=comp_log_alpha, mix_w=mix_w
-                    )
+                    base_nll = full_base_nll
                     ent_nll = post_nll + self.base_weight * base_nll
                 else:
                     base_nll = post_nll.detach() * 0.0
-                    base_util = post_nll.new_ones(())
                     ent_nll = post_nll
             else:
                 base_nll = post_nll.detach() * 0.0
@@ -378,20 +382,22 @@ class TKGLossComposer(nn.Module):
                     if self.mask_true_answers
                     else F.nll_loss(log_p0_all, target_ent, reduction="none")
                 )
-                standalone_base_nll = per_q_base.detach().mean()
+                full_base_nll = per_q_base.mean()
+                standalone_base_nll = full_base_nll.detach()
+                ar = torch.arange(target_ent.size(0), device=target_ent.device)
+                resp_nll_det, base_util = self._responsibility_weighted_base_nll(
+                    per_q_base.detach(),
+                    log_p0_all[ar, target_ent],
+                    log_ppost_all[ar, target_ent],
+                    comp_log_alpha=comp_log_alpha,
+                    mix_w=mix_w,
+                )
+                resp_base_nll = resp_nll_det.detach()
                 if self.base_weight > 0.0:
-                    ar = torch.arange(target_ent.size(0), device=target_ent.device)
-                    base_nll, base_util = self._responsibility_weighted_base_nll(
-                        per_q_base,
-                        log_p0_all[ar, target_ent],
-                        log_ppost_all[ar, target_ent],
-                        comp_log_alpha=comp_log_alpha,
-                        mix_w=mix_w,
-                    )
+                    base_nll = full_base_nll
                     ent_nll = post_nll + self.base_weight * base_nll
                 else:
                     base_nll = post_nll.detach() * 0.0
-                    base_util = post_nll.new_ones(())
                     ent_nll = post_nll
             else:
                 base_nll = post_nll.detach() * 0.0
@@ -406,6 +412,7 @@ class TKGLossComposer(nn.Module):
             "predictive": predictive_loss.detach(),
             "entity_nll": post_nll.detach(),
             "base_em_nll": base_nll.detach(),
+            "base_resp_nll": resp_base_nll if resp_base_nll is not None else base_nll.detach(),
             "standalone_base_nll": standalone_base_nll if standalone_base_nll is not None else post_nll.detach(),
             "base_utilization": base_util,
             "relation_nll": rel_nll.detach(),
