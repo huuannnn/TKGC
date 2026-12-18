@@ -381,15 +381,15 @@ class PredictionCaseAnalyzer:
 
 
 class RelationDynamicsVisualizer:
-    """Diagnostics and publication-ready plots for Global Relation Dynamics (RATK)."""
+    """Diagnostics and publication-ready plots for Global Relation Dynamics (`GlobalRelationDynamics`, K = 16)."""
 
     TOTAL_LINE_COLOR = "#E53935"
     SHADE_COLOR = "#FFE5E2"
     BAR_COLOR = "#7D8590"
     TEXT_COLOR = "#222222"
 
-    EXPERT_DISPLAY_NAMES = ("Recency", "Persistence", "Periodic", "Burst")
-    EXPERT_SHORT = ("R", "PS", "P", "B")
+    EXPERT_DISPLAY_NAMES = ("Short", "Long", "Periodic", "Burst")
+    EXPERT_SHORT = ("S", "L", "P", "B")
     EXPERT_COLORS = ("#1B9E77", "#7C5CFF", "#E66101", "#377EB8")
     EXPERT_STYLES = ("-.", "--", ":", (0, (3, 1, 1, 1)))
 
@@ -437,8 +437,28 @@ class RelationDynamicsVisualizer:
         return mask
 
     @classmethod
-    def _shade_contiguous_spans(cls, ax, x: np.ndarray, mask: np.ndarray, alpha: float = 0.55):
+    def _shade_contiguous_spans(
+        cls,
+        ax,
+        x: np.ndarray,
+        mask: np.ndarray,
+        alpha: float = 0.55,
+        shade_color: Optional[str] = None,
+    ):
         n = len(x)
+        if n == 0:
+            return
+        col = cls.SHADE_COLOR if shade_color is None else shade_color
+        # Compute exact midpoint boundaries so non-uniform or ascending lag axes shade cleanly
+        edges = np.empty(n + 1, dtype=np.float64)
+        if n == 1:
+            edges[0], edges[1] = float(x[0]) - 0.5, float(x[0]) + 0.5
+        else:
+            mids = 0.5 * (x[:-1] + x[1:])
+            edges[1:-1] = mids
+            edges[0] = float(x[0]) - 0.5 * float(x[1] - x[0])
+            edges[-1] = float(x[-1]) + 0.5 * float(x[-1] - x[-2])
+
         in_span = False
         start_idx = 0
         for i in range(n):
@@ -447,23 +467,11 @@ class RelationDynamicsVisualizer:
                 start_idx = i
             elif not mask[i] and in_span:
                 in_span = False
-                ax.axvspan(
-                    x[start_idx] - 0.5,
-                    x[i - 1] + 0.5,
-                    color=cls.SHADE_COLOR,
-                    alpha=alpha,
-                    linewidth=0,
-                    zorder=0,
-                )
+                lo, hi = min(edges[start_idx], edges[i]), max(edges[start_idx], edges[i])
+                ax.axvspan(lo, hi, color=col, alpha=alpha, linewidth=0, zorder=0)
         if in_span:
-            ax.axvspan(
-                x[start_idx] - 0.5,
-                x[n - 1] + 0.5,
-                color=cls.SHADE_COLOR,
-                alpha=alpha,
-                linewidth=0,
-                zorder=0,
-            )
+            lo, hi = min(edges[start_idx], edges[n]), max(edges[start_idx], edges[n])
+            ax.axvspan(lo, hi, color=col, alpha=alpha, linewidth=0, zorder=0)
 
     @torch.no_grad()
     def plot_profiles(
@@ -473,43 +481,188 @@ class RelationDynamicsVisualizer:
         ncols: int = 2,
         active_threshold: float = 0.05,
         mass_threshold: float = 0.80,
+        max_batches: Optional[int] = None,
+        theme: str = "light",
+        use_tex: bool = False,
+        dpi: int = 300,
         show_relation_name: bool = True,
         save_path: Optional[str] = None,
         show: bool = True,
     ) -> np.ndarray:
-        self.trainer.model.eval()
-        batch = next(iter(loader))
-        self.trainer._forward_batch(batch)
-        aux = getattr(self.trainer.model, "last_auxiliary", None)
-        if not isinstance(aux, dict) or "joint_expert_weights" not in aux:
-            raise RuntimeError("Model did not expose RATK `last_auxiliary['joint_expert_weights']`.")
+        """Plot lag-aligned temporal mixture kernels K_r(Delta | t) = sum_m pi_{r,m}(t) k_{r,m}(Delta | t).
 
-        joint = _to_numpy(aux["joint_expert_weights"])
-        num_rels, horizon, num_experts = joint.shape
+        Fix & Alignment Guarantees:
+        - **True Relative Lag Axis (`Delta >= 1`)**: Uses actual `kernel_delta = (t - t_tau) / time_interval`
+          ordered strictly by ascending relative lag `Delta` (`1 -> K`, so `Delta = 1` on the left is the most
+          recent snapshot `t - 1` and `Delta = K` on the right is the oldest snapshot `t - K`), eliminating the
+          inverted `0..15` array-slot labeling where `Short` decay appeared to spike at `15` and `Long` decay
+          appeared to slope upward!
+        - **Full-Split Corpus Evaluation**: Aggregates active-window posterior kernels, soft-count weights
+          `pi_r(t)`, and historical event counts across all batches in `loader` (saving/restoring `training`
+          states in `finally`) rather than taking an arbitrary `next(iter(loader))` single-batch anecdote.
+        """
+        if theme not in {"light", "dark"}:
+            raise ValueError(f"Unsupported theme={theme!r}; expected 'light' or 'dark'.")
+        is_dark = theme == "dark"
+        fig_bg = "#0E1117" if is_dark else "#FFFFFF"
+        fg = "#E6EDF3" if is_dark else self.TEXT_COLOR
+        muted_fg = "#8B949E" if is_dark else "#555555"
+        bar_col = "#6E7681" if is_dark else self.BAR_COLOR
+        shade_col = "#3B1D1D" if is_dark else self.SHADE_COLOR
 
-        if "history_counts" in aux:
-            history_counts = _to_numpy(aux["history_counts"])
-            if history_counts.shape == (num_rels, horizon):
-                history_counts = history_counts.T
-        else:
-            history_counts = np.zeros((horizon, num_rels), dtype=np.float64)
+        states = [(m, m.training) for m in self.trainer.model.modules()]
+        expected_batches: Optional[int] = None
+        try:
+            expected_batches = len(loader)
+        except TypeError:
+            expected_batches = None
 
-        active_weight = (
-            _to_numpy(aux["active_relation_weight"])
-            if "active_relation_weight" in aux
-            else (history_counts.sum(axis=0) > 0).astype(np.float64)
+        seen_batches = 0
+        eval_batches = 0
+        skipped_batches = 0
+        joint_sum: Optional[np.ndarray] = None
+        counts_sum: Optional[np.ndarray] = None
+        router_sum: Optional[np.ndarray] = None
+        delta_sum: Optional[np.ndarray] = None
+        active_cnt: Optional[np.ndarray] = None
+        target_horizon: Optional[int] = None
+        batches = loader if max_batches is None else islice(loader, max_batches)
+
+        try:
+            self.trainer.model.eval()
+            for batch in batches:
+                seen_batches += 1
+                (
+                    history_graphs,
+                    target_quads,
+                    _history_triples,
+                    history_times,
+                    target_time,
+                    global_history,
+                    global_history_times,
+                ) = self.trainer._prepare_batch(batch)
+
+                if getattr(self.trainer.model, "ratk", None) is not None:
+                    g_graphs = (
+                        list(global_history)[-self.trainer.model.max_global_len :]
+                        if global_history is not None
+                        else list(history_graphs)[-self.trainer.model.L :]
+                    )
+                    g_times = (
+                        list(global_history_times)[-self.trainer.model.max_global_len :]
+                        if global_history_times is not None
+                        else (list(history_times)[-self.trainer.model.L :] if history_times is not None else None)
+                    )
+                    raw_rel = self.trainer.model.relation_embedding()
+                    init_rel = raw_rel * torch.rsqrt(raw_rel.square().mean(dim=-1, keepdim=True) + 1e-6)
+                    _rel_raw, aux = self.trainer.model.ratk(init_rel, g_graphs, g_times, target_time)
+                else:
+                    self.trainer.model(
+                        history_graphs=history_graphs,
+                        target_quads=target_quads,
+                        history_times=history_times,
+                        target_time=target_time,
+                        global_history=global_history,
+                        global_history_times=global_history_times,
+                        _return_pair_only=True,
+                    )
+                    aux = getattr(self.trainer.model, "last_auxiliary", None)
+
+                if not isinstance(aux, dict) or "joint_expert_weights" not in aux:
+                    raise RuntimeError("Model did not expose `GlobalRelationDynamics` `joint_expert_weights`.")
+
+                joint_b = _to_numpy(aux["joint_expert_weights"]).astype(np.float64)
+                n_r, h_b, n_e = joint_b.shape
+                if h_b == 0:
+                    skipped_batches += 1
+                    continue
+                if target_horizon is None:
+                    target_horizon = h_b
+                elif h_b != target_horizon:
+                    # Guard partial warmup windows cleanly so lag positions never mix incompatible lengths
+                    skipped_batches += 1
+                    continue
+
+                if "history_counts" in aux:
+                    hc_b = _to_numpy(aux["history_counts"]).astype(np.float64)
+                    if hc_b.shape == (n_r, h_b):
+                        hc_b = hc_b.T
+                else:
+                    hc_b = np.zeros((h_b, n_r), dtype=np.float64)
+
+                if "kernel_delta" in aux:
+                    delta_b = _to_numpy(aux["kernel_delta"]).astype(np.float64).reshape(-1)
+                    if delta_b.size != h_b:
+                        delta_b = np.arange(h_b, 0, -1, dtype=np.float64)
+                else:
+                    delta_b = np.arange(h_b, 0, -1, dtype=np.float64)
+
+                # Order strictly by ascending relative lag Delta (smallest lag = most recent on the left!)
+                lag_ord = np.argsort(delta_b)
+                delta_asc = delta_b[lag_ord]
+                joint_asc = joint_b[:, lag_ord, :]
+                hc_asc = hc_b[lag_ord, :]
+
+                act_b = (
+                    (_to_numpy(aux["active_relation_mask"]) > 0)
+                    if "active_relation_mask" in aux
+                    else (hc_asc.sum(axis=0) > 0)
+                )
+                act_f = act_b.astype(np.float64)
+                router_b = (
+                    _to_numpy(aux["router_probs"]).astype(np.float64)
+                    if "router_probs" in aux
+                    else joint_asc.sum(axis=1)
+                )
+
+                if joint_sum is None:
+                    joint_sum = np.zeros((n_r, h_b, n_e), dtype=np.float64)
+                    counts_sum = np.zeros((h_b, n_r), dtype=np.float64)
+                    router_sum = np.zeros((n_r, n_e), dtype=np.float64)
+                    delta_sum = np.zeros(h_b, dtype=np.float64)
+                    active_cnt = np.zeros(n_r, dtype=np.float64)
+
+                joint_sum += joint_asc * act_f[:, None, None]
+                counts_sum += hc_asc * act_f[None, :]
+                router_sum += router_b * act_f[:, None]
+                delta_sum += delta_asc
+                active_cnt += act_f
+                eval_batches += 1
+        finally:
+            for module, was_train in states:
+                module.training = was_train
+
+        if joint_sum is None or counts_sum is None or router_sum is None or delta_sum is None or active_cnt is None or eval_batches == 0:
+            raise RuntimeError("No valid non-empty history windows found in `loader` for `plot_profiles`.")
+
+        num_rels, horizon, num_experts = joint_sum.shape
+        denom_r = np.maximum(active_cnt, 1.0)
+        joint_mean = joint_sum / denom_r[:, None, None]
+        joint_norm = np.divide(
+            joint_mean,
+            np.clip(joint_mean.sum(axis=(1, 2), keepdims=True), 1e-12, None),
         )
-
-        joint_norm = joint / np.clip(joint.sum(axis=(1, 2), keepdims=True), 1e-12, None)
         final_time_weights = joint_norm.sum(axis=-1)
-        router_probs = (
-            _to_numpy(aux["router_probs"])
-            if "router_probs" in aux
-            else joint_norm.sum(axis=1)
+        router_probs = router_sum / denom_r[:, None]
+        history_counts = counts_sum / denom_r[None, :]
+        x_lags = delta_sum / float(eval_batches)
+        active_fraction = active_cnt / float(eval_batches)
+
+        is_full_split = (
+            max_batches is None
+            and skipped_batches == 0
+            and (expected_batches is None or eval_batches == expected_batches)
+        )
+        scope_tag = (
+            f"Full Split ({eval_batches} snapshots)"
+            if is_full_split
+            else f"Partial Evaluation ({eval_batches}/{expected_batches or seen_batches} snapshots, skipped={skipped_batches})"
         )
 
         names = self._relation_names(num_rels)
-        active_idx = np.where(active_weight > active_threshold)[0]
+        active_idx = np.where((active_cnt > 0) & (active_fraction >= active_threshold))[0]
+        if len(active_idx) == 0:
+            active_idx = np.where(active_cnt > 0)[0]
         if len(active_idx) == 0:
             active_idx = np.arange(num_rels)
 
@@ -519,122 +672,164 @@ class RelationDynamicsVisualizer:
 
         n = len(selected_idx)
         nrows = int(np.ceil(n / ncols))
-        x = np.arange(horizon)
-        xticks = (
-            np.array([0, 2, 5, 7, 10, 12, 15])
-            if horizon == 16
-            else np.unique(np.linspace(0, horizon - 1, min(horizon, 7), dtype=int))
-        )
+        is_int_lags = np.allclose(x_lags, np.round(x_lags), atol=1e-3)
+        x = np.round(x_lags).astype(int) if is_int_lags else x_lags
+        if is_int_lags and horizon == 16 and int(x[0]) == 1 and int(x[-1]) == 16:
+            xticks = np.array([1, 3, 6, 8, 11, 13, 16])
+        else:
+            tick_pos = np.unique(np.linspace(0, horizon - 1, min(horizon, 7), dtype=int))
+            xticks = x[tick_pos]
 
-        header_inches = 1.25 if ncols == 1 else 1.05
-        fig = plt.figure(figsize=(6.8 * ncols, 4.3 * nrows + header_inches))
-        legend_handles = [
-            Line2D([], [], color=self.TOTAL_LINE_COLOR, linewidth=2, marker="o", label="Combined profile"),
-            *(
-                Line2D([], [], color=color, linestyle=style, linewidth=1.35, label=name)
-                for name, color, style in zip(
-                    self.EXPERT_DISPLAY_NAMES, self.EXPERT_COLORS, self.EXPERT_STYLES
-                )
-            ),
-        ]
-        fig.legend(
-            handles=legend_handles,
-            loc="upper center",
-            bbox_to_anchor=(0.5, 1),
-            ncols=3 if ncols == 1 else len(legend_handles),
-            frameon=False,
-        )
-        outer_grid = GridSpec(
-            nrows,
-            ncols,
-            figure=fig,
-            top=1 - header_inches / fig.get_figheight(),
-            wspace=0.24,
-            hspace=0.34,
-        )
+        bar_width = 0.66 * (float(np.min(np.diff(x))) if horizon > 1 else 1.0)
+        x_pad = 0.60 * (float(np.median(np.diff(x))) if horizon > 1 else 1.0)
 
-        for i, r in enumerate(selected_idx):
-            inner_grid = GridSpecFromSubplotSpec(
-                2,
-                1,
-                subplot_spec=outer_grid[i // ncols, i % ncols],
-                height_ratios=[1.85, 1.0],
-                hspace=0.14,
+        with scienceplots_style_context(theme=theme, use_tex=use_tex):
+            header_inches = 1.65 if ncols == 1 else 1.50
+            fig_h = 4.40 * nrows + header_inches
+            fig = plt.figure(figsize=(6.9 * ncols, fig_h), facecolor=fig_bg)
+            legend_handles = [
+                Line2D(
+                    [], [], color=self.TOTAL_LINE_COLOR, linewidth=2.0, marker="o",
+                    label=r"Mixture kernel $K_r(\Delta \mid t)$",
+                ),
+                *(
+                    Line2D(
+                        [], [], color=color, linestyle=style, linewidth=1.35,
+                        label=rf"{name} ($\pi_{{r,{short}}} k_{{r,{short}}}$)",
+                    )
+                    for name, short, color, style in zip(
+                        self.EXPERT_DISPLAY_NAMES[:num_experts],
+                        self.EXPERT_SHORT[:num_experts],
+                        self.EXPERT_COLORS[:num_experts],
+                        self.EXPERT_STYLES[:num_experts],
+                    )
+                ),
+            ]
+            fig.suptitle(
+                f"Global Relation Dynamics — Posterior Lag Kernels ({scope_tag})",
+                y=1.0 - 0.18 / fig_h,
+                fontsize=10.8,
+                fontweight="bold",
+                color=fg,
             )
-            ax_top = fig.add_subplot(inner_grid[0])
-            ax_bot = fig.add_subplot(inner_grid[1], sharex=ax_top)
+            fig.legend(
+                handles=legend_handles,
+                loc="upper center",
+                bbox_to_anchor=(0.5, 1.0 - 0.52 / fig_h),
+                ncols=3 if ncols == 1 else len(legend_handles),
+                frameon=False,
+                fontsize=8.8,
+            )
+            outer_grid = GridSpec(
+                nrows,
+                ncols,
+                figure=fig,
+                top=1.0 - header_inches / fig_h,
+                wspace=0.25,
+                hspace=0.38,
+            )
 
-            y_total = final_time_weights[r]
-            y_experts = joint_norm[r]
-            counts_r = history_counts[:, r]
+            for i, r in enumerate(selected_idx):
+                inner_grid = GridSpecFromSubplotSpec(
+                    2,
+                    1,
+                    subplot_spec=outer_grid[i // ncols, i % ncols],
+                    height_ratios=[1.85, 1.0],
+                    hspace=0.14,
+                )
+                ax_top = fig.add_subplot(inner_grid[0])
+                ax_bot = fig.add_subplot(inner_grid[1], sharex=ax_top)
+                ax_top.set_facecolor(fig_bg)
+                ax_bot.set_facecolor(fig_bg)
 
-            mask_high = self._top_mass_mask(y_total, mass_threshold=mass_threshold)
-            self._shade_contiguous_spans(ax_top, x, mask_high)
+                y_total = final_time_weights[r]
+                y_experts = joint_norm[r]
+                counts_r = history_counts[:, r]
 
-            for e in range(num_experts):
-                if y_experts[:, e].max() > 1e-4:
-                    ax_top.plot(
-                        x,
-                        y_experts[:, e],
-                        linestyle=self.EXPERT_STYLES[e],
-                        color=self.EXPERT_COLORS[e],
-                        linewidth=1.35,
-                        alpha=0.95,
-                        zorder=3,
+                mask_high = self._top_mass_mask(y_total, mass_threshold=mass_threshold)
+                self._shade_contiguous_spans(ax_top, x, mask_high, alpha=0.45 if is_dark else 0.55, shade_color=shade_col)
+
+                for e in range(num_experts):
+                    if y_experts[:, e].max() > 1e-4:
+                        ax_top.plot(
+                            x,
+                            y_experts[:, e],
+                            linestyle=self.EXPERT_STYLES[e],
+                            color=self.EXPERT_COLORS[e],
+                            linewidth=1.35,
+                            alpha=0.95,
+                            zorder=3,
+                        )
+
+                ax_top.plot(
+                    x,
+                    y_total,
+                    color=self.TOTAL_LINE_COLOR,
+                    linewidth=2.0,
+                    marker="o",
+                    markersize=4.0,
+                    zorder=5,
+                )
+                if show_relation_name:
+                    ax_top.set_title(
+                        self._clean_relation_name(names[r]),
+                        fontsize=11.0,
+                        fontweight="bold",
+                        color=fg,
+                        pad=22,
                     )
 
-            ax_top.plot(
-                x,
-                y_total,
-                color=self.TOTAL_LINE_COLOR,
-                linewidth=2.0,
-                marker="o",
-                markersize=4.2,
-                zorder=5,
-            )
-            if show_relation_name:
-                ax_top.set_title(names[r], fontsize=12.5, fontweight="bold", color=self.TEXT_COLOR, pad=24)
+                probs = router_probs[r]
+                max_prob = probs.max()
+                for e, (short_lbl, color) in enumerate(zip(self.EXPERT_SHORT[:num_experts], self.EXPERT_COLORS[:num_experts])):
+                    ax_top.annotate(
+                        rf"$\pi_{{{short_lbl}}}={probs[e]:.2f}$",
+                        xy=((e + 0.5) / num_experts, 1.0),
+                        xycoords="axes fraction",
+                        xytext=(0, 5),
+                        textcoords="offset points",
+                        ha="center",
+                        va="bottom",
+                        fontsize=8.6,
+                        color=color,
+                        fontweight="bold" if probs[e] == max_prob else "normal",
+                    )
 
-            probs = router_probs[r]
-            max_prob = probs.max()
-            for e, (short_lbl, color) in enumerate(zip(self.EXPERT_SHORT, self.EXPERT_COLORS)):
-                ax_top.annotate(
-                    f"{short_lbl}={probs[e]:.2f}",
-                    xy=((e + 0.5) / num_experts, 1),
-                    xycoords="axes fraction",
-                    xytext=(0, 6),
-                    textcoords="offset points",
-                    ha="center",
-                    va="bottom",
-                    color=color,
-                    fontweight="bold" if probs[e] == max_prob else "normal",
+                ax_top.set_ylabel(r"Kernel mass $K_r(\Delta \mid t)$", fontsize=8.8, color=fg)
+                ax_top.set_ylim(bottom=0.0, top=max(float(y_total.max()) * 1.12, 0.02))
+                ax_top.spines["top"].set_visible(False)
+                ax_top.spines["right"].set_visible(False)
+                ax_top.tick_params(
+                    which="both", top=False, right=False, labelbottom=False, labelsize=8.0, colors=fg
                 )
+                ax_top.grid(True, linewidth=0.45, alpha=0.22)
 
-            ax_top.set_ylabel("Router-weighted profile")
-            ax_top.set_ylim(bottom=0.0, top=max(y_total.max() * 1.10, 0.02))
-            ax_top.spines["top"].set_visible(False)
-            ax_top.spines["right"].set_visible(False)
-            ax_top.tick_params(labelbottom=False)
-            ax_top.grid(True, linewidth=0.45, alpha=0.22)
+                ax_bot.bar(x, counts_r, width=bar_width, color=bar_col, edgecolor="none", zorder=3)
+                ax_bot.set_ylabel("Mean event count", fontsize=8.6, color=fg)
+                ax_bot.set_xlabel(
+                    r"Relative historical lag $\Delta = (t - t_\tau) / \Delta t$ ($1 =$ most recent)",
+                    fontsize=8.4,
+                    color=muted_fg,
+                )
+                ax_bot.yaxis.set_major_locator(MaxNLocator(nbins=3))
+                ax_bot.set_ylim(bottom=0.0, top=max(float(counts_r.max()) * 1.15, 1.0))
+                ax_bot.set_xticks(xticks)
+                ax_bot.set_xlim(float(x[0]) - x_pad, float(x[-1]) + x_pad)
+                ax_bot.tick_params(which="both", top=False, right=False, labelsize=8.0, colors=fg)
+                ax_bot.spines["top"].set_visible(False)
+                ax_bot.spines["right"].set_visible(False)
+                ax_bot.grid(True, linewidth=0.45, alpha=0.22)
 
-            ax_bot.bar(x, counts_r, width=0.66, color=self.BAR_COLOR, edgecolor="none", zorder=3)
-            ax_bot.set_ylabel("Actual fact count")
-            ax_bot.set_xlabel("Elapsed history time (time_interval units)")
-            ax_bot.yaxis.set_major_locator(MaxNLocator(integer=True, nbins=3))
-            ax_bot.set_ylim(bottom=0.0, top=max(counts_r.max() * 1.12, 1.0))
-            ax_bot.set_xticks(xticks)
-            ax_bot.set_xlim(-0.8, horizon - 0.2)
-            ax_bot.spines["top"].set_visible(False)
-            ax_bot.spines["right"].set_visible(False)
-            ax_bot.grid(True, linewidth=0.45, alpha=0.22)
-
-        if save_path is not None:
-            Path(save_path).parent.mkdir(parents=True, exist_ok=True)
-            fig.savefig(save_path, dpi=300, bbox_inches="tight", pad_inches=0.08)
-        if show:
-            plt.show()
-        else:
-            plt.close(fig)
+            if save_path is not None:
+                out_p = Path(save_path)
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                fig.savefig(str(out_p), dpi=int(dpi), bbox_inches="tight", pad_inches=0.08, facecolor=fig_bg)
+                if out_p.suffix.lower() != ".pdf":
+                    fig.savefig(str(out_p.with_suffix(".pdf")), bbox_inches="tight", pad_inches=0.08, facecolor=fig_bg)
+            if show:
+                plt.show()
+            else:
+                plt.close(fig)
         return selected_idx
 
     @torch.no_grad()
@@ -830,7 +1025,7 @@ class RelationDynamicsVisualizer:
                 cbar = fig.colorbar(image, ax=ax, shrink=0.88, pad=0.025)
                 cbar.set_label(color_label, fontsize=7.8, color=fg)
                 cbar.ax.tick_params(labelsize=6.8, colors=fg)
-                ax.set_xlabel("Canonical Bayesian temporal process", fontsize=8.0)
+                ax.set_xlabel("Structurally constrained temporal process", fontsize=8.0)
                 ax.set_ylabel("Relation", fontsize=8.0)
                 for sp in ax.spines.values():
                     sp.set_visible(False)
