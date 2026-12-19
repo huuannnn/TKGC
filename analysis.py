@@ -554,7 +554,9 @@ class RelationDynamicsVisualizer:
                         else (list(history_times)[-self.trainer.model.L :] if history_times is not None else None)
                     )
                     raw_rel = self.trainer.model.relation_embedding()
-                    init_rel = raw_rel * torch.rsqrt(raw_rel.square().mean(dim=-1, keepdim=True) + 1e-6)
+                    init_rel = raw_rel * torch.rsqrt(
+                        raw_rel.square().mean(dim=-1, keepdim=True).clamp_min(1e-12)
+                    )
                     _rel_raw, aux = self.trainer.model.ratk(init_rel, g_graphs, g_times, target_time)
                 else:
                     self.trainer.model(
@@ -867,7 +869,9 @@ class RelationDynamicsVisualizer:
                         else (list(history_times)[-self.trainer.model.L :] if history_times is not None else None)
                     )
                     raw_rel = self.trainer.model.relation_embedding()
-                    init_rel = raw_rel * torch.rsqrt(raw_rel.square().mean(dim=-1, keepdim=True) + 1e-6)
+                    init_rel = raw_rel * torch.rsqrt(
+                        raw_rel.square().mean(dim=-1, keepdim=True).clamp_min(1e-12)
+                    )
                     _rel_raw, aux = self.trainer.model.ratk(init_rel, g_graphs, g_times, target_time)
                 else:
                     self.trainer.model(
@@ -1461,6 +1465,10 @@ def plot_spherical_mechanism_diagnostics(
     max_abs_lat_post_deg = 0.0
     within_tol_post_count = 0
     max_pole_norm_sd_err = 0.0
+    pt_valid_msg_instances = 0
+    pt_within_tol_dst_count = 0
+    max_pt_dst_abs_cos = 0.0
+    max_pt_isometry_rel_err = 0.0
 
     abs_cos_pre_samples: list[np.ndarray] = []
     abs_cos_post_samples: list[np.ndarray] = []
@@ -1476,6 +1484,7 @@ def plot_spherical_mechanism_diagnostics(
             nonlocal sum_abs_cos_pre, sum_abs_cos_post, max_abs_cos_pre, max_abs_cos_post
             nonlocal sum_lat_pre_deg, sum_lat_post_deg, sum_sq_lat_pre_deg, sum_sq_lat_post_deg
             nonlocal max_abs_lat_pre_deg, max_abs_lat_post_deg, within_tol_post_count, max_pole_norm_sd_err
+            nonlocal pt_valid_msg_instances, pt_within_tol_dst_count, max_pt_dst_abs_cos, max_pt_isometry_rel_err
 
             tr = getattr(mod, "last_transport_trace", None)
             if tr is None:
@@ -1537,6 +1546,24 @@ def plot_spherical_mechanism_diagnostics(
             hist_lat_pre_counts[:] += c_pre
             hist_lat_post_counts[:] += c_post
 
+            if "msg_parallel_transported" in tr and "x_dst" in tr:
+                m_pt = tr["msg_parallel_transported"].detach().float()[valid_all]
+                x_d = tr["x_dst"].detach().float()[valid_all]
+                norm_pt = m_pt.norm(dim=-1)
+                norm_xd = x_d.norm(dim=-1)
+                norm_eq = norm_post[valid_all]
+                valid_pt = (norm_pt > norm_eps) & (norm_xd > norm_eps)
+                if bool(valid_pt.any().item()):
+                    cos_dst = (
+                        (m_pt[valid_pt] * x_d[valid_pt]).sum(dim=-1)
+                        / (norm_pt[valid_pt] * norm_xd[valid_pt])
+                    ).abs()
+                    iso_err = ((norm_pt[valid_pt] - norm_eq[valid_pt]).abs() / norm_eq[valid_pt])
+                    pt_valid_msg_instances += int(valid_pt.sum().item())
+                    pt_within_tol_dst_count += int((cos_dst <= orthogonality_tol).sum().item())
+                    max_pt_dst_abs_cos = max(max_pt_dst_abs_cos, float(cos_dst.max().item()))
+                    max_pt_isometry_rel_err = max(max_pt_isometry_rel_err, float(iso_err.max().item()))
+
             if len(abs_cos_pre_samples) < 512:
                 if n_v <= 256:
                     abs_cos_pre_samples.append(az_pre)
@@ -1569,6 +1596,9 @@ def plot_spherical_mechanism_diagnostics(
     ang_impostor_all_list: list[np.ndarray] = []
     half_peak_base_all_list: list[np.ndarray] = []
     beta_q_all_list: list[np.ndarray] = []
+    tilted_tv_emp_list: list[np.ndarray] = []
+    tilted_tv_bound_list: list[np.ndarray] = []
+    pre_tilt_eps_list: list[np.ndarray] = []
 
     target_norm_med_dist_list: list[np.ndarray] = []
     impostor_norm_med_dist_list: list[np.ndarray] = []
@@ -1735,6 +1765,108 @@ def plot_spherical_mechanism_diagnostics(
             beta_q_all_list.append(beta_0_q)
             hw_base_deg, _ = compute_vmf_half_peak_angle_deg(beta_0_q)
             half_peak_base_all_list.append(hw_base_deg)
+
+            # Empirical verification of conditional post-tilt TV bound:
+            #   ||P_{q, r^*} - P_tilde_{q, r^*}||_TV <= (eps_tilde_{r^*} * exp(2 * beta_q)) / ((1 - eps_tilde_{r^*}) + eps_tilde_{r^*} * exp(2 * beta_q))
+            ind_comp = getattr(model, "inductive_composer", None)
+            if ind_comp is not None and "evidence_log_kernel" in aux:
+                g_snaps = (
+                    list(global_history)[-ind_comp.max_history_len :]
+                    if global_history is not None
+                    else list(history_graphs)[-model.L :]
+                )
+                ev_log_k = aux["evidence_log_kernel"]
+                if len(g_snaps) > 0 and ev_log_k.size(1) > 0:
+                    w_topo_tv = ind_comp.graph_index.get_window(
+                        g_snaps,
+                        num_entities,
+                        int(model.num_rels),
+                        int(ev_log_k.size(1)),
+                        int(ind_comp.max_history_len),
+                        ent_state.device,
+                        ent_state.dtype,
+                        kernel=ev_log_k.detach().exp().to(ent_state.dtype),
+                        mass_eps=ind_comp.kernel_mass_eps,
+                        max_basis_per_rel=ind_comp.max_basis_per_rel,
+                        use_role=ind_comp.use_role_prototype,
+                        use_basis=(ind_comp.use_peer_prototype and ind_comp.use_memory_facets),
+                        use_local=(
+                            ind_comp.use_context_prototype
+                            or ind_comp.use_peer_prototype
+                            or ind_comp.use_memory_facets
+                        ),
+                    )
+                    r_topo_tv = w_topo_tv.get("role_topo") if w_topo_tv is not None else None
+                    if r_topo_tv is not None and int(r_topo_tv["n_u"]) > 0:
+                        pair_q_tv = aux.get("_qual_pair_queries")
+                        if pair_q_tv is not None and pair_q_tv.size(0) == eta_0_pairs.size(0):
+                            avail_r_tv = r_topo_tv["avail_rel_mask"]
+                            pair_rels_tv = pair_q_tv[:, 1]
+                            act_pr_tv = avail_r_tv[pair_rels_tv]
+                            if bool(act_pr_tv.any().item()):
+                                n_u_tv = int(r_topo_tv["n_u"])
+                                u_rel_tv = r_topo_tv["u_rel"]
+                                u_dst_tv = r_topo_tv["u_dst"]
+                                rd_mass_tv = r_topo_tv["rd_mass"].double()
+                                rel_tot_tv = r_topo_tv["rel_total_mass"].double()
+                                p_full_u = rd_mass_tv / rel_tot_tv[u_rel_tv].clamp_min(1e-30)
+                                keep_u_mask = torch.zeros(n_u_tv, device=ent_state.device, dtype=torch.bool)
+                                keep_u_mask[r_topo_tv["top_idx"]] = True
+
+                                act_p_ids = torch.nonzero(act_pr_tv, as_tuple=False).squeeze(-1)
+                                ent_f64 = ent_state.detach().double()
+                                eta_p_f64 = eta_0_pairs.double()
+                                beta_p_f64 = eta_p_f64.norm(dim=-1)
+                                pair_tv_emp = torch.full(
+                                    (pair_q_tv.size(0),), float("nan"), device=ent_state.device, dtype=torch.float64
+                                )
+                                pair_tv_bnd = torch.full_like(pair_tv_emp, float("nan"))
+                                pair_eps_pre = torch.full_like(pair_tv_emp, float("nan"))
+
+                                for pid_t in act_p_ids.tolist():
+                                    rid_t = int(pair_rels_tv[pid_t].item())
+                                    m_ru = u_rel_tv == rid_t
+                                    if not bool(m_ru.any().item()):
+                                        continue
+                                    pf_r = p_full_u[m_ru]
+                                    kp_r = keep_u_mask[m_ru]
+                                    dst_r_u = u_dst_tv[m_ru]
+                                    kept_mass_r = float(pf_r[kp_r].sum().item())
+                                    eps_r = max(0.0, min(1.0 - kept_mass_r, 1.0))
+
+                                    dots_r = (ent_f64[dst_r_u] @ eta_p_f64[pid_t]) * inv_sqrt_d
+                                    m_shift = dots_r.max()
+                                    w_tilt = (dots_r - m_shift).exp()
+                                    unnorm_full = pf_r * w_tilt
+                                    z_full_r = float(unnorm_full.sum().item())
+                                    z_keep_r = float(unnorm_full[kp_r].sum().item())
+                                    # Exact algebraic identity for conditional truncation + exponential tilting:
+                                    #   ||P_{q,r} - P_tilde_{q,r}||_TV = 1 - (Z_keep / Z_full) = Z_tail / Z_full
+                                    tv_actual = (
+                                        max(0.0, min(1.0 - (z_keep_r / z_full_r), 1.0))
+                                        if z_full_r > 0.0
+                                        else 0.0
+                                    )
+                                    beta_val = float(beta_p_f64[pid_t].item())
+                                    if eps_r <= 0.0:
+                                        tv_ub = 0.0
+                                    elif 2.0 * beta_val > 80.0:
+                                        tv_ub = 1.0
+                                    else:
+                                        e2b = math.exp(2.0 * beta_val)
+                                        tv_ub = (eps_r * e2b) / ((1.0 - eps_r) + eps_r * e2b)
+                                    pair_tv_emp[pid_t] = tv_actual
+                                    pair_tv_bnd[pid_t] = tv_ub
+                                    pair_eps_pre[pid_t] = eps_r
+
+                                q_tv_emp = pair_tv_emp[q2p].cpu().numpy()
+                                q_tv_bnd = pair_tv_bnd[q2p].cpu().numpy()
+                                q_eps_pre = pair_eps_pre[q2p].cpu().numpy()
+                                fin_tv = np.isfinite(q_tv_emp) & np.isfinite(q_tv_bnd)
+                                if np.any(fin_tv):
+                                    tilted_tv_emp_list.append(q_tv_emp[fin_tv])
+                                    tilted_tv_bound_list.append(q_tv_bnd[fin_tv])
+                                    pre_tilt_eps_list.append(q_eps_pre[fin_tv])
 
             valid_eta0 = eta_0_norm > norm_eps
             mu_0_unit = F.normalize(eta_0_q, dim=-1)
@@ -1969,6 +2101,16 @@ def plot_spherical_mechanism_diagnostics(
     top_kap_u_arr = safe_concat_float(top_facet_kap_unit_samples)
     tail_kap_u_arr = safe_concat_float(tail_facet_kap_unit_samples)
     beta_q_all = safe_concat_float(beta_q_all_list)
+    tilted_tv_emp_arr = safe_concat_float(tilted_tv_emp_list)
+    tilted_tv_bound_arr = safe_concat_float(tilted_tv_bound_list)
+    pre_tilt_eps_arr = safe_concat_float(pre_tilt_eps_list)
+    if tilted_tv_emp_arr.size > 0 and tilted_tv_emp_arr.size == tilted_tv_bound_arr.size:
+        tilted_tv_excess = tilted_tv_emp_arr - tilted_tv_bound_arr
+        tilted_tv_bound_verified = bool(np.all(tilted_tv_excess <= 1e-9))
+        tilted_tv_slack_arr = tilted_tv_bound_arr - tilted_tv_emp_arr
+    else:
+        tilted_tv_bound_verified = True
+        tilted_tv_slack_arr = np.empty(0, dtype=np.float64)
     regimes_arr = np.asarray(regimes_all_list)
 
     is_partial = (max_batches is not None) or (
@@ -2750,6 +2892,14 @@ def plot_spherical_mechanism_diagnostics(
         "max_abs_lat_post_deg": max_abs_lat_post_deg,
         "pct_post_within_orthogonality_tol": pct_within_tol_post,
         "max_pole_norm_sd_err": max_pole_norm_sd_err,
+        "num_parallel_transport_verified_instances": pt_valid_msg_instances,
+        "max_parallel_transport_dst_abs_cos": max_pt_dst_abs_cos,
+        "max_parallel_transport_isometry_rel_err": max_pt_isometry_rel_err,
+        "pct_parallel_transport_dst_within_orthogonality_tol": (
+            100.0 * float(pt_within_tol_dst_count) / float(pt_valid_msg_instances)
+            if pt_valid_msg_instances > 0
+            else float("nan")
+        ),
         "num_facet_active_queries": num_facet_active,
         "num_facet_inactive_queries": num_facet_inactive,
         "facet_coverage": facet_coverage,
@@ -2764,6 +2914,14 @@ def plot_spherical_mechanism_diagnostics(
         "median_nearest_facet_angle_non_copy_active_deg": float(np.median(ang_nearest_non_copy_active)) if ang_nearest_non_copy_active.size > 0 else float("nan"),
         "base_half_peak_angle_summary_deg": safe_quantile_summary(hw_base_all),
         "beta_q_summary": safe_quantile_summary(beta_q_all),
+        "tilted_basis_tv_verification": {
+            "num_active_avail_rel_queries": int(tilted_tv_emp_arr.size),
+            "bound_satisfied_all": tilted_tv_bound_verified,
+            "pre_tilt_tail_mass_summary": safe_quantile_summary(pre_tilt_eps_arr),
+            "empirical_tilted_tv_summary": safe_quantile_summary(tilted_tv_emp_arr),
+            "theoretical_tilted_tv_bound_summary": safe_quantile_summary(tilted_tv_bound_arr),
+            "bound_minus_empirical_slack_summary": safe_quantile_summary(tilted_tv_slack_arr),
+        },
         "nearest_facet_half_peak_angle_summary_deg": safe_quantile_summary(hw_nearest_active),
         "mean_prior_facet_weight_active": mean_prior_facet_mass_active,
         "mean_prior_facet_weight_all": mean_prior_facet_mass_all,
@@ -2811,12 +2969,21 @@ def plot_spherical_mechanism_diagnostics(
 
 def format_spherical_diagnostics_table(report: dict[str, Any]) -> str:
     """Format historical regime diagnostics from `plot_spherical_mechanism_diagnostics` as a readable table."""
+    tv_info = report.get("tilted_basis_tv_verification", {})
+    tv_emp_med = tv_info.get("empirical_tilted_tv_summary", {}).get("median", float("nan"))
+    tv_bnd_med = tv_info.get("theoretical_tilted_tv_bound_summary", {}).get("median", float("nan"))
+    tv_line = (
+        f" | Tilted basis TV (med emp={tv_emp_med:.4f} <= bound={tv_bnd_med:.4f}, "
+        f"verified={tv_info.get('bound_satisfied_all', True)})"
+        if math.isfinite(tv_emp_med) and math.isfinite(tv_bnd_med)
+        else ""
+    )
     lines = [
         f"Coverage: {report['num_evaluated_queries']:,} queries "
         f"({100.0 * report['evaluation_coverage']:.1f}% of expected, full_split={report['full_test_split_verified']}) | "
         f"Temporal causality violations: {report['temporal_causality_violations']}",
         f"Posterior component log-score max recon error: {report['posterior_component_recon_max_err']:.2e} "
-        f"(verified={report['posterior_responsibility_exact_verified']})",
+        f"(verified={report['posterior_responsibility_exact_verified']}){tv_line}",
         "-" * 116,
         f"{'Regime':<20} | {'Count':>7} | {'Base MRR':>8} | {'Post MRR (±SE)':>16} | "
         f"{'CandRec':>7} | {'Cov':>6} | {'Resp(act)':>9} | {'Base° -> Top-α° / Oracle°':>25}",
@@ -2859,10 +3026,11 @@ def plot_regime_and_gate_diagnostics(
       - `(a)` Stratified MRR across Causal Regimes (`Raw-norm counterfactual` vs. `Spherical Base P_0` vs.
               `RELATE vMF P_post` with ±1 SE error bars, sample shares, and Macro-MRR).
       - `(b)` Empirical Bayes Gate Routing (`alpha(z | q)`) vs. Target Posterior Responsibility (`gamma_vMF(o*)`)
-              across historical regimes (`Base P_0`, `Same-Rel`, `Cross-Rel`, `Query-Aligned Basis`, `Range Prior`).
-      - `(c)` Spherical Resultant Tail Calibration (`R_bar = ||mu_j||_2 / sqrt(d)`): exact unit-sphere top facets
-              (`R_bar = 1`) vs. `(<= epsilon)`-mass residual tail facets (`R_bar in [0, 1)`), proving automatic
-              concentration damping `kappa_{q,j} = kappa_q * R_bar` without heuristic variance parameters.
+              across historical regimes (`Base P_0`, `Same-Rel`, `Cross-Rel`, `Peer Bridge`, `Range Prior`).
+      - `(c)` Spherical Resultant Tail Shrinkage (`R_bar = ||mu_j||_2 / sqrt(d)`): exact unit-sphere top facets
+              (`R_bar = 1`) vs. `(<= epsilon)`-mass residual tail facets (`R_bar in [0, 1)`), where directional
+              cancellation (`||sum_{u in F_tail} w_tilde_{q,u} kappa_q(u) e_hat_u||_2 <= max_u kappa_q(u) sqrt(d) R_bar`)
+              smoothly shrinks the conjugate tail natural parameter `eta_bar_{q,tail}` back toward `eta_0(q)` (`P_tail -> P_0`).
     """
     if theme not in {"light", "dark"}:
         raise ValueError(f"Unsupported theme={theme!r}; expected 'light' or 'dark'.")
@@ -3097,7 +3265,7 @@ def plot_regime_and_gate_diagnostics(
         ax_c.set_ylim(0.0, 1.05)
         ax_c.set_xlabel(r"Resultant length $\bar{R} = \|\bar{\mu}_j\|_2 / \sqrt{d}$")
         ax_c.set_ylabel("Empirical CDF")
-        ax_c.set_title(r"$\mathbf{(c)}$ $\bar{R}$-tail calibration", loc="left", fontsize=8.0, pad=4.0)
+        ax_c.set_title(r"$\mathbf{(c)}$ $\bar{R}$-tail shrinkage", loc="left", fontsize=8.0, pad=4.0)
         ax_c.set_title(f"tails={n_tail_tot:,}", loc="right", fontsize=6.1, style="italic", color=pal["muted"], pad=4.0)
         if has_any_rb:
             ax_c.legend(loc="upper left", fontsize=5.8)
@@ -3134,7 +3302,7 @@ class CorpusContributionAnalyzer:
 
     Runs a single verified evaluation pass over `data_loader` (`100%` test coverage when `max_batches=None`)
     and produces publication-ready multi-panel figures + regime-stratified tables proving:
-      1. Spherical Manifold Normalization & Equatorial RGCN Transport (`plot_spherical_mechanism_diagnostics`);
+      1. Spherical Manifold Normalization, Equatorial Projection & Isometric Parallel RGCN Transport (`plot_spherical_mechanism_diagnostics`);
       2. Causal Regime Gains, Empirical Bayes Gate Routing & `R_bar` Tail Calibration (`plot_regime_and_gate_diagnostics`);
       3. End-to-End Multi-Process Bayesian Relation Dynamics (`RelationDynamicsVisualizer`).
     """

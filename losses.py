@@ -139,7 +139,7 @@ class TrueAnswerMasker:
 
 
 class TKGLossComposer(nn.Module):
-    """Pure Predictive NLL Objective (Zero Auxiliary Temporal KL Losses, Parameter-Invariant Validation Metric):
+    """Pure Predictive NLL Objective (Zero Auxiliary Temporal KL Losses):
         `L_RELATE(theta) = L_post + gamma * L_base + lambda_r * L_rel`
 
     Components & Exact Gradient Scope:
@@ -151,9 +151,9 @@ class TKGLossComposer(nn.Module):
                  likelihood without intermediate KL regularizers. Note that when `E_i != E`, `grad_theta L_post`
                  includes the normalization gradient `grad_theta log P_post(E_i | q_i)`.
     - `L_base` : Full-population filtered base NLL `(1 / N) * sum_{i=1}^N [-log P_0(o_i | q_i, E_i)]`
-                 weighted by `gamma` (`base_weight = 0.5`). Preserves a fixed parameter-invariant evaluation
-                 objective across epochs (free of moving-target weight drift) while anchoring `entity_table`,
-                 `EvolutionModule`, and `ConvTransE` across 100% of graph edges (`0/0`-free `1 / N` normalization).
+                 weighted by `gamma` (`base_weight = 0.5`). Eliminates expert starvation when historical facets
+                 dominate repeat events (`U_0 = (1 / N) * sum_i r_{0,i} << 1`), while tracking `base_utilization`
+                 `U_0` and `base_resp_nll` in `float64` log-space (`0/0`-free `1 / N` normalization).
     - `L_rel`  : Filtered relation prediction NLL (`ConvTransR`), weighted by `lambda_r` (`rel_weight = 0.2`).
     """
 
