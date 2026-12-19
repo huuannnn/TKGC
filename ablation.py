@@ -149,8 +149,9 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
         display_name="RELATE (Full V8)",
         contribution_group="Reference",
         research_hypothesis=(
-            "Unified spherical Riemannian evolution, Dirichlet soft-count lag kernels, unit-ball repeat-orthogonal "
-            "tilted retrieval, and multi-facet vMF mixture decoding jointly improve extraction and induction."
+            "Unified spherical Riemannian evolution, causal innovation-driven Dirichlet soft-count lag kernels, "
+            "pair-sojourn regime gating, channel-conditional conjugate tail compression, and complementary "
+            "leave-in-window-repeat-out base supervision jointly improve extraction and induction."
         ),
         target_regimes=("all", "repeat_in_window", "cross_relation", "new_tail", "unseen_pair"),
         manipulation_check_metric="max_candidate_norm_sd_err",
@@ -300,6 +301,20 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
             expected_mechanistic_signature="Replaces NB-Dirichlet posterior with Softmax(MLP([e_id || h_level || h_drift])).",
             model_overrides={"process_allocation_mode": "neural_gate"},
         ),
+        AblationSpec(
+            variant_id="B4_raw_static_counts",
+            display_name="Raw Static Persistence Edge Counts c_{r,tau} (w/o Innovation Filter)",
+            contribution_group="C2: Relation Dynamics",
+            research_hypothesis=(
+                "Filtering adjacent-snapshot static persistence (Delta E_{r,tau} = E_{r,tau} \\ E_{r,tau-1}) prevents "
+                "persistent state edges from saturating the Negative-Binomial count likelihood toward long-memory kernels."
+            ),
+            target_regimes=("all", "repeat_in_window", "new_tail"),
+            manipulation_check_metric="kernel_pairwise_tv_mean",
+            primary_evidence_metric="post_mrr",
+            expected_mechanistic_signature="Drives NB likelihood & Dirichlet soft-counts with raw snapshot counts c_{r,tau}.",
+            model_overrides={"use_innovation_counts": False},
+        ),
     ]
 
     # Group C: Multi-Channel Retrieval, Cold Anchoring, Ortho Split, Tilting Triad & Differentiable Coupling
@@ -396,17 +411,17 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
             model_overrides={"inductive_kwargs": {"use_cold_subject_anchoring": False}},
         ),
         AblationSpec(
-            variant_id="C7_no_repeat_ortho_both",
-            display_name="w/o Repeat-Pole Orthogonal Deflation (Tilting & Gate)",
+            variant_id="C7_no_repeat_ortho_tilting",
+            display_name="w/o Repeat-Pole Orthogonal Deflation in Tilting",
             contribution_group="C3: Retrieval & Tilting",
             research_hypothesis=(
-                "Group control: removing Pi_{mu_hat_same(q)}^perp(eta_0(q)) from both novel-channel tilting and "
-                "regime-gate / concentration conditioning."
+                "Projecting eta_0(q) orthogonal to the in-window same-relation mean pole Pi_{mu_hat_same(q)}^perp(eta_0(q)) "
+                "prevents novel Peer/Range tilting from collapsing onto already-known 1-hop repeats."
             ),
             target_regimes=("new_tail", "repeat_in_window"),
             manipulation_check_metric="eta_perp_deflation_norm_mean",
             primary_evidence_metric="new_tail_mrr",
-            expected_mechanistic_signature="eta_perp == eta_0 in both retrieval tilting and regime gating.",
+            expected_mechanistic_signature="eta_perp == eta_0 in novel-channel tilting while keeping sojourn vector in gate.",
             model_overrides={
                 "inductive_kwargs": {
                     "use_repeat_orthogonal_tilting": False,
@@ -415,40 +430,40 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
             },
         ),
         AblationSpec(
-            variant_id="C7a_no_ortho_in_tilting",
-            display_name="w/o Repeat-Pole Deflation in Tilting Only (Keep in Gate)",
+            variant_id="C7a_ortho_vec_in_gate",
+            display_name="Replace Sojourn Gate Vector with Repeat-Orthogonal Vector eta_perp(q)",
             contribution_group="C3: Retrieval & Tilting",
             research_hypothesis=(
-                "Isolates the effect of repeat-pole orthogonal deflation specifically on query-aligned exponential "
-                "tilting while keeping eta_perp(q) available to scale_gate and conc_head."
+                "Pair-level persistence sojourn lag-set vector sum_{tau in L_same(q)} e_lag[tau] provides a cleaner "
+                "regime-switching signal to scale_gate and conc_head than repeat-deflated query residual eta_perp(q)."
             ),
             target_regimes=("new_tail", "repeat_in_window"),
-            manipulation_check_metric="new_tail_cand_recall",
-            primary_evidence_metric="new_tail_mrr",
-            expected_mechanistic_signature="Tilts Peer/Range with raw direction eta_0(q) while gate still observes eta_perp(q).",
+            manipulation_check_metric="eta_perp_deflation_norm_mean",
+            primary_evidence_metric="post_mrr",
+            expected_mechanistic_signature="Feeds eta_perp(q) instead of same_sojourn_emb into scale_gate and conc_head.",
             model_overrides={
                 "inductive_kwargs": {
-                    "use_repeat_orthogonal_tilting": False,
+                    "use_repeat_orthogonal_tilting": True,
                     "use_repeat_orthogonal_gate_input": True,
                 }
             },
         ),
         AblationSpec(
-            variant_id="C7b_no_ortho_in_gate",
-            display_name="w/o Repeat-Pole Deflation in Gate Only (Keep in Tilting)",
+            variant_id="C7b_no_sojourn_gate_vec",
+            display_name="w/o Pair-Level Persistence Sojourn Vector in Gate & ConcHead",
             contribution_group="C3: Retrieval & Tilting",
             research_hypothesis=(
-                "Isolates the effect of exposing repeat-orthogonal vector eta_perp(q) to scale_gate and conc_head "
-                "while keeping repeat-deflated unit-ball tilting active."
+                "Isolates the contribution of the pure R^d persistence sojourn lag-set embedding "
+                "sum_{tau in L_same(q)} e_lag[tau] beyond nearest-lag embedding e_lag[tau_min]."
             ),
             target_regimes=("new_tail", "repeat_in_window"),
-            manipulation_check_metric="eta_perp_deflation_norm_mean",
+            manipulation_check_metric="post_mrr",
             primary_evidence_metric="new_tail_mrr",
-            expected_mechanistic_signature="Gate/conc_head receive eta_0(q) instead of eta_perp(q); retrieval tilt unchanged.",
+            expected_mechanistic_signature="Zeros out the 5th R^d persistence sojourn slot in scale_gate and conc_head.",
             model_overrides={
                 "inductive_kwargs": {
-                    "use_repeat_orthogonal_tilting": True,
                     "use_repeat_orthogonal_gate_input": False,
+                    "use_sojourn_gate_input": False,
                 }
             },
         ),
@@ -556,6 +571,20 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
             model_overrides={"inductive_kwargs": {"uncompressed_facets": True}},
         ),
         AblationSpec(
+            variant_id="D2c_pooled_marginal_truncation",
+            display_name="Pooled Marginal (1 - eps) Truncation & Single Merged Tail",
+            contribution_group="C4: Conjugate vMF & Loss",
+            research_hypothesis=(
+                "Channel-conditional (1 - eps) support selection on P(u | q, c) + per-channel conjugate tails "
+                "prevents high-mass Same-Rel facets from swallowing low-prior Peer/Range inductive facet support."
+            ),
+            target_regimes=("new_tail", "unseen_pair", "all"),
+            manipulation_check_metric="non_copy_inductive_cand_recall",
+            primary_evidence_metric="new_tail_mrr",
+            expected_mechanistic_signature="Truncates on pooled marginal alpha(u|q); reduces non-copy inductive candidate recall.",
+            model_overrides={"inductive_kwargs": {"use_channel_stratified_truncation": False}},
+        ),
+        AblationSpec(
             variant_id="D3_no_anti_starvation_base_loss",
             display_name="w/o Auxiliary Full-Graph Base Supervision (gamma = 0)",
             contribution_group="C4: Conjugate vMF & Loss",
@@ -568,6 +597,20 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
             primary_evidence_metric="base_mrr",
             expected_mechanistic_signature="Hypothesized increase in standalone_base_nll and decrease in Base / inductive MRR.",
             train_overrides={"base_weight": 0.0},
+        ),
+        AblationSpec(
+            variant_id="D3b_non_complementary_base_loss",
+            display_name="Standard Repeat-Overlapping Base Supervision (No Window-Repeat Mask)",
+            contribution_group="C4: Conjugate vMF & Loss",
+            research_hypothesis=(
+                "Conditioning L_base on the complementary domain E \\ (O_{s,r}^{win}(<t) \\ {o_i}) keeps P_0 focused "
+                "on novel non-repeat alternatives instead of duplicating Channel-0 in-window repeat memory."
+            ),
+            target_regimes=("new_tail", "unseen_pair", "all"),
+            manipulation_check_metric="base_mrr",
+            primary_evidence_metric="new_tail_mrr",
+            expected_mechanistic_signature="Trains P_0 without masking causal in-window historical repeats O_{s,r}^{win}(<t) \\ {o_i}.",
+            train_overrides={"complementary_base_loss": False},
         ),
         AblationSpec(
             variant_id="D4_no_rel_aux_loss",
@@ -1764,17 +1807,26 @@ class AblationStudyRunner:
                 eval_out["mechanistic_evidence"]["active_trainable_params"] = p_info["active_trainable_params"]
                 eval_out["mechanistic_evidence"]["total_trainable_params"] = p_info["total_trainable_params"]
 
+                run_record = {
+                    "seed": cur_seed,
+                    "variant_id": spec.variant_id,
+                    "display_name": spec.display_name,
+                    "loaded_existing_checkpoint": loaded_existing,
+                    "epochs_ran": len(train_history.get("train", [])),
+                    "best_val_loss": float(min(train_history["val"])) if train_history.get("val") else float("nan"),
+                    "parameter_audit": p_info,
+                    **eval_out,
+                }
+                # Persist per-variant test metrics immediately so intermediate progress can be inspected without re-eval
+                try:
+                    with open(variant_dir / "eval_metrics.json", "w", encoding="utf-8") as f_ev:
+                        json.dump(run_record, f_ev, indent=2)
+                except OSError:
+                    pass
+
                 per_seed_rr_post[spec.variant_id].append(pq["rr_post"])
                 per_seed_rr_base[spec.variant_id].append(pq["rr_base"])
-                per_seed_runs[spec.variant_id].append(
-                    {
-                        "seed": cur_seed,
-                        "loaded_existing_checkpoint": loaded_existing,
-                        "epochs_ran": len(train_history.get("train", [])),
-                        "best_val_loss": float(min(train_history["val"])) if train_history.get("val") else float("nan"),
-                        **eval_out,
-                    }
-                )
+                per_seed_runs[spec.variant_id].append(run_record)
 
         assert canonical_pq_meta is not None
         timestamps = canonical_pq_meta["timestamps"]
