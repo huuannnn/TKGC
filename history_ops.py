@@ -1111,9 +1111,14 @@ class WindowDiffusionIndex:
                             qr_pairs = torch.nonzero(valid_qr, as_tuple=False).squeeze(-1)
                             qr_rels = q_relation[qr_pairs]
                             qr_ones = ent_norm.new_ones(qr_pairs.numel())
-                            # Extra headroom accounts for self-loop (o != s) and in-window repeat exclusions
+                            # Bound fetch purely by exact in-window repeat count per query + self-loop (0 hardcoded buffer)
+                            max_rep_headroom = (
+                                int(torch.bincount(row_s, minlength=num_pairs)[qr_pairs].max().item())
+                                if row_s.numel() > 0
+                                else 0
+                            )
                             k_role_fetch = min(
-                                int(role_facets) + max(int(basis_facets), 16) + 1,
+                                int(role_facets) + max_rep_headroom + 1,
                                 int(role_topo["max_cnt_top"]),
                             )
                             pr_r, cand_ro, cand_ridx, cand_rlag, cand_rmass, cand_rprior = (
@@ -1161,34 +1166,40 @@ class WindowDiffusionIndex:
                                         cand_rprior[valid_r],
                                     )
                         else:
-                            kr = rk_r < int(role_facets)
-                            s_rel, s_dst, s_idx, s_prob, s_lag = (
-                                top_rel[kr].contiguous(),
-                                top_dst[kr],
-                                top_idx[kr],
-                                top_prob[kr],
-                                top_lag[kr],
-                            )
-                            if s_rel.numel() > 0:
-                                pr_r, pos_rr = expand_ranges(s_rel, q_relation)
-                                if pr_r.numel() > 0:
-                                    cand_ro = s_dst[pos_rr]
-                                    valid_r = cand_ro != q_subject[pr_r]
-                                    if srd_key.numel() > 0:
-                                        cand_srd_r = (
-                                            q_subject[pr_r] * num_rels + q_relation[pr_r]
-                                        ) * num_entities + cand_ro
-                                        idx_srd_r = torch.searchsorted(
-                                            srd_key, cand_srd_r
-                                        ).clamp(max=srd_key.numel() - 1)
-                                        valid_r = valid_r & (srd_key[idx_srd_r] != cand_srd_r)
-                                    if valid_r.any():
-                                        row_r = pr_r[valid_r]
-                                        dst_r = cand_ro[valid_r]
-                                        rd_idx_r = s_idx[pos_rr][valid_r]
-                                        mass_r = s_prob[pos_rr][valid_r]
-                                        prior_r = mass_r
-                                        lag_r = s_lag[pos_rr][valid_r]
+                            # Fetch full (1 - mass_eps) relation basis B_r, filter novel candidates, then apply (1 - mass_eps) truncation
+                            pr_r, pos_rr = expand_ranges(top_rel, q_relation)
+                            if pr_r.numel() > 0:
+                                cand_ro = top_dst[pos_rr]
+                                cand_rmass = top_prob[pos_rr]
+                                valid_r = (cand_ro != q_subject[pr_r]) & (cand_rmass > 0)
+                                if srd_key.numel() > 0:
+                                    cand_srd_r = (
+                                        q_subject[pr_r] * num_rels + q_relation[pr_r]
+                                    ) * num_entities + cand_ro
+                                    idx_srd_r = torch.searchsorted(
+                                        srd_key, cand_srd_r
+                                    ).clamp(max=srd_key.numel() - 1)
+                                    valid_r = valid_r & (srd_key[idx_srd_r] != cand_srd_r)
+                                if valid_r.any():
+                                    (
+                                        row_r,
+                                        _,
+                                        mass_r,
+                                        role_query_tail_mass,
+                                        dst_r,
+                                        rd_idx_r,
+                                        lag_r,
+                                    ) = self._truncate_by_mass(
+                                        pr_r[valid_r],
+                                        cand_rmass[valid_r],
+                                        num_pairs,
+                                        mass_eps,
+                                        int(role_facets),
+                                        cand_ro[valid_r],
+                                        top_idx[pos_rr][valid_r],
+                                        top_lag[pos_rr][valid_r],
+                                    )
+                                    prior_r = mass_r
 
         cand_group = (
             self._group_candidate_channels(

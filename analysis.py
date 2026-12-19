@@ -1591,14 +1591,9 @@ def plot_spherical_mechanism_diagnostics(
                         )
                     max_pt_isometry_rel_err = max(max_pt_isometry_rel_err, float(iso_err.max().item()))
 
-            if len(abs_cos_pre_samples) < 512:
-                if n_v <= 256:
-                    abs_cos_pre_samples.append(az_pre)
-                    abs_cos_post_samples.append(az_post)
-                else:
-                    pick = rng_sample.choice(n_v, size=256, replace=False)
-                    abs_cos_pre_samples.append(az_pre[pick])
-                    abs_cos_post_samples.append(az_post[pick])
+            if n_v > 0:
+                abs_cos_pre_samples.append(az_pre)
+                abs_cos_post_samples.append(az_post)
 
         return _post_hook
 
@@ -1656,6 +1651,7 @@ def plot_spherical_mechanism_diagnostics(
     tail_facet_kap_unit_samples: list[np.ndarray] = []
     total_top_facets_seen = 0
     total_tail_facets_seen = 0
+    total_residual_tail_pairs_seen = 0
     max_tail_shrinkage_identity_err = 0.0
 
     stage_cross_tail_list: list[np.ndarray] = []
@@ -1980,20 +1976,14 @@ def plot_spherical_mechanism_diagnostics(
                     n_tail_b = int(tail_m.sum().item())
                     total_top_facets_seen += n_top_b
                     total_tail_facets_seen += n_tail_b
-                    if n_top_b > 0 and len(top_facet_rbar_samples) < 512:
+                    if n_top_b > 0:
                         rb_t = rbar_b[top_m].cpu().numpy().astype(np.float64)
                         ku_t = kap_u_b[top_m].cpu().numpy().astype(np.float64)
-                        if n_top_b > 512:
-                            pk = rng_sample.choice(n_top_b, size=512, replace=False)
-                            rb_t, ku_t = rb_t[pk], ku_t[pk]
                         top_facet_rbar_samples.append(rb_t)
                         top_facet_kap_unit_samples.append(ku_t)
-                    if n_tail_b > 0 and len(tail_facet_rbar_samples) < 512:
+                    if n_tail_b > 0:
                         rb_tl = rbar_b[tail_m].cpu().numpy().astype(np.float64)
                         ku_tl = kap_u_b[tail_m].cpu().numpy().astype(np.float64)
-                        if n_tail_b > 512:
-                            pk2 = rng_sample.choice(n_tail_b, size=512, replace=False)
-                            rb_tl, ku_tl = rb_tl[pk2], ku_tl[pk2]
                         tail_facet_rbar_samples.append(rb_tl)
                         tail_facet_kap_unit_samples.append(ku_tl)
                     if (
@@ -2008,19 +1998,13 @@ def plot_spherical_mechanism_diagnostics(
                             kb_v = bundle["tail_kappa_bar"][res_m].detach().double()
                             rk_v = bundle["tail_r_kappa"][res_m].detach().double()
                             off_v = bundle["tail_evidence_offset_over_sqrt_d"][res_m].detach().double()
+                            total_residual_tail_pairs_seen += int(kb_v.numel())
                             # Verify ||eta_bar_tail - eta_0(q)||_2 / sqrt(d) == kappa_bar_tail * R_{kappa, tail}
                             id_err = float((off_v - kb_v * rk_v).abs().max().item())
                             max_tail_shrinkage_identity_err = max(max_tail_shrinkage_identity_err, id_err)
-                            if len(tail_facet_r_kappa_samples) < 512:
-                                kb_np = kb_v.cpu().numpy().astype(np.float64)
-                                rk_np = rk_v.cpu().numpy().astype(np.float64)
-                                off_np = off_v.cpu().numpy().astype(np.float64)
-                                if kb_np.size > 512:
-                                    pk3 = rng_sample.choice(kb_np.size, size=512, replace=False)
-                                    kb_np, rk_np, off_np = kb_np[pk3], rk_np[pk3], off_np[pk3]
-                                tail_facet_kappa_bar_samples.append(kb_np)
-                                tail_facet_r_kappa_samples.append(rk_np)
-                                tail_facet_offset_sd_samples.append(off_np)
+                            tail_facet_kappa_bar_samples.append(kb_v.cpu().numpy().astype(np.float64))
+                            tail_facet_r_kappa_samples.append(rk_v.cpu().numpy().astype(np.float64))
+                            tail_facet_offset_sd_samples.append(off_v.cpu().numpy().astype(np.float64))
 
             if "cross_trunc_tail_mass" in aux:
                 stage_cross_tail_list.append(aux["cross_trunc_tail_mass"].detach().double().cpu().numpy())
@@ -3031,6 +3015,7 @@ def plot_spherical_mechanism_diagnostics(
         "rbar_calibration": {
             "total_top_facets_seen": total_top_facets_seen,
             "total_tail_facets_seen": total_tail_facets_seen,
+            "total_residual_tail_pairs_seen": total_residual_tail_pairs_seen,
             "top_facet_rbar_summary": safe_quantile_summary(top_rbar_arr),
             "tail_facet_rbar_summary": safe_quantile_summary(tail_rbar_arr),
             "tail_facet_r_kappa_summary": safe_quantile_summary(tail_r_kappa_arr),
@@ -3332,17 +3317,33 @@ def plot_regime_and_gate_diagnostics(
         else:
             ax_b.text(0.5, 0.5, "Gate weights unavailable", transform=ax_b.transAxes, ha="center", va="center")
 
-        # ---- Panel (c): Concentration-Weighted Resultant R_{kappa, tail} Calibration ----
+        # ---- Panel (c): Residual Tail Facet Resultant Shrinkage (Exact Same-Population Facet-Level Distribution) ----
         ax_c = fig.add_subplot(gs[0, 2])
         rbar_info = report.get("rbar_calibration", {})
+        tail_rbar_raw = rbar_info.get("sampled_tail_rbar")
         tail_rk_raw = rbar_info.get("sampled_tail_r_kappa")
-        tail_rb = np.asarray(
-            tail_rk_raw if (tail_rk_raw is not None and len(tail_rk_raw) > 0) else rbar_info.get("sampled_tail_rbar", np.empty(0)),
-            dtype=np.float64,
-        )
         top_rb = np.asarray(rbar_info.get("sampled_top_rbar", np.empty(0)), dtype=np.float64)
         n_tail_tot = int(rbar_info.get("total_tail_facets_seen", 0))
         n_top_tot = int(rbar_info.get("total_top_facets_seen", 0))
+        n_tail_pairs = int(rbar_info.get("total_residual_tail_pairs_seen", 0))
+
+        # Strictly align plotted array with its exact population count:
+        #   - Prefer `sampled_tail_rbar` (`\bar{R}_{tail}^{(c)}` of every decoded tail facet `facet_ent_id < 0`,
+        #     matching `total_tail_facets_seen` 1-to-1).
+        #   - Fall back to pair-level `sampled_tail_r_kappa` only if `sampled_tail_rbar` is empty, using its own pair count.
+        if tail_rbar_raw is not None and len(tail_rbar_raw) > 0:
+            tail_rb = np.asarray(tail_rbar_raw, dtype=np.float64)
+            tail_count_label = f"ch-tails={tail_rb.size:,}"
+            x_label_c = r"Tail resultant $\bar{R}_{\mathrm{tail}}^{(c)}$"
+            title_c = r"$\mathbf{(c)}$ $\bar{R}_{\mathrm{tail}}^{(c)}$ shrinkage"
+            sym_c = r"\bar{R}"
+        else:
+            tail_rb = np.asarray(tail_rk_raw if tail_rk_raw is not None else np.empty(0), dtype=np.float64)
+            cnt_disp = tail_rb.size if tail_rb.size > 0 else (n_tail_pairs if n_tail_pairs > 0 else n_tail_tot)
+            tail_count_label = f"tail-pairs={cnt_disp:,}"
+            x_label_c = r"Weighted resultant $R_{\kappa,\mathrm{tail}}$"
+            title_c = r"$\mathbf{(c)}$ $R_{\kappa,\mathrm{tail}}$ shrinkage"
+            sym_c = r"R_\kappa"
 
         rb_grid = np.linspace(0.0, 1.02, 256)
         has_any_rb = False
@@ -3355,7 +3356,7 @@ def plot_regime_and_gate_diagnostics(
                 color=pal["green"],
                 lw=1.2,
                 ls="-",
-                label=rf"Top facets ($R_\kappa={med_top:.2f}$)",
+                label=rf"Top facets (${sym_c}={med_top:.2f}$)",
             )
             has_any_rb = True
         if tail_rb.size > 0:
@@ -3368,16 +3369,16 @@ def plot_regime_and_gate_diagnostics(
                 color=pal["amber"],
                 lw=1.2,
                 ls="--",
-                label=rf"$\epsilon$-Tail ($\mathrm{{med}}\,R_\kappa={med_tail:.2f}$)",
+                label=rf"$\epsilon$-Tail ($\mathrm{{med}}\,{sym_c}={med_tail:.2f}$)",
             )
             has_any_rb = True
 
         ax_c.set_xlim(0.0, 1.05)
         ax_c.set_ylim(0.0, 1.05)
-        ax_c.set_xlabel(r"Weighted resultant $R_{\kappa,\mathrm{tail}}$")
+        ax_c.set_xlabel(x_label_c)
         ax_c.set_ylabel("Empirical CDF")
-        ax_c.set_title(r"$\mathbf{(c)}$ $R_{\kappa,\mathrm{tail}}$ shrinkage", loc="left", fontsize=8.0, pad=4.0)
-        ax_c.set_title(f"tails={n_tail_tot:,}", loc="right", fontsize=6.1, style="italic", color=pal["muted"], pad=4.0)
+        ax_c.set_title(title_c, loc="left", fontsize=8.0, pad=4.0)
+        ax_c.set_title(tail_count_label, loc="right", fontsize=6.1, style="italic", color=pal["muted"], pad=4.0)
         if has_any_rb:
             ax_c.legend(loc="upper left", fontsize=5.8)
         else:

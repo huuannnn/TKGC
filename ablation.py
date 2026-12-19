@@ -434,8 +434,8 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
             display_name="Replace Sojourn Gate Vector with Repeat-Orthogonal Vector eta_perp(q)",
             contribution_group="C3: Retrieval & Tilting",
             research_hypothesis=(
-                "Pair-level persistence sojourn lag-set vector sum_{tau in L_same(q)} e_lag[tau] provides a cleaner "
-                "regime-switching signal to scale_gate and conc_head than repeat-deflated query residual eta_perp(q)."
+                "Scale-matched persistence-coherence sojourn vector mu_bar_same(q) + mean_{tau in L_same(q)} e_lag[tau] "
+                "provides a cleaner regime-switching signal to scale_gate and conc_head than repeat-deflated residual eta_perp(q)."
             ),
             target_regimes=("new_tail", "repeat_in_window"),
             manipulation_check_metric="eta_perp_deflation_norm_mean",
@@ -453,8 +453,8 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
             display_name="w/o Pair-Level Persistence Sojourn Vector in Gate & ConcHead",
             contribution_group="C3: Retrieval & Tilting",
             research_hypothesis=(
-                "Isolates the contribution of the pure R^d persistence sojourn lag-set embedding "
-                "sum_{tau in L_same(q)} e_lag[tau] beyond nearest-lag embedding e_lag[tau_min]."
+                "Isolates the contribution of the scale-matched persistence-coherence sojourn vector "
+                "mu_bar_same(q) + mean_{tau in L_same(q)} e_lag[tau] beyond nearest-lag embedding e_lag[tau_min]."
             ),
             target_regimes=("new_tail", "repeat_in_window"),
             manipulation_check_metric="post_mrr",
