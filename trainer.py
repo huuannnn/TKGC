@@ -90,13 +90,18 @@ class Trainer:
         lr = float(self.train_config["lr"])
         wd = float(self.train_config["weight_decay"])
         # Eliminate direct L2 weight-decay shrinkage on raw embedding tables before spherical_project(x)
-        # (note: raw ambient parameter norms ||x||_2 can still drift via tangential/adaptive AdamW updates;
-        # only the projected representation ||x_hat||_2 = sqrt(d) is invariant).
-        no_decay_ids = {
-            id(p)
-            for mod_name in ("entity_table", "relation_embedding")
-            for p in getattr(getattr(self.model, mod_name, None), "parameters", lambda: ())()
-        }
+        # when operating on S_d (for unconstrained Euclidean ablation spherical_manifold=False, standard
+        # weight_decay applies across all parameters).
+        use_spherical = bool(getattr(self.model, "spherical_manifold", True))
+        no_decay_ids = (
+            {
+                id(p)
+                for mod_name in ("entity_table", "relation_embedding")
+                for p in getattr(getattr(self.model, mod_name, None), "parameters", lambda: ())()
+            }
+            if use_spherical
+            else set()
+        )
         decay_params = [p for p in self.model.parameters() if p.requires_grad and id(p) not in no_decay_ids]
         nodecay_params = [p for p in self.model.parameters() if p.requires_grad and id(p) in no_decay_ids]
         param_groups = [{"params": decay_params, "weight_decay": wd}]

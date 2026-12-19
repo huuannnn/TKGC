@@ -638,6 +638,7 @@ class WindowDiffusionIndex:
         use_cross: bool = True,
         use_basis: bool = True,
         use_role: bool = True,
+        use_same: bool = True,
         build_plan: bool = True,
     ) -> dict:
         """Retrieve candidate entities across 4 temporal evidence channels (`0` k-hop entity walks).
@@ -685,7 +686,7 @@ class WindowDiffusionIndex:
                 ev = src_order[pos]
                 rq, re, te, de, le = q_relation[row], rel[ev], tau[ev], dst[ev], lag_step[ev]
                 same = re == rq
-                if same.any():
+                if use_same and same.any():
                     row_s, dst_s, te_s, rq_s, lag_s = (
                         row[same], de[same], te[same], rq[same], le[same]
                     )
