@@ -432,7 +432,7 @@ class WindowDiffusionIndex:
             # Principled (1 - mass_eps) probability-mass truncation using existing `max_basis_per_rel`
             # (ZERO hardcoded degree caps; `_truncate_by_mass` normalizes by full unpruned Z_{r,x} and Z_{s',r}
             #  first and returns exact renormalized conditional distributions summing to 1.0 per group):
-            _, _, ro_p_keep, _, ro_key_keep, ro_s_keep = self._truncate_by_mass(
+            _, _, ro_p_keep, ro_tail_mass, ro_key_keep, ro_s_keep = self._truncate_by_mass(
                 u_ro_grp,
                 sro_mass,
                 n_ro_grp,
@@ -441,7 +441,7 @@ class WindowDiffusionIndex:
                 peer_struct["u_ro"],
                 peer_struct["u_s"],
             )
-            _, _, sr_p_keep, _, sr_key_keep, sr_o_keep, sr_rd_keep, sr_lag_keep = self._truncate_by_mass(
+            _, _, sr_p_keep, sr_tail_mass, sr_key_keep, sr_o_keep, sr_rd_keep, sr_lag_keep = self._truncate_by_mass(
                 u_sr_grp,
                 sro_mass,
                 n_sr_grp,
@@ -457,9 +457,11 @@ class WindowDiffusionIndex:
                 "ro_keys": ro_key_keep.contiguous(),
                 "ro_peer_s": ro_s_keep,
                 "ro_peer_prob": ro_p_keep,
+                "ro_tail_mass": ro_tail_mass,
                 "sr_keys": sr_key_keep.contiguous(),
                 "sr_obj": sr_o_keep,
                 "sr_obj_prob": sr_p_keep,
+                "sr_tail_mass": sr_tail_mass,
                 "sr_rd_idx": sr_rd_keep,
                 "sr_lag": sr_lag_keep,
             }
@@ -704,6 +706,7 @@ class WindowDiffusionIndex:
             has_local[row_c] = True
 
         # Per-channel (1 - mass_eps) truncation on Cross-Relation candidate facets (`row_c -> row_cf`)
+        cross_tail_mass = empty_f.new_zeros(num_pairs)
         if row_c.numel() > 0 and cross_facets > 0:
             po_key_c, po_inv_c = torch.unique(
                 row_c * num_entities + dst_c, return_inverse=True
@@ -712,7 +715,7 @@ class WindowDiffusionIndex:
             if n_poc > num_pairs * max(int(cross_facets), 1):
                 agg_mc = mass_c.new_zeros(n_poc).index_add(0, po_inv_c, mass_c)
                 u_rc = po_key_c // num_entities
-                _, _, _, _, keep_grp_c = self._truncate_by_mass(
+                _, _, _, cross_tail_mass, keep_grp_c = self._truncate_by_mass(
                     u_rc,
                     agg_mc,
                     num_pairs,
@@ -747,6 +750,10 @@ class WindowDiffusionIndex:
         mass_b = prior_b = empty_f
         row_r = dst_r = rd_idx_r = lag_r = empty_l
         mass_r = prior_r = empty_f
+        peer_anc_tail_mass = empty_f.new_zeros(num_pairs)
+        peer_sub_tail_mass = empty_f.new_zeros(num_pairs)
+        peer_query_tail_mass = empty_f.new_zeros(num_pairs)
+        role_query_tail_mass = empty_f.new_zeros(num_pairs)
 
         q_tilt_vec = query_eta if query_eta is not None else query_target_dir
 
@@ -814,7 +821,7 @@ class WindowDiffusionIndex:
                         u_arow = aro_key // n_ro_space
                         u_aro = aro_key % n_ro_space
                         # Principled (1 - mass_eps) probability-mass truncation on 1-hop anchors (renormalized P_tilde_anc)
-                        kp_row, _, kp_prob, _, kp_ro = self._truncate_by_mass(
+                        kp_row, _, kp_prob, peer_anc_tail_mass, kp_ro = self._truncate_by_mass(
                             u_arow,
                             aro_mass,
                             num_pairs,
@@ -842,7 +849,7 @@ class WindowDiffusionIndex:
                                     u_ppair = ps_key // num_entities
                                     u_peers = ps_key % num_entities
 
-                                    sp_pair, _, sp_prob, _, sp_s = self._truncate_by_mass(
+                                    sp_pair, _, sp_prob, peer_sub_tail_mass, sp_s = self._truncate_by_mass(
                                         u_ppair,
                                         ps_w,
                                         num_pairs,
@@ -1078,7 +1085,7 @@ class WindowDiffusionIndex:
                             row_b,
                             _,
                             mass_b,
-                            _,
+                            peer_query_tail_mass,
                             dst_b,
                             rd_idx_b,
                             lag_b,
@@ -1136,7 +1143,7 @@ class WindowDiffusionIndex:
                                         row_r,
                                         _,
                                         mass_r,
-                                        _,
+                                        role_query_tail_mass,
                                         dst_r,
                                         rd_idx_r,
                                         lag_r,
@@ -1229,6 +1236,11 @@ class WindowDiffusionIndex:
             "lag_r": lag_r,
             "has_same": has_same,
             "has_local": has_local,
+            "cross_trunc_tail_mass": cross_tail_mass,
+            "peer_anchor_trunc_tail_mass": peer_anc_tail_mass,
+            "peer_subject_trunc_tail_mass": peer_sub_tail_mass,
+            "peer_query_trunc_tail_mass": peer_query_tail_mass,
+            "role_query_trunc_tail_mass": role_query_tail_mass,
             "cand_group": cand_group,
         }
 

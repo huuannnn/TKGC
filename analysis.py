@@ -1441,6 +1441,11 @@ def plot_spherical_mechanism_diagnostics(
     raw_ent_norms = model.ent_embedding.detach().float().norm(dim=-1)
     if not torch.isfinite(raw_ent_norms).all():
         raise FloatingPointError("Non-finite values detected in `model.ent_embedding`.")
+    proj_clamp_eps = 1e-12
+    raw_ent_mean_sq = model.ent_embedding.detach().double().square().mean(dim=-1)
+    num_degenerate_raw_entities = int((raw_ent_mean_sq < proj_clamp_eps).sum().item())
+    raw_rel_mean_sq = model.relation_embedding().detach().double().square().mean(dim=-1)
+    num_degenerate_raw_relations = int((raw_rel_mean_sq < proj_clamp_eps).sum().item())
     median_ent_norm = float(raw_ent_norms.median().clamp_min(norm_eps).item())
     raw_radius_ratio_sd = (raw_ent_norms / sqrt_d).detach()
     norm_ratio_median_cpu = (raw_ent_norms / median_ent_norm).cpu().numpy()
@@ -1466,9 +1471,13 @@ def plot_spherical_mechanism_diagnostics(
     within_tol_post_count = 0
     max_pole_norm_sd_err = 0.0
     pt_valid_msg_instances = 0
+    pt_near_antipodal_instances = 0
     pt_within_tol_dst_count = 0
     max_pt_dst_abs_cos = 0.0
+    max_pt_non_antipodal_dst_abs_cos = 0.0
+    max_pt_near_antipodal_dst_abs_cos = 0.0
     max_pt_isometry_rel_err = 0.0
+    num_degenerate_pole_instances = 0
 
     abs_cos_pre_samples: list[np.ndarray] = []
     abs_cos_post_samples: list[np.ndarray] = []
@@ -1484,7 +1493,9 @@ def plot_spherical_mechanism_diagnostics(
             nonlocal sum_abs_cos_pre, sum_abs_cos_post, max_abs_cos_pre, max_abs_cos_post
             nonlocal sum_lat_pre_deg, sum_lat_post_deg, sum_sq_lat_pre_deg, sum_sq_lat_post_deg
             nonlocal max_abs_lat_pre_deg, max_abs_lat_post_deg, within_tol_post_count, max_pole_norm_sd_err
-            nonlocal pt_valid_msg_instances, pt_within_tol_dst_count, max_pt_dst_abs_cos, max_pt_isometry_rel_err
+            nonlocal pt_valid_msg_instances, pt_near_antipodal_instances, pt_within_tol_dst_count
+            nonlocal max_pt_dst_abs_cos, max_pt_non_antipodal_dst_abs_cos, max_pt_near_antipodal_dst_abs_cos
+            nonlocal max_pt_isometry_rel_err, num_degenerate_pole_instances
 
             tr = getattr(mod, "last_transport_trace", None)
             if tr is None:
@@ -1500,6 +1511,7 @@ def plot_spherical_mechanism_diagnostics(
 
             pole_sd_err = float((u_pole.norm(dim=-1) / sqrt_d - 1.0).abs().max().item())
             max_pole_norm_sd_err = max(max_pole_norm_sd_err, pole_sd_err)
+            num_degenerate_pole_instances += int(((u_pole.norm(dim=-1) / sqrt_d - 1.0).abs() > 1e-4).sum().item())
 
             total_msg_instances += int(et.numel())
             norm_pre = x_pre.norm(dim=-1)
@@ -1549,6 +1561,11 @@ def plot_spherical_mechanism_diagnostics(
             if "msg_parallel_transported" in tr and "x_dst" in tr:
                 m_pt = tr["msg_parallel_transported"].detach().float()[valid_all]
                 x_d = tr["x_dst"].detach().float()[valid_all]
+                near_anti_all = (
+                    tr["pt_near_antipodal"].detach().bool()[valid_all]
+                    if "pt_near_antipodal" in tr
+                    else ((float(d) + (up * x_d).sum(dim=-1)) <= (float(d) * torch.finfo(up.dtype).eps))
+                )
                 norm_pt = m_pt.norm(dim=-1)
                 norm_xd = x_d.norm(dim=-1)
                 norm_eq = norm_post[valid_all]
@@ -1558,10 +1575,20 @@ def plot_spherical_mechanism_diagnostics(
                         (m_pt[valid_pt] * x_d[valid_pt]).sum(dim=-1)
                         / (norm_pt[valid_pt] * norm_xd[valid_pt])
                     ).abs()
+                    near_anti_v = near_anti_all[valid_pt]
                     iso_err = ((norm_pt[valid_pt] - norm_eq[valid_pt]).abs() / norm_eq[valid_pt])
                     pt_valid_msg_instances += int(valid_pt.sum().item())
+                    pt_near_antipodal_instances += int(near_anti_v.sum().item())
                     pt_within_tol_dst_count += int((cos_dst <= orthogonality_tol).sum().item())
                     max_pt_dst_abs_cos = max(max_pt_dst_abs_cos, float(cos_dst.max().item()))
+                    if bool((~near_anti_v).any().item()):
+                        max_pt_non_antipodal_dst_abs_cos = max(
+                            max_pt_non_antipodal_dst_abs_cos, float(cos_dst[~near_anti_v].max().item())
+                        )
+                    if bool(near_anti_v.any().item()):
+                        max_pt_near_antipodal_dst_abs_cos = max(
+                            max_pt_near_antipodal_dst_abs_cos, float(cos_dst[near_anti_v].max().item())
+                        )
                     max_pt_isometry_rel_err = max(max_pt_isometry_rel_err, float(iso_err.max().item()))
 
             if len(abs_cos_pre_samples) < 512:
@@ -1621,10 +1648,21 @@ def plot_spherical_mechanism_diagnostics(
 
     top_facet_rbar_samples: list[np.ndarray] = []
     tail_facet_rbar_samples: list[np.ndarray] = []
+    tail_facet_r_kappa_samples: list[np.ndarray] = []
+    tail_facet_kappa_bar_samples: list[np.ndarray] = []
+    tail_facet_offset_sd_samples: list[np.ndarray] = []
     top_facet_kap_unit_samples: list[np.ndarray] = []
     tail_facet_kap_unit_samples: list[np.ndarray] = []
     total_top_facets_seen = 0
     total_tail_facets_seen = 0
+    max_tail_shrinkage_identity_err = 0.0
+
+    stage_cross_tail_list: list[np.ndarray] = []
+    stage_peer_anc_tail_list: list[np.ndarray] = []
+    stage_peer_sub_tail_list: list[np.ndarray] = []
+    stage_peer_q_tail_list: list[np.ndarray] = []
+    stage_role_q_tail_list: list[np.ndarray] = []
+    stage_final_q_tail_list: list[np.ndarray] = []
 
     max_posterior_recon_err = 0.0
     max_candidate_norm_sd_err = 0.0
@@ -1950,6 +1988,40 @@ def plot_spherical_mechanism_diagnostics(
                             rb_tl, ku_tl = rb_tl[pk2], ku_tl[pk2]
                         tail_facet_rbar_samples.append(rb_tl)
                         tail_facet_kap_unit_samples.append(ku_tl)
+                    if (
+                        n_tail_b > 0
+                        and "tail_has_residual" in bundle
+                        and "tail_kappa_bar" in bundle
+                        and "tail_r_kappa" in bundle
+                        and "tail_evidence_offset_over_sqrt_d" in bundle
+                    ):
+                        res_m = bundle["tail_has_residual"].bool()
+                        if bool(res_m.any().item()):
+                            kb_v = bundle["tail_kappa_bar"][res_m].detach().double()
+                            rk_v = bundle["tail_r_kappa"][res_m].detach().double()
+                            off_v = bundle["tail_evidence_offset_over_sqrt_d"][res_m].detach().double()
+                            # Verify ||eta_bar_tail - eta_0(q)||_2 / sqrt(d) == kappa_bar_tail * R_{kappa, tail}
+                            id_err = float((off_v - kb_v * rk_v).abs().max().item())
+                            max_tail_shrinkage_identity_err = max(max_tail_shrinkage_identity_err, id_err)
+                            if len(tail_facet_r_kappa_samples) < 512:
+                                kb_np = kb_v.cpu().numpy().astype(np.float64)
+                                rk_np = rk_v.cpu().numpy().astype(np.float64)
+                                off_np = off_v.cpu().numpy().astype(np.float64)
+                                if kb_np.size > 512:
+                                    pk3 = rng_sample.choice(kb_np.size, size=512, replace=False)
+                                    kb_np, rk_np, off_np = kb_np[pk3], rk_np[pk3], off_np[pk3]
+                                tail_facet_kappa_bar_samples.append(kb_np)
+                                tail_facet_r_kappa_samples.append(rk_np)
+                                tail_facet_offset_sd_samples.append(off_np)
+
+            if "cross_trunc_tail_mass" in aux:
+                stage_cross_tail_list.append(aux["cross_trunc_tail_mass"].detach().double().cpu().numpy())
+                stage_peer_anc_tail_list.append(aux["peer_anchor_trunc_tail_mass"].detach().double().cpu().numpy())
+                stage_peer_sub_tail_list.append(aux["peer_subject_trunc_tail_mass"].detach().double().cpu().numpy())
+                stage_peer_q_tail_list.append(aux["peer_query_trunc_tail_mass"].detach().double().cpu().numpy())
+                stage_role_q_tail_list.append(aux["role_query_trunc_tail_mass"].detach().double().cpu().numpy())
+            if bundle is not None and "trunc_tail_mass" in bundle and len(bundle.get("eff_list", [])) > 0:
+                stage_final_q_tail_list.append(bundle["trunc_tail_mass"].detach().double().cpu().numpy())
 
             comp_info = prepare_posterior_component_terms(
                 base_pair_scores=base_pair,
@@ -2098,6 +2170,9 @@ def plot_spherical_mechanism_diagnostics(
     )
     top_rbar_arr = safe_concat_float(top_facet_rbar_samples)
     tail_rbar_arr = safe_concat_float(tail_facet_rbar_samples)
+    tail_r_kappa_arr = safe_concat_float(tail_facet_r_kappa_samples)
+    tail_kappa_bar_arr = safe_concat_float(tail_facet_kappa_bar_samples)
+    tail_offset_sd_arr = safe_concat_float(tail_facet_offset_sd_samples)
     top_kap_u_arr = safe_concat_float(top_facet_kap_unit_samples)
     tail_kap_u_arr = safe_concat_float(tail_facet_kap_unit_samples)
     beta_q_all = safe_concat_float(beta_q_all_list)
@@ -2872,6 +2947,9 @@ def plot_spherical_mechanism_diagnostics(
         "norm_diagnostics_all_queries": norm_summary_all,
         "norm_diagnostics_distorted_queries": norm_summary_distorted,
         "max_candidate_norm_sd_err": max_candidate_norm_sd_err,
+        "num_degenerate_raw_entities": num_degenerate_raw_entities,
+        "num_degenerate_raw_relations": num_degenerate_raw_relations,
+        "num_degenerate_pole_instances": num_degenerate_pole_instances,
         "transport_capture_mode": transport_capture_mode,
         "captured_rgcn_layers": [name for name, _ in rgcn_modules],
         "num_rgcn_message_instances": total_msg_instances,
@@ -2893,7 +2971,10 @@ def plot_spherical_mechanism_diagnostics(
         "pct_post_within_orthogonality_tol": pct_within_tol_post,
         "max_pole_norm_sd_err": max_pole_norm_sd_err,
         "num_parallel_transport_verified_instances": pt_valid_msg_instances,
+        "num_parallel_transport_near_antipodal_fallback_instances": pt_near_antipodal_instances,
         "max_parallel_transport_dst_abs_cos": max_pt_dst_abs_cos,
+        "max_parallel_transport_non_antipodal_dst_abs_cos": max_pt_non_antipodal_dst_abs_cos,
+        "max_parallel_transport_near_antipodal_dst_abs_cos": max_pt_near_antipodal_dst_abs_cos,
         "max_parallel_transport_isometry_rel_err": max_pt_isometry_rel_err,
         "pct_parallel_transport_dst_within_orthogonality_tol": (
             100.0 * float(pt_within_tol_dst_count) / float(pt_valid_msg_instances)
@@ -2942,12 +3023,28 @@ def plot_spherical_mechanism_diagnostics(
             "total_tail_facets_seen": total_tail_facets_seen,
             "top_facet_rbar_summary": safe_quantile_summary(top_rbar_arr),
             "tail_facet_rbar_summary": safe_quantile_summary(tail_rbar_arr),
+            "tail_facet_r_kappa_summary": safe_quantile_summary(tail_r_kappa_arr),
+            "tail_facet_kappa_bar_summary": safe_quantile_summary(tail_kappa_bar_arr),
+            "tail_evidence_offset_over_sqrt_d_summary": safe_quantile_summary(tail_offset_sd_arr),
+            "max_tail_shrinkage_identity_err": max_tail_shrinkage_identity_err,
             "top_facet_kappa_unit_summary": safe_quantile_summary(top_kap_u_arr),
             "tail_facet_kappa_unit_summary": safe_quantile_summary(tail_kap_u_arr),
             "sampled_top_rbar": top_rbar_arr,
             "sampled_tail_rbar": tail_rbar_arr,
+            "sampled_tail_r_kappa": tail_r_kappa_arr,
+            "sampled_tail_kappa_bar": tail_kappa_bar_arr,
+            "sampled_tail_offset_over_sqrt_d": tail_offset_sd_arr,
             "sampled_top_kappa_unit": top_kap_u_arr,
             "sampled_tail_kappa_unit": tail_kap_u_arr,
+        },
+        "multistage_truncation_discarded_mass": {
+            "relation_basis_pre_tilt_summary": safe_quantile_summary(pre_tilt_eps_arr),
+            "cross_channel_query_summary": safe_quantile_summary(safe_concat_float(stage_cross_tail_list)),
+            "peer_hop1_anchor_summary": safe_quantile_summary(safe_concat_float(stage_peer_anc_tail_list)),
+            "peer_hop2_subject_summary": safe_quantile_summary(safe_concat_float(stage_peer_sub_tail_list)),
+            "peer_channel_query_summary": safe_quantile_summary(safe_concat_float(stage_peer_q_tail_list)),
+            "range_channel_query_summary": safe_quantile_summary(safe_concat_float(stage_role_q_tail_list)),
+            "final_neural_mixture_query_summary": safe_quantile_summary(safe_concat_float(stage_final_q_tail_list)),
         },
         "_arrays": {
             "ranks_raw_reweighted": r_rawn,
@@ -3027,10 +3124,10 @@ def plot_regime_and_gate_diagnostics(
               `RELATE vMF P_post` with ±1 SE error bars, sample shares, and Macro-MRR).
       - `(b)` Empirical Bayes Gate Routing (`alpha(z | q)`) vs. Target Posterior Responsibility (`gamma_vMF(o*)`)
               across historical regimes (`Base P_0`, `Same-Rel`, `Cross-Rel`, `Peer Bridge`, `Range Prior`).
-      - `(c)` Spherical Resultant Tail Shrinkage (`R_bar = ||mu_j||_2 / sqrt(d)`): exact unit-sphere top facets
-              (`R_bar = 1`) vs. `(<= epsilon)`-mass residual tail facets (`R_bar in [0, 1)`), where directional
-              cancellation (`||sum_{u in F_tail} w_tilde_{q,u} kappa_q(u) e_hat_u||_2 <= max_u kappa_q(u) sqrt(d) R_bar`)
-              smoothly shrinks the conjugate tail natural parameter `eta_bar_{q,tail}` back toward `eta_0(q)` (`P_tail -> P_0`).
+      - `(c)` Concentration-Weighted Spherical Resultant Tail Shrinkage (`R_{kappa, tail}`): exact unit-sphere top facets
+              (`R = 1`) vs. `(<= epsilon)`-mass residual tail facets (`R_{kappa, tail} in [0, 1]`), satisfying the exact
+              algebraic identity `||eta_bar_{q,tail} - eta_0(q)||_2 = sqrt(d) * kappa_bar_{q,tail} * R_{kappa,tail}(q)`
+              (shrinking toward `eta_0(q)` as `kappa_bar_{q,tail} * R_{kappa,tail}(q) -> 0`).
     """
     if theme not in {"light", "dark"}:
         raise ValueError(f"Unsupported theme={theme!r}; expected 'light' or 'dark'.")
@@ -3225,10 +3322,14 @@ def plot_regime_and_gate_diagnostics(
         else:
             ax_b.text(0.5, 0.5, "Gate weights unavailable", transform=ax_b.transAxes, ha="center", va="center")
 
-        # ---- Panel (c): R_bar Spherical Resultant Tail Calibration ----
+        # ---- Panel (c): Concentration-Weighted Resultant R_{kappa, tail} Calibration ----
         ax_c = fig.add_subplot(gs[0, 2])
         rbar_info = report.get("rbar_calibration", {})
-        tail_rb = np.asarray(rbar_info.get("sampled_tail_rbar", np.empty(0)), dtype=np.float64)
+        tail_rk_raw = rbar_info.get("sampled_tail_r_kappa")
+        tail_rb = np.asarray(
+            tail_rk_raw if (tail_rk_raw is not None and len(tail_rk_raw) > 0) else rbar_info.get("sampled_tail_rbar", np.empty(0)),
+            dtype=np.float64,
+        )
         top_rb = np.asarray(rbar_info.get("sampled_top_rbar", np.empty(0)), dtype=np.float64)
         n_tail_tot = int(rbar_info.get("total_tail_facets_seen", 0))
         n_top_tot = int(rbar_info.get("total_top_facets_seen", 0))
@@ -3244,7 +3345,7 @@ def plot_regime_and_gate_diagnostics(
                 color=pal["green"],
                 lw=1.2,
                 ls="-",
-                label=rf"Top facets ($\bar{{R}}={med_top:.2f}$)",
+                label=rf"Top facets ($R_\kappa={med_top:.2f}$)",
             )
             has_any_rb = True
         if tail_rb.size > 0:
@@ -3257,15 +3358,15 @@ def plot_regime_and_gate_diagnostics(
                 color=pal["amber"],
                 lw=1.2,
                 ls="--",
-                label=rf"$\epsilon$-Tail ($\mathrm{{med}}\,\bar{{R}}={med_tail:.2f}$)",
+                label=rf"$\epsilon$-Tail ($\mathrm{{med}}\,R_\kappa={med_tail:.2f}$)",
             )
             has_any_rb = True
 
         ax_c.set_xlim(0.0, 1.05)
         ax_c.set_ylim(0.0, 1.05)
-        ax_c.set_xlabel(r"Resultant length $\bar{R} = \|\bar{\mu}_j\|_2 / \sqrt{d}$")
+        ax_c.set_xlabel(r"Weighted resultant $R_{\kappa,\mathrm{tail}}$")
         ax_c.set_ylabel("Empirical CDF")
-        ax_c.set_title(r"$\mathbf{(c)}$ $\bar{R}$-tail shrinkage", loc="left", fontsize=8.0, pad=4.0)
+        ax_c.set_title(r"$\mathbf{(c)}$ $R_{\kappa,\mathrm{tail}}$ shrinkage", loc="left", fontsize=8.0, pad=4.0)
         ax_c.set_title(f"tails={n_tail_tot:,}", loc="right", fontsize=6.1, style="italic", color=pal["muted"], pad=4.0)
         if has_any_rb:
             ax_c.legend(loc="upper left", fontsize=5.8)
