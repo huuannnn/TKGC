@@ -78,7 +78,7 @@ def measure_active_trainable_parameters(trainer: Trainer, sample_batch: Any) -> 
     """Count total `requires_grad` parameters vs. parameters actually participating in the loss graph.
 
     Evaluates a non-mutating forward+backward probe on `sample_batch` (restoring `model.training`
-    and clearing gradients in `finally:`) so inactive branches (e.g., `rel_normal_proj` when
+    and clearing gradients in `finally:`) so inactive branches (e.g., `rel_normal_weight` when
     equatorial projection is disabled, `process_prior` under neural gating, or `rel_decoder` when
     `rel_weight == 0`) are transparently separated from active parameters.
     """
@@ -303,16 +303,16 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
         ),
         AblationSpec(
             variant_id="B4_raw_static_counts",
-            display_name="Raw Static Persistence Edge Counts c_{r,tau} (w/o Innovation Filter)",
+            display_name="Raw Static Persistence Edge Counts |E_{r,tau}| (w/o Symmetric Transition Filter)",
             contribution_group="C2: Relation Dynamics",
             research_hypothesis=(
-                "Filtering adjacent-snapshot static persistence (Delta E_{r,tau} = E_{r,tau} \\ E_{r,tau-1}) prevents "
-                "persistent state edges from saturating the Negative-Binomial count likelihood toward long-memory kernels."
+                "Symmetric state-transition counts c_{r,tau}^Delta = |E_{r,tau} Delta E_{r,tau-1}| cancel frozen "
+                "persistent edges while preserving overdispersed regime-shift bursts for NB-Dirichlet allocation."
             ),
             target_regimes=("all", "repeat_in_window", "new_tail"),
             manipulation_check_metric="kernel_pairwise_tv_mean",
             primary_evidence_metric="post_mrr",
-            expected_mechanistic_signature="Drives NB likelihood & Dirichlet soft-counts with raw snapshot counts c_{r,tau}.",
+            expected_mechanistic_signature="Drives NB likelihood & Dirichlet soft-counts with raw snapshot counts |E_{r,tau}|.",
             model_overrides={"use_innovation_counts": False},
         ),
     ]
@@ -575,13 +575,13 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
             display_name="Pooled Marginal (1 - eps) Truncation & Single Merged Tail",
             contribution_group="C4: Conjugate vMF & Loss",
             research_hypothesis=(
-                "Channel-conditional (1 - eps) support selection on P(u | q, c) + per-channel conjugate tails "
-                "prevents high-mass Same-Rel facets from swallowing low-prior Peer/Range inductive facet support."
+                "Posterior-equibudget channel-conditional truncation (eps_ch = eps / C_act) + per-channel conjugate tails "
+                "retains active inductive support while folding negligible-prior channels into smooth channel tails."
             ),
             target_regimes=("new_tail", "unseen_pair", "all"),
             manipulation_check_metric="non_copy_inductive_cand_recall",
             primary_evidence_metric="new_tail_mrr",
-            expected_mechanistic_signature="Truncates on pooled marginal alpha(u|q); reduces non-copy inductive candidate recall.",
+            expected_mechanistic_signature="Truncates on pooled marginal alpha(u|q) with a single merged tail across channels.",
             model_overrides={"inductive_kwargs": {"use_channel_stratified_truncation": False}},
         ),
         AblationSpec(
