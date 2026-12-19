@@ -1622,6 +1622,7 @@ def plot_spherical_mechanism_diagnostics(
     ang_base_all_list: list[np.ndarray] = []
     ang_impostor_all_list: list[np.ndarray] = []
     half_peak_base_all_list: list[np.ndarray] = []
+    base_beta_all_list: list[np.ndarray] = []
     beta_q_all_list: list[np.ndarray] = []
     tilted_tv_emp_list: list[np.ndarray] = []
     tilted_tv_bound_list: list[np.ndarray] = []
@@ -1795,17 +1796,24 @@ def plot_spherical_mechanism_diagnostics(
                 if bundle is not None and bundle.get("precomputed_eta_comp") is not None
                 else model.ent_decoder.encode_pair_representations(q_sub_state, q_rel_state)
             ).detach().float()
+            eta_tilt_pairs = (
+                bundle.get("precomputed_eta_tilt").detach().float()
+                if bundle is not None and bundle.get("precomputed_eta_tilt") is not None
+                else eta_0_pairs * torch.rsqrt(1.0 + eta_0_pairs.square().sum(dim=-1, keepdim=True))
+            )
 
             e_unit = F.normalize(ent_state.detach().float(), dim=-1)
             eta_0_q = eta_0_pairs[q2p]
             eta_0_norm = eta_0_q.norm(dim=-1)
             beta_0_q = eta_0_norm.cpu().numpy().astype(np.float64)
-            beta_q_all_list.append(beta_0_q)
+            base_beta_all_list.append(beta_0_q)
+            beta_tilt_q = eta_tilt_pairs[q2p].norm(dim=-1).cpu().numpy().astype(np.float64)
+            beta_q_all_list.append(beta_tilt_q)
             hw_base_deg, _ = compute_vmf_half_peak_angle_deg(beta_0_q)
             half_peak_base_all_list.append(hw_base_deg)
 
-            # Empirical verification of conditional post-tilt TV bound:
-            #   ||P_{q, r^*} - P_tilde_{q, r^*}||_TV <= (eps_tilde_{r^*} * exp(2 * beta_q)) / ((1 - eps_tilde_{r^*}) + eps_tilde_{r^*} * exp(2 * beta_q))
+            # Empirical verification of post-tilt TV bound on B_{r^*} using the exact forward tilting parameter `eta_tilt_pairs`:
+            #   ||P_{q, r^*} - P_tilde_{q, r^*}||_TV <= (eps_tilde_{r^*} * exp(2 * beta_tilt(q))) / ((1 - eps_tilde_{r^*}) + eps_tilde_{r^*} * exp(2 * beta_tilt(q)))
             ind_comp = getattr(model, "inductive_composer", None)
             if ind_comp is not None and "evidence_log_kernel" in aux:
                 g_snaps = (
@@ -1853,7 +1861,7 @@ def plot_spherical_mechanism_diagnostics(
 
                                 act_p_ids = torch.nonzero(act_pr_tv, as_tuple=False).squeeze(-1)
                                 ent_f64 = ent_state.detach().double()
-                                eta_p_f64 = eta_0_pairs.double()
+                                eta_p_f64 = eta_tilt_pairs.double()
                                 beta_p_f64 = eta_p_f64.norm(dim=-1)
                                 pair_tv_emp = torch.full(
                                     (pair_q_tv.size(0),), float("nan"), device=ent_state.device, dtype=torch.float64
@@ -2175,6 +2183,7 @@ def plot_spherical_mechanism_diagnostics(
     tail_offset_sd_arr = safe_concat_float(tail_facet_offset_sd_samples)
     top_kap_u_arr = safe_concat_float(top_facet_kap_unit_samples)
     tail_kap_u_arr = safe_concat_float(tail_facet_kap_unit_samples)
+    base_beta_all = safe_concat_float(base_beta_all_list)
     beta_q_all = safe_concat_float(beta_q_all_list)
     tilted_tv_emp_arr = safe_concat_float(tilted_tv_emp_list)
     tilted_tv_bound_arr = safe_concat_float(tilted_tv_bound_list)
@@ -2994,6 +3003,7 @@ def plot_spherical_mechanism_diagnostics(
         "median_base_angle_non_copy_active_deg": float(np.median(ang_base_non_copy_active)) if ang_base_non_copy_active.size > 0 else float("nan"),
         "median_nearest_facet_angle_non_copy_active_deg": float(np.median(ang_nearest_non_copy_active)) if ang_nearest_non_copy_active.size > 0 else float("nan"),
         "base_half_peak_angle_summary_deg": safe_quantile_summary(hw_base_all),
+        "base_natural_beta_summary": safe_quantile_summary(base_beta_all),
         "beta_q_summary": safe_quantile_summary(beta_q_all),
         "tilted_basis_tv_verification": {
             "num_active_avail_rel_queries": int(tilted_tv_emp_arr.size),

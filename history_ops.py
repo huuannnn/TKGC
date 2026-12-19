@@ -109,12 +109,12 @@ class WindowDiffusionIndex:
            `P_tilde_{r'}(o | t) = P_{r'}(o | t) 1[o in B_{r'}] / P_{r'}(B_{r'})`
        with exact conditional total-variation error:
            `||P_{r'} - P_tilde_{r'}||_TV = 1 - P_{r'}(B_{r'}) = eps_tilde_{r'}`.
-    3. **Canonical Spherical Exponential Tilting with Concentration-Dependent TV Bound**:
+    3. **Repeat-Pole Orthogonal Unit-Ball Exponential Tilting with Non-Vacuous TV Bound**:
        Using `T_avail(r, r' | t)` renormalized strictly over `r' in R_avail(t)` (when non-empty) and
-       natural parameter `eta_0(q) in R^d` (`beta_q = ||eta_0(q)||_2`), candidates in `B_{r^*}` are
-       reweighted via `w_q(o) = exp(<eta_0(q), e_hat_o(t)> / sqrt(d)) = exp(beta_q * cos(theta(q, o)))`,
-       matching `ConvTransE`'s exact `1 / sqrt(d)` natural-parameter scaling and satisfying:
-           `||P_{q, r^*} - P_tilde_{q, r^*}||_TV <= (eps_tilde_{r^*} * exp(2 * beta_q)) / ((1 - eps_tilde_{r^*}) + eps_tilde_{r^*} * exp(2 * beta_q))`.
+       unit-ball repeat-orthogonal tilting parameter `eta_tilt(q) = eta_perp(q) / sqrt(1 + ||eta_perp(q)||_2^2)`
+       (`beta_tilt(q) = ||eta_tilt(q)||_2 in [0, 1)`), candidates in `B_{r^*}` are reweighted via
+       `w_q(o) = exp(<eta_tilt(q), e_hat_o(t)> / sqrt(d))`, matching `ConvTransE`'s `1 / sqrt(d)` scaling and satisfying:
+           `||P_{q, r^*} - P_tilde_{q, r^*}||_TV <= (eps_tilde_{r^*} * exp(2 * beta_tilt(q))) / ((1 - eps_tilde_{r^*}) + eps_tilde_{r^*} * exp(2 * beta_tilt(q))) < (e^2 * eps_tilde_{r^*}) / (1 + (e^2 - 1) * eps_tilde_{r^*})`.
     """
 
     def __init__(self, max_entries: int = 2048):
