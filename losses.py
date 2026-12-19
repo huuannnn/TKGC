@@ -388,7 +388,7 @@ class TKGLossComposer(nn.Module):
                 base_util = post_nll.new_ones(())
                 ent_nll = post_nll
 
-        predictive_loss = ent_nll + self.rel_weight * rel_nll
+        predictive_loss = ent_nll + (self.rel_weight * rel_nll if self.rel_weight > 0.0 else ent_nll.detach() * 0.0)
         total_loss = predictive_loss
         zero = total_loss.new_zeros(())
 
