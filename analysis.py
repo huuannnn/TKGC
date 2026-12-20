@@ -525,6 +525,7 @@ class RelationDynamicsVisualizer:
         innov_sum: Optional[np.ndarray] = None
         innov_valid_cnt: Optional[np.ndarray] = None
         has_innov_stream = False
+        overlay_mode = "none"
         router_sum: Optional[np.ndarray] = None
         delta_sum: Optional[np.ndarray] = None
         active_cnt: Optional[np.ndarray] = None
@@ -561,7 +562,13 @@ class RelationDynamicsVisualizer:
                     init_rel = raw_rel * torch.rsqrt(
                         raw_rel.square().mean(dim=-1, keepdim=True).clamp_min(1e-12)
                     )
-                    _rel_raw, aux = self.trainer.model.ratk(init_rel, g_graphs, g_times, target_time)
+                    ent_tbl = getattr(self.trainer.model, "ent_embedding", None)
+                    try:
+                        _rel_raw, aux = self.trainer.model.ratk(
+                            init_rel, g_graphs, g_times, target_time, entity_state=ent_tbl
+                        )
+                    except TypeError:
+                        _rel_raw, aux = self.trainer.model.ratk(init_rel, g_graphs, g_times, target_time)
                 else:
                     self.trainer.model(
                         history_graphs=history_graphs,
@@ -596,7 +603,19 @@ class RelationDynamicsVisualizer:
                 else:
                     hc_b = np.zeros((h_b, n_r), dtype=np.float64)
 
-                if "innovation_counts" in aux:
+                if "semantic_drift_deg" in aux:
+                    ic_b = _to_numpy(aux["semantic_drift_deg"]).astype(np.float64)
+                    if ic_b.shape == (n_r, h_b):
+                        ic_b = ic_b.T
+                    if "semantic_drift_valid_mask" in aux:
+                        iv_b = (_to_numpy(aux["semantic_drift_valid_mask"]) > 0)
+                        if iv_b.shape == (n_r, h_b):
+                            iv_b = iv_b.T
+                    else:
+                        iv_b = hc_b > 0
+                    has_innov_stream = True
+                    overlay_mode = "semantic_drift"
+                elif "innovation_counts" in aux:
                     ic_b = _to_numpy(aux["innovation_counts"]).astype(np.float64)
                     if ic_b.shape == (n_r, h_b):
                         ic_b = ic_b.T
@@ -609,9 +628,11 @@ class RelationDynamicsVisualizer:
                         if h_b > 1:
                             iv_b[0, :] = False
                     has_innov_stream = True
+                    overlay_mode = "hamming"
                 else:
                     ic_b = np.zeros((h_b, n_r), dtype=np.float64)
                     iv_b = np.zeros((h_b, n_r), dtype=bool)
+                    overlay_mode = "none"
 
                 if "kernel_delta" in aux:
                     delta_b = _to_numpy(aux["kernel_delta"]).astype(np.float64).reshape(-1)
@@ -759,12 +780,17 @@ class RelationDynamicsVisualizer:
                 ),
             ]
             if innov_counts is not None:
+                overlay_lbl = (
+                    r"Semantic drift $\angle(\hat{h}_{r,\mathrm{prev}},\hat{h}_{r,\tau})$ (deg)"
+                    if overlay_mode == "semantic_drift"
+                    else r"Hamming transitions $|\mathcal{E}_{r,\tau}\triangle\mathcal{E}_{r,\tau-1}|$"
+                )
                 legend_handles.extend(
                     [
                         Patch(facecolor=bar_col, alpha=0.55, edgecolor="none", label=r"Active edges $|\mathcal{E}_{r,\tau}|$"),
                         Line2D(
                             [], [], color=innov_col, linewidth=1.35, marker="s", markersize=3.2,
-                            label=r"Hamming transitions $|\mathcal{E}_{r,\tau}\triangle\mathcal{E}_{r,\tau-1}|$",
+                            label=overlay_lbl,
                         ),
                     ]
                 )
@@ -788,7 +814,7 @@ class RelationDynamicsVisualizer:
                 ncols,
                 figure=fig,
                 top=1.0 - header_inches / fig_h,
-                wspace=0.25,
+                wspace=0.33 if (innov_counts is not None and overlay_mode == "semantic_drift") else 0.25,
                 hspace=0.38,
             )
 
@@ -877,11 +903,15 @@ class RelationDynamicsVisualizer:
                     zorder=2,
                 )
                 bot_max = float(counts_r.max()) if counts_r.size else 0.0
-                if innov_counts is not None:
+                if innov_counts is not None and overlay_mode == "semantic_drift":
+                    ax_bot.set_ylabel("Active edges", fontsize=8.4, color=fg)
+                    ax_bot.yaxis.set_major_locator(MaxNLocator(nbins=3))
+                    ax_bot.set_ylim(bottom=0.0, top=max(bot_max * 1.15, 1.0))
                     innov_r = innov_counts[:, r]
                     val_m = np.isfinite(innov_r)
                     if np.any(val_m):
-                        ax_bot.plot(
+                        ax_drift = ax_bot.twinx()
+                        ax_drift.plot(
                             x[val_m],
                             innov_r[val_m],
                             color=innov_col,
@@ -890,15 +920,38 @@ class RelationDynamicsVisualizer:
                             markersize=3.0,
                             zorder=4,
                         )
-                        bot_max = max(bot_max, float(np.nanmax(innov_r[val_m])))
-                ax_bot.set_ylabel("Edges / transitions", fontsize=8.4, color=fg)
+                        d_max = max(float(np.nanmax(innov_r[val_m])) * 1.25, 0.5)
+                        ax_drift.set_ylim(bottom=0.0, top=d_max)
+                        ax_drift.yaxis.set_major_locator(MaxNLocator(nbins=3))
+                        ax_drift.set_ylabel("Drift (deg)", fontsize=7.8, color=innov_col)
+                        ax_drift.tick_params(axis="y", labelsize=7.4, colors=innov_col)
+                        ax_drift.spines["top"].set_visible(False)
+                        ax_drift.spines["left"].set_visible(False)
+                        ax_drift.spines["right"].set_color(innov_col)
+                        ax_drift.spines["right"].set_alpha(0.45)
+                else:
+                    if innov_counts is not None:
+                        innov_r = innov_counts[:, r]
+                        val_m = np.isfinite(innov_r)
+                        if np.any(val_m):
+                            ax_bot.plot(
+                                x[val_m],
+                                innov_r[val_m],
+                                color=innov_col,
+                                linewidth=1.35,
+                                marker="s",
+                                markersize=3.0,
+                                zorder=4,
+                            )
+                            bot_max = max(bot_max, float(np.nanmax(innov_r[val_m])))
+                    ax_bot.set_ylabel("Edges / transitions", fontsize=8.4, color=fg)
+                    ax_bot.yaxis.set_major_locator(MaxNLocator(nbins=3))
+                    ax_bot.set_ylim(bottom=0.0, top=max(bot_max * 1.15, 1.0))
                 ax_bot.set_xlabel(
                     r"Relative historical lag $\Delta = (t - t_\tau) / \Delta t$ ($1 =$ most recent)",
                     fontsize=8.4,
                     color=muted_fg,
                 )
-                ax_bot.yaxis.set_major_locator(MaxNLocator(nbins=3))
-                ax_bot.set_ylim(bottom=0.0, top=max(bot_max * 1.15, 1.0))
                 ax_bot.set_xticks(xticks)
                 ax_bot.set_xlim(float(x[0]) - x_pad, float(x[-1]) + x_pad)
                 ax_bot.tick_params(which="both", top=False, right=False, labelsize=8.0, colors=fg)
@@ -956,7 +1009,13 @@ class RelationDynamicsVisualizer:
                     init_rel = raw_rel * torch.rsqrt(
                         raw_rel.square().mean(dim=-1, keepdim=True).clamp_min(1e-12)
                     )
-                    _rel_raw, aux = self.trainer.model.ratk(init_rel, g_graphs, g_times, target_time)
+                    ent_tbl = getattr(self.trainer.model, "ent_embedding", None)
+                    try:
+                        _rel_raw, aux = self.trainer.model.ratk(
+                            init_rel, g_graphs, g_times, target_time, entity_state=ent_tbl
+                        )
+                    except TypeError:
+                        _rel_raw, aux = self.trainer.model.ratk(init_rel, g_graphs, g_times, target_time)
                 else:
                     self.trainer.model(
                         history_graphs=history_graphs,

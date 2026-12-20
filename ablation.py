@@ -277,45 +277,45 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
         ),
         AblationSpec(
             variant_id="B2_prior_only_no_dirichlet",
-            display_name="w/o Dirichlet Soft-Count Update (Static Prior pi_{r,0})",
+            display_name="w/o Neural Evidence Dirichlet Update (Semantic Prior pi_{r,0})",
             contribution_group="C2: Relation Dynamics",
             research_hypothesis=(
-                "Online causal Negative-Binomial soft-count updates Dirichlet(alpha_r + n_hat_r(t)) adapt process "
-                "weights pi_r(t) to active window dynamics beyond time-invariant relation priors pi_{r,0}."
+                "Additive neural semantic evidence accumulation Dirichlet(alpha_{r,0} + sum_{tau in T_r^+} e_{r,tau}) "
+                "adapts process weights pi_r(t) to active window semantics beyond static relation priors pi_{r,0}."
             ),
             target_regimes=("all", "repeat_in_window", "new_tail"),
             manipulation_check_metric="pi_prior_post_l1_mean",
             primary_evidence_metric="post_mrr",
-            expected_mechanistic_signature="Intervention check: pi_prior_post_l1_mean = 0; tests predictive gain of online adaptation.",
+            expected_mechanistic_signature="Intervention check: pi_prior_post_l1_mean = 0; tests predictive gain of online semantic evidence.",
             model_overrides={"use_dirichlet_posterior": False, "process_allocation_mode": "prior"},
         ),
         AblationSpec(
             variant_id="B3_neural_process_gate",
-            display_name="Neural Softmax Process Gate (w/o NB Likelihood & Dirichlet)",
+            display_name="Pooled Softmax Process Gate (w/o Conjugate Dirichlet Evidence)",
             contribution_group="C2: Relation Dynamics",
             research_hypothesis=(
-                "Generative Negative-Binomial one-step count likelihood + Dirichlet soft-count posterior allocation "
-                "outperforms a capacity-matched pure R^{3d} -> 4 neural softmax gate over identical 4-family kernels."
+                "Conjugate Dirichlet prior-plus-evidence accumulation (gracefully shrinking toward pi_{r,0} under sparse support) "
+                "outperforms a capacity-matched pooled neural softmax gate over identical 4-family semantic operators."
             ),
             target_regimes=("all", "repeat_in_window", "new_tail"),
             manipulation_check_metric="pi_entropy_mean",
             primary_evidence_metric="post_mrr",
-            expected_mechanistic_signature="Replaces NB-Dirichlet posterior with Softmax(MLP([e_id || h_level || h_drift])).",
+            expected_mechanistic_signature="Replaces conjugate Dirichlet evidence update with Softmax(mean_{tau} psi_theta(z_{r,tau})).",
             model_overrides={"process_allocation_mode": "neural_gate"},
         ),
         AblationSpec(
-            variant_id="B4_raw_static_counts",
-            display_name="Raw Static Persistence Edge Counts |E_{r,tau}| (w/o Symmetric Transition Filter)",
+            variant_id="B4_no_entity_role_semantics",
+            display_name="w/o Entity-Grounded Domain-Range Spherical Semantics (Co-Occurrence Only)",
             contribution_group="C2: Relation Dynamics",
             research_hypothesis=(
-                "Symmetric state-transition counts c_{r,tau}^Delta = |E_{r,tau} Delta E_{r,tau-1}| cancel frozen "
-                "persistent edges while preserving overdispersed regime-shift bursts for NB-Dirichlet allocation."
+                "Grounding per-snapshot relation states in spherical Domain-Range entity prototypes (mu_dom, mu_rng in conv(S_d)) "
+                "captures semantic type concentration and role shifts invisible to entity-blind relational co-occurrence."
             ),
-            target_regimes=("all", "repeat_in_window", "new_tail"),
-            manipulation_check_metric="kernel_pairwise_tv_mean",
+            target_regimes=("all", "new_tail", "unseen_pair"),
+            manipulation_check_metric="rel_state_drift_deg_mean",
             primary_evidence_metric="post_mrr",
-            expected_mechanistic_signature="Drives NB likelihood & Dirichlet soft-counts with raw snapshot counts |E_{r,tau}|.",
-            model_overrides={"use_innovation_counts": False},
+            expected_mechanistic_signature="Zeros Domain-Range entity role prototypes in GlobalRelationDynamics while keeping co-occurrence.",
+            model_overrides={"use_entity_role_semantics": False},
         ),
     ]
 
@@ -1159,9 +1159,18 @@ class AblationMechanismCollector:
                 if getattr(model, "ratk", None) is not None and "relation_dynamics_global" in aux:
                     ratk_mod = model.ratk
                     raw_r = int(ratk_mod.raw_num_rels)
-                    ids = torch.arange(raw_r, device=ent_post.device)
-                    alpha_0 = F.softplus(ratk_mod.process_prior(ratk_mod.dynamics_identity(ids))).to(torch.float64) + 1e-2
-                    pi_0 = alpha_0 / alpha_0.sum(dim=-1, keepdim=True)
+                    if "relation_dynamics_prior" in aux:
+                        pi_0 = aux["relation_dynamics_prior"][:raw_r].to(torch.float64)
+                    elif hasattr(ratk_mod, "dynamics_identity"):
+                        ids = torch.arange(raw_r, device=ent_post.device)
+                        alpha_0 = F.softplus(ratk_mod.process_prior(ratk_mod.dynamics_identity(ids))).to(torch.float64) + 1e-2
+                        pi_0 = alpha_0 / alpha_0.sum(dim=-1, keepdim=True)
+                    else:
+                        raw_rb = model.relation_embedding()[:raw_r]
+                        if getattr(model, "spherical_manifold", True) or getattr(model, "euclidean_l2_norm", False):
+                            raw_rb = raw_rb * torch.rsqrt(raw_rb.square().mean(dim=-1, keepdim=True).clamp_min(1e-12))
+                        alpha_0 = F.softplus(ratk_mod.process_prior(raw_rb)).to(torch.float64) + 1e-2
+                        pi_0 = alpha_0 / alpha_0.sum(dim=-1, keepdim=True)
                     pi_t = aux["relation_dynamics_global"][:raw_r].to(torch.float64)
                     ent_pi = -(pi_t.clamp_min(1e-15) * pi_t.clamp_min(1e-15).log()).sum(dim=-1)
                     pi_entropy_list.append(float(ent_pi.mean().item()))
