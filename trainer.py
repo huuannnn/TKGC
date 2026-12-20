@@ -191,7 +191,12 @@ class Trainer:
             global_history_times,
         )
 
-    def _forward_batch(self, batch, return_pair_only: bool = False):
+    def _forward_batch(
+        self,
+        batch,
+        return_pair_only: bool = False,
+        sparse_loss_targets: bool = False,
+    ):
         (
             history_graphs,
             target_quads,
@@ -205,6 +210,8 @@ class Trainer:
         kw = {}
         if return_pair_only and getattr(self.model, "_supports_pair_only", False):
             kw["_return_pair_only"] = True
+        if sparse_loss_targets and getattr(self.model, "_supports_sparse_loss_targets", False):
+            kw["_sparse_loss_targets"] = True
 
         out = self.model(
             history_graphs=history_graphs,
@@ -230,7 +237,9 @@ class Trainer:
         if train:
             self.optimizer.zero_grad()
 
-        ent_score, rel_score, target_quads = self._forward_batch(batch, return_pair_only=True)
+        ent_score, rel_score, target_quads = self._forward_batch(
+            batch, return_pair_only=True, sparse_loss_targets=True
+        )
 
         loss, components = self.loss_composer(
             ent_score=ent_score,

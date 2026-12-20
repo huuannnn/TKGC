@@ -89,7 +89,9 @@ def measure_active_trainable_parameters(trainer: Trainer, sample_batch: Any) -> 
     try:
         model.train()
         trainer.optimizer.zero_grad(set_to_none=True)
-        ent_score, rel_score, target_quads = trainer._forward_batch(sample_batch, return_pair_only=True)
+        ent_score, rel_score, target_quads = trainer._forward_batch(
+            sample_batch, return_pair_only=True, sparse_loss_targets=True
+        )
         loss, _ = trainer.loss_composer(
             ent_score=ent_score,
             rel_score=rel_score,

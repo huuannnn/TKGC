@@ -221,6 +221,83 @@ class TKGLossComposer(nn.Module):
             pos_q.new_zeros(pos_q.shape),
         )
 
+    @staticmethod
+    def _sparse_ans_masked_nll(
+        ans_log_post: torch.Tensor,
+        p_ans: torch.Tensor,
+        o_ans: torch.Tensor,
+        num_pairs: int,
+        q_to_pair: torch.Tensor,
+        targets: torch.Tensor,
+        mask_true_answers: bool = True,
+        dense_fallback_pairs: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Exact filtered categorical mixture NLL from sparse positive-answer log-probabilities.
+
+        Given exact normalized mixture log-probabilities `ans_log_post[k] = log P_post(o_ans[k] | p_ans[k])`
+        over unique snapshot-positive pairs `(p_ans[k], o_ans[k])` (`sum_{o in E} P_post(o | p) == 1`),
+        computes for each query `i` with `p = q_to_pair[i]` and `o_i = targets[i]`:
+            `-log P_post(o_i | p, E_i) = -log P_post(o_i | p) + log(1 - sum_{o' in A_p \\ {o_i}} P_post(o' | p))`
+        in `float64` precision (identically `-log P_post(o_i | p)` whenever `|A_p| == 1` or `not mask_true_answers`).
+        If any multi-answer pair approaches saturation (`sum_{o' in A_p} P_post(o' | p) > 1 - 1e-6`),
+        `dense_fallback_pairs = (fb_pair_ids, fb_dense_log_probs)` supplies exact log-sum-exp over `E \\ A_p`.
+        """
+        n_q = targets.size(0)
+        if n_q == 0:
+            empty = ans_log_post.new_empty(0)
+            return empty, empty
+
+        # Map each query `(q_to_pair[i], targets[i])` to its index in sorted unique `(p_ans, o_ans)` (0 CPU-GPU sync!)
+        if o_ans.numel() == 0:
+            empty = ans_log_post.new_zeros(n_q)
+            return empty, empty
+        max_ent = torch.maximum(o_ans.max(), targets.max()) + 1
+        ans_keys = p_ans * max_ent + o_ans
+        q_keys = q_to_pair * max_ent + targets
+        q_ans_idx = torch.searchsorted(ans_keys, q_keys).clamp(max=ans_keys.numel() - 1)
+        log_ppost_tgt = ans_log_post[q_ans_idx]
+
+        if not mask_true_answers:
+            return -log_ppost_tgt, log_ppost_tgt
+
+        # Compute `1 - sum_{o' in A_p \ {o_i}} P_post(o' | p)` purely on device in float64 (N_ans ~ 10^3, <0.02ms, 0 sync)
+        ans_cnt = torch.bincount(p_ans, minlength=num_pairs)
+        q_cnt = ans_cnt[q_to_pair]
+        p_post_ans_f64 = ans_log_post.to(torch.float64).exp()
+        pair_true_sum_f64 = p_post_ans_f64.new_zeros(num_pairs).index_add(0, p_ans, p_post_ans_f64)
+        other_true_sum_f64 = (pair_true_sum_f64[q_to_pair] - p_post_ans_f64[q_ans_idx]).clamp(min=0.0)
+        denom_f64 = (1.0 - other_true_sum_f64).clamp_min(1e-30)
+        log_denom = denom_f64.log().to(ans_log_post.dtype)
+        per_q_nll = torch.where(q_cnt > 1, -log_ppost_tgt + log_denom, -log_ppost_tgt)
+
+        if dense_fallback_pairs is not None:
+            fb_pids, fb_dense_scores = dense_fallback_pairs
+            if fb_pids.numel() > 0:
+                p_to_fb = torch.full((num_pairs,), -1, device=p_ans.device, dtype=torch.long)
+                p_to_fb[fb_pids] = torch.arange(fb_pids.numel(), device=p_ans.device)
+                ans_fb = p_to_fb[p_ans]
+                m_ans_fb = ans_fb >= 0
+                masked_fb = fb_dense_scores.clone()
+                if bool(m_ans_fb.any()):
+                    masked_fb[ans_fb[m_ans_fb], o_ans[m_ans_fb]] = -torch.inf
+                lse_neg_fb = torch.logsumexp(masked_fb, dim=-1)
+                q_fb = p_to_fb[q_to_pair]
+                is_q_fb = q_fb >= 0
+                if bool(is_q_fb.any()):
+                    qi = torch.nonzero(is_q_fb, as_tuple=False).squeeze(-1)
+                    fbi = q_fb[qi]
+                    pos_fb = fb_dense_scores[fbi, targets[qi]]
+                    lse_q_fb = lse_neg_fb[fbi]
+                    exact_fb_nll = torch.where(
+                        torch.isfinite(lse_q_fb),
+                        F.softplus(lse_q_fb - pos_fb),
+                        pos_fb.new_zeros(pos_fb.shape),
+                    )
+                    per_q_nll = per_q_nll.clone()
+                    per_q_nll[qi] = exact_fb_nll
+
+        return per_q_nll, log_ppost_tgt
+
     def _responsibility_weighted_base_nll(
         self,
         per_q_base_nll: torch.Tensor,
@@ -273,6 +350,7 @@ class TKGLossComposer(nn.Module):
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         aux = auxiliary if isinstance(auxiliary, dict) else {}
         pair_scores = aux.get("pair_ent_score", None)
+        ans_post_log_prob = aux.get("ans_post_log_prob", None)
         comp_pair_scores = aux.get("comp_pair_ent_score", None)
         q_to_pair = aux.get("q_to_pair", None)
         mix_w = aux.get("facet_mixture_weights", None)
@@ -281,11 +359,89 @@ class TKGLossComposer(nn.Module):
         target_ent = target_quads[:, 2]
         target_rel = target_quads[:, 1]
 
+        use_sparse_fast = (
+            torch.is_tensor(ans_post_log_prob)
+            and torch.is_tensor(q_to_pair)
+            and ("ans_pair_idx" in aux)
+            and ("ans_ent_idx" in aux)
+        )
         use_pair_fast = torch.is_tensor(pair_scores) and torch.is_tensor(q_to_pair)
         standalone_base_nll = None
         resp_base_nll = None
 
-        if use_pair_fast:
+        if use_sparse_fast:
+            p_ans = aux["ans_pair_idx"]
+            o_ans = aux["ans_ent_idx"]
+            rel_rows = aux.get("ans_rel_rows", None)
+            rel_cols = aux.get("ans_rel_cols", None)
+            num_pairs_sp = int(aux.get("num_unique_pairs", int(q_to_pair.max().item()) + 1 if q_to_pair.numel() > 0 else 0))
+            if self.mask_true_answers:
+                if rel_rows is None or rel_cols is None:
+                    _, _, rel_rows, rel_cols = TrueAnswerMasker.cached_pair_answer_masks(
+                        target_quads, q_to_pair
+                    )
+                rel_masked = rel_score.clone()
+                rel_masked[rel_rows, rel_cols] = -torch.inf
+                rel_nll = self.rel_loss_fn(rel_masked, target_rel)
+            else:
+                rel_nll = self.rel_loss_fn(rel_score, target_rel)
+
+            per_q_post, log_ppost_tgt = self._sparse_ans_masked_nll(
+                ans_post_log_prob,
+                p_ans,
+                o_ans,
+                num_pairs_sp,
+                q_to_pair,
+                target_ent,
+                mask_true_answers=self.mask_true_answers,
+                dense_fallback_pairs=aux.get("ans_dense_fallback_pairs", None),
+            )
+            post_nll = per_q_post.mean()
+
+            if torch.is_tensor(comp_pair_scores):
+                log_p0_pair = F.log_softmax(comp_pair_scores, dim=-1)
+                per_q_base_std = (
+                    self._pair_masked_nll(log_p0_pair, q_to_pair, target_ent, p_ans, o_ans)
+                    if self.mask_true_answers
+                    else -log_p0_pair[q_to_pair, target_ent]
+                )
+                standalone_base_nll = per_q_base_std.mean().detach()
+                log_p0_tgt = log_p0_pair[q_to_pair, target_ent]
+                resp_nll_det, base_util = self._responsibility_weighted_base_nll(
+                    per_q_base_std.detach(), log_p0_tgt, log_ppost_tgt, comp_log_alpha=comp_log_alpha, mix_w=mix_w
+                )
+                resp_base_nll = resp_nll_det.detach()
+
+                win_rep = aux.get("window_repeat_pairs", None)
+                if (
+                    self.complementary_base_loss
+                    and torch.is_tensor(win_rep)
+                    and win_rep.ndim == 2
+                    and win_rep.size(0) > 0
+                ):
+                    rep_p, rep_o = win_rep[:, 0], win_rep[:, 1]
+                    if self.mask_true_answers and p_ans is not None and o_ans is not None:
+                        all_p = torch.cat((p_ans, rep_p), dim=0)
+                        all_o = torch.cat((o_ans, rep_o), dim=0)
+                    else:
+                        all_p, all_o = rep_p, rep_o
+                    per_q_base = self._pair_masked_nll(
+                        log_p0_pair, q_to_pair, target_ent, all_p, all_o
+                    )
+                else:
+                    per_q_base = per_q_base_std
+                full_base_nll = per_q_base.mean()
+                if self.base_weight > 0.0:
+                    base_nll = full_base_nll
+                    ent_nll = post_nll + self.base_weight * base_nll
+                else:
+                    base_nll = post_nll.detach() * 0.0
+                    ent_nll = post_nll
+            else:
+                base_nll = post_nll.detach() * 0.0
+                base_util = post_nll.new_ones(())
+                ent_nll = post_nll
+        elif use_pair_fast:
             if self.mask_true_answers:
                 p_ans, o_ans, rel_rows, rel_cols = TrueAnswerMasker.cached_pair_answer_masks(
                     target_quads, q_to_pair
