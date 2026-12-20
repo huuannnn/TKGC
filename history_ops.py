@@ -533,13 +533,14 @@ class WindowDiffusionIndex:
         ent_norm: torch.Tensor,
         k_per_req: int,
         num_rels: int,
+        inv_sqrt_d_override: float | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Exponentially Tilted Query-Aligned Basis Retrieval in tiled `O(|P| * M * B_r)` batched GEMM.
 
         Given truncated relation target prior `P_tilde_{r^*}(o | t)` over `o in B_{r^*}` and neural
-        query natural parameter `eta_0(p) in R^d`, tilts `P_tilde_{r^*}` by the canonical inner product
-        `<eta_0(p), e_hat_o(t)> / sqrt(d) = beta_p * cos(theta(p, o))` (`beta_p = ||eta_0(p)||_2`):
-            `log w(o | p, r^*) = log P_tilde_{r^*}(o | t) + <eta_0(p), e_hat_o(t)> / sqrt(d)`
+        query natural parameter `eta_0(p)` (either `32`-D linear or `104`-D Veronese-augmented), tilts
+        `P_tilde_{r^*}` by `<eta_0(p), e_hat_o(t)> * inv_sqrt_d`:
+            `log w(o | p, r^*) = log P_tilde_{r^*}(o | t) + <eta_0(p), e_hat_o(t)> * inv_sqrt_d`
         and returns the top-`k_per_req` tilted basis candidates, their normalized tilted probabilities,
         and their exact pre-tilt prior mass `req_weight * P_tilde_{r^*}(o | t)`.
         """
@@ -553,7 +554,11 @@ class WindowDiffusionIndex:
             return empty_l, empty_l, empty_l, empty_l, empty_f, empty_f
 
         d = ent_norm.size(-1)
-        inv_sqrt_d = 1.0 / math.sqrt(float(d))
+        inv_sqrt_d = (
+            float(inv_sqrt_d_override)
+            if inv_sqrt_d_override is not None
+            else (1.0 / math.sqrt(float(d)))
+        )
         top_rel = role_topo["top_rel"]
         cnt_top = role_topo["cnt_top"]
         rk_top = role_topo["rk_top"]
@@ -688,6 +693,7 @@ class WindowDiffusionIndex:
         query_eta: torch.Tensor | None = None,
         query_target_dir: torch.Tensor | None = None,
         ent_norm: torch.Tensor | None = None,
+        tilt_scale: float | None = None,
         mass_eps: float = 0.05,
         diffused_rel_topk: int = 3,
         use_cross: bool = True,
@@ -997,7 +1003,11 @@ class WindowDiffusionIndex:
                                             # Single canonical exponential tilting normalization over novel peer support:
                                             #   P_tilde_{q, peer}(o) = Softmax_o(log M_peer(o | q) + <eta_0(q), e_hat_o(t)> / sqrt(d))
                                             if use_spherical_align:
-                                                inv_sqrt_d = 1.0 / math.sqrt(float(ent_norm.size(-1)))
+                                                inv_sqrt_d = (
+                                                    float(tilt_scale)
+                                                    if tilt_scale is not None
+                                                    else (1.0 / math.sqrt(float(ent_norm.size(-1))))
+                                                )
                                                 tilt_dot = (
                                                     q_tilt_vec[pop_pair].to(dtype) * ent_norm[pop_obj]
                                                 ).sum(dim=-1) * inv_sqrt_d
@@ -1084,6 +1094,7 @@ class WindowDiffusionIndex:
                                             ent_norm,
                                             k_per_req=max(int(basis_facets), 1),
                                             num_rels=num_rels,
+                                            inv_sqrt_d_override=tilt_scale,
                                         )
                                     )
                                 else:
@@ -1201,6 +1212,7 @@ class WindowDiffusionIndex:
                                     ent_norm,
                                     k_per_req=k_role_fetch,
                                     num_rels=num_rels,
+                                    inv_sqrt_d_override=tilt_scale,
                                 )
                             )
                             if pr_r.numel() > 0:

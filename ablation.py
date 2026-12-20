@@ -1416,8 +1416,17 @@ class AblationMechanismCollector:
 
                             pair_q = aux["_qual_pair_queries"]
                             eta_t_p = fb["precomputed_eta_tilt"].to(torch.float64)
-                            ent_d = ent_state.to(torch.float64)
-                            inv_sd = 1.0 / math.sqrt(float(ent_d.size(-1)))
+                            ent_raw_d = ent_state.to(torch.float64)
+                            inv_sd = 1.0 / math.sqrt(float(ent_raw_d.size(-1)))
+                            if eta_t_p.size(-1) > ent_raw_d.size(-1):
+                                ent_d = torch.cat((ent_raw_d, analysis._s4_veronese_9_diag(ent_raw_d)), dim=-1)
+                            else:
+                                ent_d = ent_raw_d
+                            beta_bound_p = (
+                                fb["precomputed_tilt_beta_bound"].to(torch.float64)
+                                if fb.get("precomputed_tilt_beta_bound") is not None
+                                else eta_t_p.norm(dim=-1)
+                            )
                             p_rels = pair_q[:, 1]
                             uniq_r = torch.unique(p_rels)
                             tv_emp_p = np.full(num_pairs, np.nan, dtype=np.float64)
@@ -1433,13 +1442,14 @@ class AblationMechanismCollector:
                                 eps_r = float(p_full[~keep_r].sum().item())
                                 p_rows = torch.nonzero(p_rels == r_id, as_tuple=False).squeeze(-1)
                                 eta_sub = eta_t_p[p_rows]
-                                beta_sub = eta_sub.norm(dim=-1)
+                                beta_sub = beta_bound_p[p_rows]
                                 dots = (eta_sub @ ent_d[u_dst_r[mask_u]].T) * inv_sd
                                 log_w = (p_full.clamp_min(1e-300).log())[None, :] + dots
                                 w_full = F.softmax(log_w, dim=-1)
                                 disc_post = w_full[:, ~keep_r].sum(dim=-1)
-                                max_ent_rad = float((ent_d[u_dst_r[mask_u]].norm(dim=-1) * inv_sd).max().item())
-                                exp_span = (2.0 * max_ent_rad * beta_sub).clamp(max=80.0).exp()
+                                max_ent_rad = float((ent_raw_d[u_dst_r[mask_u]].norm(dim=-1) * inv_sd).max().item())
+                                max_rad_scale = max(max_ent_rad, max_ent_rad * max_ent_rad)
+                                exp_span = (2.0 * max_rad_scale * beta_sub).clamp(max=80.0).exp()
                                 bnd = (eps_r * exp_span) / ((1.0 - eps_r) + eps_r * exp_span).clamp_min(1e-300)
                                 tv_emp_p[p_rows.cpu().numpy()] = disc_post.detach().cpu().numpy()
                                 tv_bnd_p[p_rows.cpu().numpy()] = bnd.detach().cpu().numpy()

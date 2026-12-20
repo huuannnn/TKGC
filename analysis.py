@@ -1830,13 +1830,18 @@ def plot_spherical_mechanism_diagnostics(
                 if bundle is not None and bundle.get("precomputed_eta_tilt") is not None
                 else eta_0_pairs * torch.rsqrt(1.0 + eta_0_pairs.square().sum(dim=-1, keepdim=True))
             )
+            tilt_beta_bound_pairs = (
+                bundle.get("precomputed_tilt_beta_bound").detach().float()
+                if bundle is not None and bundle.get("precomputed_tilt_beta_bound") is not None
+                else eta_tilt_pairs.norm(dim=-1)
+            )
 
             e_unit = F.normalize(ent_state.detach().float(), dim=-1)
             eta_0_q = eta_0_pairs[q2p]
             eta_0_norm = eta_0_q.norm(dim=-1)
             beta_0_q = eta_0_norm.cpu().numpy().astype(np.float64)
             base_beta_all_list.append(beta_0_q)
-            beta_tilt_q = eta_tilt_pairs[q2p].norm(dim=-1).cpu().numpy().astype(np.float64)
+            beta_tilt_q = tilt_beta_bound_pairs[q2p].cpu().numpy().astype(np.float64)
             beta_q_all_list.append(beta_tilt_q)
             hw_base_deg, _ = compute_vmf_half_peak_angle_deg(beta_0_q)
             half_peak_base_all_list.append(hw_base_deg)
@@ -1889,9 +1894,13 @@ def plot_spherical_mechanism_diagnostics(
                                 keep_u_mask[r_topo_tv["top_idx"]] = True
 
                                 act_p_ids = torch.nonzero(act_pr_tv, as_tuple=False).squeeze(-1)
-                                ent_f64 = ent_state.detach().double()
+                                ent_raw_f64 = ent_state.detach().double()
                                 eta_p_f64 = eta_tilt_pairs.double()
-                                beta_p_f64 = eta_p_f64.norm(dim=-1)
+                                if eta_p_f64.size(-1) > ent_raw_f64.size(-1):
+                                    ent_f64 = torch.cat((ent_raw_f64, _s4_veronese_9_diag(ent_raw_f64)), dim=-1)
+                                else:
+                                    ent_f64 = ent_raw_f64
+                                beta_p_f64 = tilt_beta_bound_pairs.double()
                                 pair_tv_emp = torch.full(
                                     (pair_q_tv.size(0),), float("nan"), device=ent_state.device, dtype=torch.float64
                                 )
