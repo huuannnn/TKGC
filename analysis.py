@@ -1183,24 +1183,6 @@ def verify_temporal_causality(
     }
 
 
-def _s4_veronese_9_diag(v: torch.Tensor) -> torch.Tensor:
-    """Exact orthonormal traceless quadratic Veronese lift `psi_2 : (R^4)^M -> (R^9)^M` matching `ConvTransE`."""
-    d = v.size(-1)
-    m_blocks = d // 4
-    vv = v.reshape(*v.shape[:-1], m_blocks, 4)
-    x0, x1, x2, x3 = vv.unbind(dim=-1)
-    s0, s1, s2, s3 = x0 * x0, x1 * x1, x2 * x2, x3 * x3
-    d0 = (s0 - s1) * 0.7071067811865475
-    d1 = (s0 + s1 - 2.0 * s2) * 0.4082482904638631
-    d2 = (s0 + s1 + s2 - 3.0 * s3) * 0.2886751345948129
-    rt2 = 1.4142135623730951
-    out = torch.stack(
-        (d0, d1, d2, rt2 * x0 * x1, rt2 * x0 * x2, rt2 * x0 * x3, rt2 * x1 * x2, rt2 * x1 * x3, rt2 * x2 * x3),
-        dim=-1,
-    )
-    return out.reshape(*v.shape[:-1], m_blocks * 9)
-
-
 def prepare_posterior_component_terms(
     base_pair_scores: torch.Tensor,
     e_hat_candidates: torch.Tensor,
@@ -1226,24 +1208,15 @@ def prepare_posterior_component_terms(
     if facet_kappa_2d is None:
         facet_kappa_2d = facet_bundle["pair_kappa"][:, None].expand_as(facet_log_alpha)
     facet_kappa_2d = facet_kappa_2d.float()
-    fb_vec_all = facet_bundle.get("precomputed_fb_vec")
-    fb_act = fb_vec_all[act_pairs].float() if fb_vec_all is not None else None
 
     native_log_z = facet_bundle.get("log_z_facet")
     if native_log_z is not None:
         log_z_facet = native_log_z.float()
     else:
         n_act, b_max, dim_d = facet_eta.shape
-        if fb_act is not None:
-            cand_aug = torch.cat((e_hat_candidates.float(), _s4_veronese_9_diag(e_hat_candidates.float())), dim=-1)
-            eta_aug = torch.cat((facet_eta, fb_act[:, None, :].expand(-1, b_max, -1)), dim=-1)
-            raw_all = torch.mm(eta_aug.reshape(-1, eta_aug.size(-1)), cand_aug.T).view(
-                n_act, b_max, -1
-            ) * inv_sqrt_d
-        else:
-            raw_all = torch.mm(facet_eta.reshape(-1, dim_d), e_hat_candidates.float().T).view(
-                n_act, b_max, -1
-            ) * inv_sqrt_d
+        raw_all = torch.mm(facet_eta.reshape(-1, dim_d), e_hat_candidates.float().T).view(
+            n_act, b_max, -1
+        ) * inv_sqrt_d
         log_z_facet = torch.logsumexp(raw_all, dim=-1)
 
     return {
@@ -1251,7 +1224,6 @@ def prepare_posterior_component_terms(
         "active_pairs": act_pairs,
         "comp_log_alpha": comp_log_alpha,
         "facet_eta": facet_eta,
-        "fb_act": fb_act,
         "facet_log_alpha": facet_log_alpha,
         "facet_valid": facet_valid,
         "facet_kappa_2d": facet_kappa_2d,
@@ -1760,11 +1732,6 @@ def plot_spherical_mechanism_diagnostics(
                     else model.ent_decoder.encode_pair_representations(q_sub_state, q_rel_state)
                 )
                 base_pair = torch.mm(eta_tmp, ent_state.transpose(1, 0)) * inv_sqrt_d
-                if bundle is not None and bundle.get("precomputed_fb_vec") is not None:
-                    base_pair = base_pair + (
-                        torch.mm(bundle["precomputed_fb_vec"], _s4_veronese_9_diag(ent_state).transpose(1, 0))
-                        * inv_sqrt_d
-                    )
             else:
                 raise RuntimeError(
                     f"Batch {num_seen_batches - 1}: Active facets exist, but `comp_pair_ent_score` is missing. "
@@ -1830,18 +1797,13 @@ def plot_spherical_mechanism_diagnostics(
                 if bundle is not None and bundle.get("precomputed_eta_tilt") is not None
                 else eta_0_pairs * torch.rsqrt(1.0 + eta_0_pairs.square().sum(dim=-1, keepdim=True))
             )
-            tilt_beta_bound_pairs = (
-                bundle.get("precomputed_tilt_beta_bound").detach().float()
-                if bundle is not None and bundle.get("precomputed_tilt_beta_bound") is not None
-                else eta_tilt_pairs.norm(dim=-1)
-            )
 
             e_unit = F.normalize(ent_state.detach().float(), dim=-1)
             eta_0_q = eta_0_pairs[q2p]
             eta_0_norm = eta_0_q.norm(dim=-1)
             beta_0_q = eta_0_norm.cpu().numpy().astype(np.float64)
             base_beta_all_list.append(beta_0_q)
-            beta_tilt_q = tilt_beta_bound_pairs[q2p].cpu().numpy().astype(np.float64)
+            beta_tilt_q = eta_tilt_pairs[q2p].norm(dim=-1).cpu().numpy().astype(np.float64)
             beta_q_all_list.append(beta_tilt_q)
             hw_base_deg, _ = compute_vmf_half_peak_angle_deg(beta_0_q)
             half_peak_base_all_list.append(hw_base_deg)
@@ -1894,13 +1856,9 @@ def plot_spherical_mechanism_diagnostics(
                                 keep_u_mask[r_topo_tv["top_idx"]] = True
 
                                 act_p_ids = torch.nonzero(act_pr_tv, as_tuple=False).squeeze(-1)
-                                ent_raw_f64 = ent_state.detach().double()
+                                ent_f64 = ent_state.detach().double()
                                 eta_p_f64 = eta_tilt_pairs.double()
-                                if eta_p_f64.size(-1) > ent_raw_f64.size(-1):
-                                    ent_f64 = torch.cat((ent_raw_f64, _s4_veronese_9_diag(ent_raw_f64)), dim=-1)
-                                else:
-                                    ent_f64 = ent_raw_f64
-                                beta_p_f64 = tilt_beta_bound_pairs.double()
+                                beta_p_f64 = eta_p_f64.norm(dim=-1)
                                 pair_tv_emp = torch.full(
                                     (pair_q_tv.size(0),), float("nan"), device=ent_state.device, dtype=torch.float64
                                 )
@@ -2111,10 +2069,6 @@ def plot_spherical_mechanism_diagnostics(
                         tgt_ehat = ent_state.detach().float()[tgt_v]
                         log_base_c = comp_info["log_p_comp"][q2p[iq_v], tgt_v] + c_loga
                         raw_f_tgt = torch.einsum("mbd,md->mb", f_eta, tgt_ehat) * inv_sqrt_d
-                        if comp_info.get("fb_act") is not None:
-                            fb_sub = comp_info["fb_act"][ai_v]
-                            fb_tgt = (fb_sub * _s4_veronese_9_diag(tgt_ehat)).sum(dim=-1, keepdim=True) * inv_sqrt_d
-                            raw_f_tgt = raw_f_tgt + fb_tgt
                         log_facets_c = ((raw_f_tgt - log_zf) + f_loga).masked_fill(~f_val, float("-inf"))
                         log_facets_sum = torch.logsumexp(log_facets_c, dim=1)
                         log_tot_recon = torch.logaddexp(log_base_c, log_facets_sum)
