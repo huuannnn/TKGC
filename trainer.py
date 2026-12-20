@@ -256,14 +256,6 @@ class Trainer:
 
         if train:
             loss.backward()
-            ent_dec = getattr(self.model, "ent_decoder", None)
-            if ent_dec is not None:
-                grads = [p.grad.detach() for p in ent_dec.parameters() if p.grad is not None]
-                if grads:
-                    g_norm = torch.sqrt(sum(g.double().square().sum() for g in grads))
-                    components = dict(components)
-                    components["base_decoder_grad_norm"] = g_norm.to(dtype=loss.dtype)
-                    self.last_loss_components = components
             if self.grad_norm and self.grad_norm > 0:
                 torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_norm)
             self.optimizer.step()
@@ -280,7 +272,7 @@ class Trainer:
         with grad_context:
             for batch in iterator:
                 batch_loss = self._step(batch, train=train, _return_tensor=True)
-                total_loss.add_(batch_loss.to(dtype=torch.float64))
+                total_loss.add_(batch_loss)
                 num_batches += 1
         mean_loss = total_loss.item() / max(num_batches, 1)
         if not (mean_loss == mean_loss and abs(mean_loss) != float("inf")):

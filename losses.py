@@ -197,23 +197,120 @@ class TKGLossComposer(nn.Module):
         )
 
     @staticmethod
+    def _masked_row_cross_entropy(
+        scores: torch.Tensor,
+        targets: torch.Tensor,
+        mask_rows: torch.Tensor,
+        mask_cols: torch.Tensor,
+    ) -> torch.Tensor:
+        """Clone-free exact filtered categorical cross-entropy over `{target_i} U (C \\ Masked_i)`.
+
+        Uses exact `float64` partition subtraction `exp(lse_all) - sum_{c in Masked_i} exp(score_{i,c})`
+        from a single `logsumexp(scores, dim=-1)` pass (zero `[B, |C|]` `.clone()`, zero `log_softmax` allocation),
+        falling back to a sparse sub-row `logsumexp` ONLY on the rare rows approaching `float64` saturation.
+        """
+        n_rows = targets.size(0)
+        if n_rows == 0:
+            return scores.sum() * 0.0
+        if mask_rows.numel() == 0:
+            return F.cross_entropy(scores, targets, reduction="mean")
+
+        ar = torch.arange(n_rows, device=scores.device)
+        pos_q = scores[ar, targets]
+        lse_all = torch.logsumexp(scores, dim=-1)
+
+        # `grouped_true_mask_indices` already emits unique `(row, other_true_col)` pairs (`other_true_col != targets[row]`)
+        lse_all64 = lse_all.to(torch.float64)
+        m_diff64 = scores[mask_rows, mask_cols].to(torch.float64) - lse_all64[mask_rows]
+        sum_mask_ratio64 = m_diff64.exp().new_zeros(n_rows).index_add(0, mask_rows, m_diff64.exp())
+        rem_ratio64 = 1.0 - sum_mask_ratio64
+        lse_neg = lse_all + rem_ratio64.clamp_min(1e-30).log().to(scores.dtype)
+
+        with torch.no_grad():
+            has_mask = torch.zeros(n_rows, device=scores.device, dtype=torch.bool)
+            has_mask[mask_rows] = True
+            need_fb = has_mask & (rem_ratio64.detach() <= 1e-11)
+
+        if (rem_ratio64.detach().min() <= 1e-11) and bool(need_fb.any()):
+            fb_rows = torch.nonzero(need_fb, as_tuple=False).squeeze(-1)
+            row_to_fb = torch.full((n_rows,), -1, device=scores.device, dtype=torch.long)
+            row_to_fb[fb_rows] = torch.arange(fb_rows.numel(), device=scores.device)
+            sub_scores = scores[fb_rows]  # Advanced indexing creates a tiny `[n_fb, |C|]` copy ONLY for saturated rows
+            mr_fb = row_to_fb[mask_rows]
+            keep_m = mr_fb >= 0
+            sub_scores[mr_fb[keep_m], mask_cols[keep_m]] = -torch.inf
+            lse_fb = torch.logsumexp(sub_scores, dim=-1)
+            lse_neg = lse_neg.index_copy(0, fb_rows, lse_fb)
+
+        per_row = torch.where(
+            torch.isfinite(lse_neg),
+            lse_neg - pos_q,
+            pos_q.new_zeros(pos_q.shape),
+        )
+        return per_row.mean()
+
+    @staticmethod
     def _pair_masked_nll(
         pair_scores: torch.Tensor,
         q_to_pair: torch.Tensor,
         targets: torch.Tensor,
         p_ans: torch.Tensor,
         o_ans: torch.Tensor,
+        lse_all: Optional[torch.Tensor] = None,
+        assume_unique_mask: bool = False,
     ) -> torch.Tensor:
-        """Exact categorical NLL `-log P(o_i | q_i)` normalized over `{o_i} U Neg(q_i)`.
+        """Clone-free exact categorical NLL `-log P(o_i | q_i)` normalized over `{o_i} U Neg(q_i)`.
 
-        Note: `pair_scores` can be either unnormalized logits or log-probabilities; subtracting
-        `pos_q` from `logaddexp(pos_q, lse_neg)` cancels any additive per-query constant and equals
-        `softplus(lse_neg - pos_q)` identically!
+        Replaces full `[N_p, |V|]` `.clone()` + masked `logsumexp` with exact `float64` partition subtraction:
+            `lse_neg[p] = lse_all[p] + log(1 - sum_{o in M_p} exp(pair_scores[p, o] - lse_all[p]))`,
+        reusing `lse_all = logsumexp(pair_scores, dim=-1)` across both `per_q_base_std` and `per_q_base`,
+        and computing an exact sub-row `logsumexp` ONLY for the rare pairs with `rem_ratio64 <= 1e-11`.
         """
-        masked_ps = pair_scores.clone()
-        masked_ps[p_ans, o_ans] = -torch.inf
-        lse_neg = torch.logsumexp(masked_ps, dim=-1)
+        n_q = targets.size(0)
+        if n_q == 0:
+            return pair_scores.new_empty(0)
+        num_pairs, num_ent = pair_scores.shape
+        if lse_all is None:
+            lse_all = torch.logsumexp(pair_scores, dim=-1)
         pos_q = pair_scores[q_to_pair, targets]
+        if p_ans.numel() == 0:
+            lse_q0 = lse_all[q_to_pair]
+            return torch.where(
+                torch.isfinite(lse_q0),
+                F.softplus(lse_q0 - pos_q),
+                pos_q.new_zeros(pos_q.shape),
+            )
+
+        if not assume_unique_mask:
+            u_keys = torch.unique(p_ans * num_ent + o_ans)
+            u_p = u_keys // num_ent
+            u_o = u_keys % num_ent
+        else:
+            u_p, u_o = p_ans, o_ans
+
+        lse_all64 = lse_all.to(torch.float64)
+        m_diff64 = pair_scores[u_p, u_o].to(torch.float64) - lse_all64[u_p]
+        m_exp64 = m_diff64.exp()
+        sum_mask_ratio64 = m_exp64.new_zeros(num_pairs).index_add(0, u_p, m_exp64)
+        rem_ratio64 = 1.0 - sum_mask_ratio64
+        lse_neg = lse_all + rem_ratio64.clamp_min(1e-30).log().to(pair_scores.dtype)
+
+        with torch.no_grad():
+            has_mask = torch.zeros(num_pairs, device=pair_scores.device, dtype=torch.bool)
+            has_mask[u_p] = True
+            need_fb = has_mask & (rem_ratio64.detach() <= 1e-11)
+
+        if (rem_ratio64.detach().min() <= 1e-11) and bool(need_fb.any()):
+            fb_pids = torch.nonzero(need_fb, as_tuple=False).squeeze(-1)
+            p_to_fb = torch.full((num_pairs,), -1, device=pair_scores.device, dtype=torch.long)
+            p_to_fb[fb_pids] = torch.arange(fb_pids.numel(), device=pair_scores.device)
+            sub_ps = pair_scores[fb_pids]
+            mp_fb = p_to_fb[u_p]
+            keep_m = mp_fb >= 0
+            sub_ps[mp_fb[keep_m], u_o[keep_m]] = -torch.inf
+            lse_fb = torch.logsumexp(sub_ps, dim=-1)
+            lse_neg = lse_neg.index_copy(0, fb_pids, lse_fb)
+
         lse_q = lse_neg[q_to_pair]
         return torch.where(
             torch.isfinite(lse_q),
@@ -278,13 +375,12 @@ class TKGLossComposer(nn.Module):
                 ans_fb = p_to_fb[p_ans]
                 m_ans_fb = ans_fb >= 0
                 masked_fb = fb_dense_scores.clone()
-                if bool(m_ans_fb.any()):
-                    masked_fb[ans_fb[m_ans_fb], o_ans[m_ans_fb]] = -torch.inf
+                masked_fb[ans_fb[m_ans_fb], o_ans[m_ans_fb]] = -torch.inf
                 lse_neg_fb = torch.logsumexp(masked_fb, dim=-1)
                 q_fb = p_to_fb[q_to_pair]
                 is_q_fb = q_fb >= 0
-                if bool(is_q_fb.any()):
-                    qi = torch.nonzero(is_q_fb, as_tuple=False).squeeze(-1)
+                qi = torch.nonzero(is_q_fb, as_tuple=False).squeeze(-1)
+                if qi.numel() > 0:
                     fbi = q_fb[qi]
                     pos_fb = fb_dense_scores[fbi, targets[qi]]
                     lse_q_fb = lse_neg_fb[fbi]
@@ -293,8 +389,7 @@ class TKGLossComposer(nn.Module):
                         F.softplus(lse_q_fb - pos_fb),
                         pos_fb.new_zeros(pos_fb.shape),
                     )
-                    per_q_nll = per_q_nll.clone()
-                    per_q_nll[qi] = exact_fb_nll
+                    per_q_nll = per_q_nll.index_copy(0, qi, exact_fb_nll)
 
         return per_q_nll, log_ppost_tgt
 
@@ -380,9 +475,7 @@ class TKGLossComposer(nn.Module):
                     _, _, rel_rows, rel_cols = TrueAnswerMasker.cached_pair_answer_masks(
                         target_quads, q_to_pair
                     )
-                rel_masked = rel_score.clone()
-                rel_masked[rel_rows, rel_cols] = -torch.inf
-                rel_nll = self.rel_loss_fn(rel_masked, target_rel)
+                rel_nll = self._masked_row_cross_entropy(rel_score, target_rel, rel_rows, rel_cols)
             else:
                 rel_nll = self.rel_loss_fn(rel_score, target_rel)
 
@@ -399,35 +492,79 @@ class TKGLossComposer(nn.Module):
             post_nll = per_q_post.mean()
 
             if torch.is_tensor(comp_pair_scores):
-                log_p0_pair = F.log_softmax(comp_pair_scores, dim=-1)
-                per_q_base_std = (
-                    self._pair_masked_nll(log_p0_pair, q_to_pair, target_ent, p_ans, o_ans)
-                    if self.mask_true_answers
-                    else -log_p0_pair[q_to_pair, target_ent]
+                lse_p0 = torch.logsumexp(comp_pair_scores, dim=-1)
+                log_p0_tgt = comp_pair_scores[q_to_pair, target_ent] - lse_p0[q_to_pair]
+                win_rep = aux.get("window_repeat_pairs", None)
+                use_comp_rep = (
+                    self.complementary_base_loss
+                    and torch.is_tensor(win_rep)
+                    and win_rep.ndim == 2
+                    and win_rep.size(0) > 0
                 )
+                if use_comp_rep:
+                    # `per_q_base_std` is strictly detached for monitoring & responsibility diagnostics
+                    with torch.no_grad():
+                        per_q_base_std = (
+                            self._pair_masked_nll(
+                                comp_pair_scores.detach(),
+                                q_to_pair,
+                                target_ent,
+                                p_ans,
+                                o_ans,
+                                lse_all=lse_p0.detach(),
+                                assume_unique_mask=True,
+                            )
+                            if self.mask_true_answers
+                            else -log_p0_tgt.detach()
+                        )
+                else:
+                    per_q_base_std = (
+                        self._pair_masked_nll(
+                            comp_pair_scores,
+                            q_to_pair,
+                            target_ent,
+                            p_ans,
+                            o_ans,
+                            lse_all=lse_p0,
+                            assume_unique_mask=True,
+                        )
+                        if self.mask_true_answers
+                        else -log_p0_tgt
+                    )
                 standalone_base_nll = per_q_base_std.mean().detach()
-                log_p0_tgt = log_p0_pair[q_to_pair, target_ent]
                 resp_nll_det, base_util = self._responsibility_weighted_base_nll(
                     per_q_base_std.detach(), log_p0_tgt, log_ppost_tgt, comp_log_alpha=comp_log_alpha, mix_w=mix_w
                 )
                 resp_base_nll = resp_nll_det.detach()
 
-                win_rep = aux.get("window_repeat_pairs", None)
-                if (
-                    self.complementary_base_loss
-                    and torch.is_tensor(win_rep)
-                    and win_rep.ndim == 2
-                    and win_rep.size(0) > 0
-                ):
+                if use_comp_rep:
                     rep_p, rep_o = win_rep[:, 0], win_rep[:, 1]
                     if self.mask_true_answers and p_ans is not None and o_ans is not None:
                         all_p = torch.cat((p_ans, rep_p), dim=0)
                         all_o = torch.cat((o_ans, rep_o), dim=0)
                     else:
                         all_p, all_o = rep_p, rep_o
-                    per_q_base = self._pair_masked_nll(
-                        log_p0_pair, q_to_pair, target_ent, all_p, all_o
-                    )
+                    if self.base_weight > 0.0:
+                        per_q_base = self._pair_masked_nll(
+                            comp_pair_scores,
+                            q_to_pair,
+                            target_ent,
+                            all_p,
+                            all_o,
+                            lse_all=lse_p0,
+                            assume_unique_mask=False,
+                        )
+                    else:
+                        with torch.no_grad():
+                            per_q_base = self._pair_masked_nll(
+                                comp_pair_scores.detach(),
+                                q_to_pair,
+                                target_ent,
+                                all_p,
+                                all_o,
+                                lse_all=lse_p0.detach(),
+                                assume_unique_mask=False,
+                            )
                 else:
                     per_q_base = per_q_base_std
                 full_base_nll = per_q_base.mean()
@@ -446,11 +583,9 @@ class TKGLossComposer(nn.Module):
                 p_ans, o_ans, rel_rows, rel_cols = TrueAnswerMasker.cached_pair_answer_masks(
                     target_quads, q_to_pair
                 )
-                rel_masked = rel_score.clone()
-                rel_masked[rel_rows, rel_cols] = -torch.inf
-                rel_nll = self.rel_loss_fn(rel_masked, target_rel)
+                rel_nll = self._masked_row_cross_entropy(rel_score, target_rel, rel_rows, rel_cols)
                 per_q_post = self._pair_masked_nll(
-                    pair_scores, q_to_pair, target_ent, p_ans, o_ans
+                    pair_scores, q_to_pair, target_ent, p_ans, o_ans, assume_unique_mask=True
                 )
             else:
                 p_ans = o_ans = None
@@ -459,14 +594,45 @@ class TKGLossComposer(nn.Module):
             post_nll = per_q_post.mean()
 
             if torch.is_tensor(comp_pair_scores):
-                log_p0_pair = F.log_softmax(comp_pair_scores, dim=-1)
-                per_q_base_std = (
-                    self._pair_masked_nll(log_p0_pair, q_to_pair, target_ent, p_ans, o_ans)
-                    if self.mask_true_answers
-                    else -log_p0_pair[q_to_pair, target_ent]
+                lse_p0 = torch.logsumexp(comp_pair_scores, dim=-1)
+                log_p0_tgt = comp_pair_scores[q_to_pair, target_ent] - lse_p0[q_to_pair]
+                win_rep = aux.get("window_repeat_pairs", None)
+                use_comp_rep = (
+                    self.complementary_base_loss
+                    and torch.is_tensor(win_rep)
+                    and win_rep.ndim == 2
+                    and win_rep.size(0) > 0
                 )
+                if use_comp_rep:
+                    with torch.no_grad():
+                        per_q_base_std = (
+                            self._pair_masked_nll(
+                                comp_pair_scores.detach(),
+                                q_to_pair,
+                                target_ent,
+                                p_ans,
+                                o_ans,
+                                lse_all=lse_p0.detach(),
+                                assume_unique_mask=True,
+                            )
+                            if self.mask_true_answers
+                            else -log_p0_tgt.detach()
+                        )
+                else:
+                    per_q_base_std = (
+                        self._pair_masked_nll(
+                            comp_pair_scores,
+                            q_to_pair,
+                            target_ent,
+                            p_ans,
+                            o_ans,
+                            lse_all=lse_p0,
+                            assume_unique_mask=True,
+                        )
+                        if self.mask_true_answers
+                        else -log_p0_tgt
+                    )
                 standalone_base_nll = per_q_base_std.mean().detach()
-                log_p0_tgt = log_p0_pair[q_to_pair, target_ent]
                 log_ppost_tgt = pair_scores[q_to_pair, target_ent]
                 resp_nll_det, base_util = self._responsibility_weighted_base_nll(
                     per_q_base_std.detach(), log_p0_tgt, log_ppost_tgt, comp_log_alpha=comp_log_alpha, mix_w=mix_w
@@ -476,13 +642,7 @@ class TKGLossComposer(nn.Module):
                 # Leave-In-Window-Repeat-Out Complementary Base Conditioning:
                 # Masks strictly `< t` in-window same-relation targets `O_{s,r}^{win}(t) \ {o_i}` from P_0's training
                 # normalization domain so `eta_0(q)` learns novel/complementary target directions instead of cloning Ch.0!
-                win_rep = aux.get("window_repeat_pairs", None)
-                if (
-                    self.complementary_base_loss
-                    and torch.is_tensor(win_rep)
-                    and win_rep.ndim == 2
-                    and win_rep.size(0) > 0
-                ):
+                if use_comp_rep:
                     rep_p, rep_o = win_rep[:, 0], win_rep[:, 1]
                     if p_ans is not None and o_ans is not None:
                         all_p = torch.cat((p_ans, rep_p), dim=0)
@@ -490,7 +650,13 @@ class TKGLossComposer(nn.Module):
                     else:
                         all_p, all_o = rep_p, rep_o
                     per_q_base = self._pair_masked_nll(
-                        log_p0_pair, q_to_pair, target_ent, all_p, all_o
+                        comp_pair_scores,
+                        q_to_pair,
+                        target_ent,
+                        all_p,
+                        all_o,
+                        lse_all=lse_p0,
+                        assume_unique_mask=False,
                     )
                 else:
                     per_q_base = per_q_base_std
