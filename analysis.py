@@ -522,9 +522,13 @@ class RelationDynamicsVisualizer:
         skipped_batches = 0
         joint_sum: Optional[np.ndarray] = None
         counts_sum: Optional[np.ndarray] = None
+        innov_sum: Optional[np.ndarray] = None
+        innov_valid_cnt: Optional[np.ndarray] = None
+        has_innov_stream = False
         router_sum: Optional[np.ndarray] = None
         delta_sum: Optional[np.ndarray] = None
         active_cnt: Optional[np.ndarray] = None
+        target_rel_cnt: Optional[np.ndarray] = None
         target_horizon: Optional[int] = None
         batches = loader if max_batches is None else islice(loader, max_batches)
 
@@ -592,6 +596,23 @@ class RelationDynamicsVisualizer:
                 else:
                     hc_b = np.zeros((h_b, n_r), dtype=np.float64)
 
+                if "innovation_counts" in aux:
+                    ic_b = _to_numpy(aux["innovation_counts"]).astype(np.float64)
+                    if ic_b.shape == (n_r, h_b):
+                        ic_b = ic_b.T
+                    if "innovation_valid_mask" in aux:
+                        iv_b = (_to_numpy(aux["innovation_valid_mask"]) > 0)
+                        if iv_b.shape == (n_r, h_b):
+                            iv_b = iv_b.T
+                    else:
+                        iv_b = np.ones((h_b, n_r), dtype=bool)
+                        if h_b > 1:
+                            iv_b[0, :] = False
+                    has_innov_stream = True
+                else:
+                    ic_b = np.zeros((h_b, n_r), dtype=np.float64)
+                    iv_b = np.zeros((h_b, n_r), dtype=bool)
+
                 if "kernel_delta" in aux:
                     delta_b = _to_numpy(aux["kernel_delta"]).astype(np.float64).reshape(-1)
                     if delta_b.size != h_b:
@@ -604,6 +625,8 @@ class RelationDynamicsVisualizer:
                 delta_asc = delta_b[lag_ord]
                 joint_asc = joint_b[:, lag_ord, :]
                 hc_asc = hc_b[lag_ord, :]
+                ic_asc = ic_b[lag_ord, :]
+                iv_asc = iv_b[lag_ord, :]
 
                 act_b = (
                     (_to_numpy(aux["active_relation_mask"]) > 0)
@@ -620,12 +643,22 @@ class RelationDynamicsVisualizer:
                 if joint_sum is None:
                     joint_sum = np.zeros((n_r, h_b, n_e), dtype=np.float64)
                     counts_sum = np.zeros((h_b, n_r), dtype=np.float64)
+                    innov_sum = np.zeros((h_b, n_r), dtype=np.float64)
+                    innov_valid_cnt = np.zeros((h_b, n_r), dtype=np.float64)
                     router_sum = np.zeros((n_r, n_e), dtype=np.float64)
                     delta_sum = np.zeros(h_b, dtype=np.float64)
                     active_cnt = np.zeros(n_r, dtype=np.float64)
+                    target_rel_cnt = np.zeros(n_r, dtype=np.float64)
 
+                if target_quads is not None and torch.is_tensor(target_quads) and target_quads.numel() > 0:
+                    q_rels_raw = (target_quads[:, 1].detach().cpu().numpy().astype(np.int64)) % n_r
+                    target_rel_cnt += np.bincount(q_rels_raw, minlength=n_r).astype(np.float64)
+
+                iv_act = iv_asc.astype(np.float64) * act_f[None, :]
                 joint_sum += joint_asc * act_f[:, None, None]
                 counts_sum += hc_asc * act_f[None, :]
+                innov_sum += ic_asc * iv_act
+                innov_valid_cnt += iv_act
                 router_sum += router_b * act_f[:, None]
                 delta_sum += delta_asc
                 active_cnt += act_f
@@ -647,6 +680,16 @@ class RelationDynamicsVisualizer:
         final_time_weights = joint_norm.sum(axis=-1)
         router_probs = router_sum / denom_r[:, None]
         history_counts = counts_sum / denom_r[None, :]
+        innov_counts = (
+            np.divide(
+                innov_sum,
+                innov_valid_cnt,
+                out=np.full_like(innov_sum, np.nan),
+                where=innov_valid_cnt > 0,
+            )
+            if (has_innov_stream and innov_sum is not None and innov_valid_cnt is not None)
+            else None
+        )
         x_lags = delta_sum / float(eval_batches)
         active_fraction = active_cnt / float(eval_batches)
 
@@ -662,15 +705,22 @@ class RelationDynamicsVisualizer:
         )
 
         names = self._relation_names(num_rels)
-        active_idx = np.where((active_cnt > 0) & (active_fraction >= active_threshold))[0]
-        if len(active_idx) == 0:
-            active_idx = np.where(active_cnt > 0)[0]
-        if len(active_idx) == 0:
-            active_idx = np.arange(num_rels)
-
-        temporal_std = final_time_weights.std(axis=1)
-        order = np.argsort(temporal_std[active_idx])[::-1]
-        selected_idx = active_idx[order][: min(n_relations, len(active_idx))]
+        has_target_ev = (target_rel_cnt > 0) if (target_rel_cnt is not None and np.any(target_rel_cnt > 0)) else np.ones(num_rels, dtype=bool)
+        active_idx = np.where((active_cnt > 0) & (active_fraction >= active_threshold) & has_target_ev)[0]
+        if len(active_idx) < min(n_relations, int(np.sum(active_cnt > 0))):
+            extra_idx = np.where((active_cnt > 0) & (active_fraction >= active_threshold) & (~has_target_ev))[0]
+            temporal_std_all = final_time_weights.std(axis=1)
+            ord_main = active_idx[np.argsort(temporal_std_all[active_idx])[::-1]]
+            ord_extra = extra_idx[np.argsort(temporal_std_all[extra_idx])[::-1]]
+            selected_idx = np.concatenate([ord_main, ord_extra])[: min(n_relations, len(ord_main) + len(ord_extra))]
+        else:
+            if len(active_idx) == 0:
+                active_idx = np.where(active_cnt > 0)[0]
+            if len(active_idx) == 0:
+                active_idx = np.arange(num_rels)
+            temporal_std = final_time_weights.std(axis=1)
+            order = np.argsort(temporal_std[active_idx])[::-1]
+            selected_idx = active_idx[order][: min(n_relations, len(active_idx))]
 
         n = len(selected_idx)
         nrows = int(np.ceil(n / ncols))
@@ -685,6 +735,7 @@ class RelationDynamicsVisualizer:
         bar_width = 0.66 * (float(np.min(np.diff(x))) if horizon > 1 else 1.0)
         x_pad = 0.60 * (float(np.median(np.diff(x))) if horizon > 1 else 1.0)
 
+        innov_col = "#38BDF8" if is_dark else "#0C5DA5"
         with scienceplots_style_context(theme=theme, use_tex=use_tex):
             header_inches = 1.65 if ncols == 1 else 1.50
             fig_h = 4.40 * nrows + header_inches
@@ -707,6 +758,16 @@ class RelationDynamicsVisualizer:
                     )
                 ),
             ]
+            if innov_counts is not None:
+                legend_handles.extend(
+                    [
+                        Patch(facecolor=bar_col, alpha=0.55, edgecolor="none", label=r"Active edges $|\mathcal{E}_{r,\tau}|$"),
+                        Line2D(
+                            [], [], color=innov_col, linewidth=1.35, marker="s", markersize=3.2,
+                            label=r"Hamming transitions $|\mathcal{E}_{r,\tau}\triangle\mathcal{E}_{r,\tau-1}|$",
+                        ),
+                    ]
+                )
             fig.suptitle(
                 f"Global Relation Dynamics — Posterior Lag Kernels ({scope_tag})",
                 y=1.0 - 0.18 / fig_h,
@@ -717,10 +778,10 @@ class RelationDynamicsVisualizer:
             fig.legend(
                 handles=legend_handles,
                 loc="upper center",
-                bbox_to_anchor=(0.5, 1.0 - 0.52 / fig_h),
-                ncols=3 if ncols == 1 else len(legend_handles),
+                bbox_to_anchor=(0.5, 1.0 - 0.48 / fig_h),
+                ncols=3 if ncols == 1 else min(len(legend_handles), 4),
                 frameon=False,
-                fontsize=8.8,
+                fontsize=8.3,
             )
             outer_grid = GridSpec(
                 nrows,
@@ -806,15 +867,38 @@ class RelationDynamicsVisualizer:
                 )
                 ax_top.grid(True, linewidth=0.45, alpha=0.22)
 
-                ax_bot.bar(x, counts_r, width=bar_width, color=bar_col, edgecolor="none", zorder=3)
-                ax_bot.set_ylabel("Mean event count", fontsize=8.6, color=fg)
+                ax_bot.bar(
+                    x,
+                    counts_r,
+                    width=bar_width,
+                    color=bar_col,
+                    alpha=0.52 if innov_counts is not None else 0.88,
+                    edgecolor="none",
+                    zorder=2,
+                )
+                bot_max = float(counts_r.max()) if counts_r.size else 0.0
+                if innov_counts is not None:
+                    innov_r = innov_counts[:, r]
+                    val_m = np.isfinite(innov_r)
+                    if np.any(val_m):
+                        ax_bot.plot(
+                            x[val_m],
+                            innov_r[val_m],
+                            color=innov_col,
+                            linewidth=1.35,
+                            marker="s",
+                            markersize=3.0,
+                            zorder=4,
+                        )
+                        bot_max = max(bot_max, float(np.nanmax(innov_r[val_m])))
+                ax_bot.set_ylabel("Edges / transitions", fontsize=8.4, color=fg)
                 ax_bot.set_xlabel(
                     r"Relative historical lag $\Delta = (t - t_\tau) / \Delta t$ ($1 =$ most recent)",
                     fontsize=8.4,
                     color=muted_fg,
                 )
                 ax_bot.yaxis.set_major_locator(MaxNLocator(nbins=3))
-                ax_bot.set_ylim(bottom=0.0, top=max(float(counts_r.max()) * 1.15, 1.0))
+                ax_bot.set_ylim(bottom=0.0, top=max(bot_max * 1.15, 1.0))
                 ax_bot.set_xticks(xticks)
                 ax_bot.set_xlim(float(x[0]) - x_pad, float(x[-1]) + x_pad)
                 ax_bot.tick_params(which="both", top=False, right=False, labelsize=8.0, colors=fg)
