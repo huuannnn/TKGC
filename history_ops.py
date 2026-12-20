@@ -1412,6 +1412,7 @@ class WindowDiffusionIndex:
             "u_row": u_row,
             "u_dst": u_dst,
             "rd_inv": rd_inv,
+            "rd_inv_c": rd_inv[n_s : n_s + n_c],
             "flat_idx": flat_idx,
             "peak_grp_idx": peak_grp_idx,
             "peak_ev_idx": peak_ev_idx,

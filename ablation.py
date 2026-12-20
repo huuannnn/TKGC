@@ -138,11 +138,11 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
     """Construct the systematic ablation matrix covering all RELATE mechanisms and reviewer controls.
 
     Presets:
-      - `"full"`     : All 31 variants (`Reference` + Groups `A`, `B`, `C`, `D`, `E`)
-      - `"core"`     : 28 fixed-window `(L=2, K=16)` architectural, retrieval, and objective variants (`A..D`)
-      - `"geometry"` : `Reference` + 4-step Riemannian ladder (`A1`, `A4`, `A2`, `A3`)
-      - `"dynamics"` : `Reference` + `2x2` relation-evolution/kernel factorial & neural gate (`B1`, `B1a`, `B1b`, `B2`, `B3`)
-      - `"channels"` : `Reference` + retrieval channels, tilting triad, ortho split & detached coupling (`C1..C10`)
+      - `"full"`     : All 38 variants (`Reference` + Groups `A`, `B`, `C`, `D`, `E`)
+      - `"core"`     : 35 fixed-window `(L=2, K=16)` architectural, retrieval, and objective variants (`A..D`)
+      - `"geometry"` : `Reference` + 8-step Riemannian, Lie-product, Pullback Metric & Fisher-Bingham ladder (`A1..A8`)
+      - `"dynamics"` : `Reference` + `2x2` relation-evolution/kernel factorial, neural gate & innovation counts (`B1`, `B1a`, `B1b`, `B2`, `B3`, `B4`)
+      - `"channels"` : `Reference` + retrieval channels, tilting triad, sojourn/ortho split & detached coupling (`C1..C10`)
       - `"decoder"`  : `Reference` + single-vector pooling, concentration, tail triad & losses (`D0..D4`)
       - `"horizons"` : `Reference` + temporal horizon sensitivity (`E1..E3`)
     """
@@ -164,7 +164,7 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
         is_reference=True,
     )
 
-    # Group A: 4-Step Geometric Ladder: Ambient (A1) -> Euclidean+L2 (A4) -> Spherical Retraction (A2) -> +Equatorial (A3) -> +Parallel Transport (Full)
+    # Group A: Geometric & Lie-Product Ladder: Ambient (A1) -> Euclidean+L2 (A4) -> Retraction (A2) -> +Equatorial (A3) -> Single-Sphere S_d (A5) -> w/o SU(2)^M Lie Action (A6) -> Full (S_4)^M Lie-Product RELATE
     group_a = [
         AblationSpec(
             variant_id="A1_euclidean_ambient",
@@ -178,7 +178,7 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
             manipulation_check_metric="max_candidate_norm_sd_err",
             primary_evidence_metric="base_mrr",
             expected_mechanistic_signature="max_candidate_norm_sd_err > 0; hypothesized decrease in Base and Mixture MRR.",
-            model_overrides={"spherical_manifold": False, "euclidean_l2_norm": False},
+            model_overrides={"spherical_manifold": False, "euclidean_l2_norm": False, "use_lie_group_product": False},
         ),
         AblationSpec(
             variant_id="A4_euclidean_l2_norm",
@@ -194,7 +194,7 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
             expected_mechanistic_signature=(
                 "Candidate norms remain on S_d (~1e-7 err), but lacks tangent gating, equatorial projection (eq_lat > 0), and PT."
             ),
-            model_overrides={"spherical_manifold": False, "euclidean_l2_norm": True},
+            model_overrides={"spherical_manifold": False, "euclidean_l2_norm": True, "use_lie_group_product": False},
         ),
         AblationSpec(
             variant_id="A2_no_equatorial_proj",
@@ -228,6 +228,70 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
                 "pt_rho_transport_mean < 1.0 (norm attenuation under double projection vs. exact 1.0000 under Levi-Civita PT)."
             ),
             model_overrides={"use_parallel_transport": False},
+        ),
+        AblationSpec(
+            variant_id="A5_single_sphere_manifold",
+            display_name="Single Homogeneous Sphere S_d (w/o (S_4)^M Product Sub-Spheres & Sub-Sphere Product-vMF)",
+            contribution_group="C1: Spherical Geometry",
+            research_hypothesis=(
+                "Factorizing S_d into the Riemannian product manifold (S_4)^M subset S_d with sub-sphere Product-vMF "
+                "concentrations kappa_{q,c}^{(m)} unlocks sparse sub-manifold selection across hundreds of relations at d=32."
+            ),
+            target_regimes=("all", "repeat_in_window", "cross_relation", "new_tail", "unseen_pair"),
+            manipulation_check_metric="max_candidate_norm_sd_err",
+            primary_evidence_metric="post_mrr",
+            expected_mechanistic_signature=(
+                "Collapses M=8 sub-spheres into M=1 single sphere S_d (scalar per-channel kappa_{q,c}) at identical d=32."
+            ),
+            model_overrides={"subsphere_dim": 0},
+        ),
+        AblationSpec(
+            variant_id="A6_no_lie_quaternion_action",
+            display_name="w/o Non-Commutative SU(2)^M Lie Group Action & Quotient on (S_4)^M",
+            contribution_group="C1: Spherical Geometry",
+            research_hypothesis=(
+                "Exploiting the closed Lie-group Hamilton action s *_H r and quotient s^* *_H o on (S_4)^M = (2 S^3)^M "
+                "encodes asymmetric relational rotations and inverses in d=32 without re-normalization."
+            ),
+            target_regimes=("all", "cross_relation", "new_tail", "unseen_pair"),
+            manipulation_check_metric="rel_filter_mrr",
+            primary_evidence_metric="post_mrr",
+            expected_mechanistic_signature=(
+                "Keeps (S_4)^M product manifold & Product-vMF while disabling SU(2)^M Hamilton pair action/quotient."
+            ),
+            model_overrides={"use_lie_group_product": False},
+        ),
+        AblationSpec(
+            variant_id="A7_isotropic_product_metric",
+            display_name="w/o Relation-Conditioned Pullback Metric g_{r,t} (Isotropic w_{r,m} = 1)",
+            contribution_group="C1: Spherical Geometry",
+            research_hypothesis=(
+                "Relation-conditioned pullback metric g_{r,t} = sum_{m=1}^M w_{r,m}(t) g_{S_4} (sum_m w_{r,m} = M) "
+                "re-weights intrinsic sub-sphere distances per relation while preserving exact ||Phi_{r,t}(e_o)||_2 = sqrt(d)."
+            ),
+            target_regimes=("all", "cross_relation", "new_tail", "unseen_pair"),
+            manipulation_check_metric="base_mrr",
+            primary_evidence_metric="post_mrr",
+            expected_mechanistic_signature=(
+                "Fixes w_{r,m}(t) = 1 across all M=8 sub-spheres while keeping (S_4)^M, SU(2)^M, and Fisher-Bingham terms."
+            ),
+            model_overrides={"use_relation_pullback_metric": False},
+        ),
+        AblationSpec(
+            variant_id="A8_no_fisher_bingham_quadratic",
+            display_name="w/o Polar Fisher-Bingham Veronese Rank-104 Lift (Rank-32 Linear vMF Only)",
+            contribution_group="C1: Spherical Geometry",
+            research_hypothesis=(
+                "Traceless quadratic Fisher-Bingham polar scoring sum_m beta_q^{(m)}(<p_r^{(m)}, e_o^{(m)}>^2 - 1) "
+                "breaks the rank(Z) <= 32 bilinear ceiling up to rank 104 while keeping entity embeddings strictly in R^{32}."
+            ),
+            target_regimes=("all", "new_tail", "unseen_pair"),
+            manipulation_check_metric="base_mrr",
+            primary_evidence_metric="post_mrr",
+            expected_mechanistic_signature=(
+                "Removes 72-D Veronese quadratic lift, restricting component logit matrices Z to rank <= 32."
+            ),
+            model_overrides={"use_fisher_bingham_quadratic": False},
         ),
     ]
 
@@ -1259,6 +1323,13 @@ class AblationMechanismCollector:
                             comp.uncompressed_facets = True
                             comp.use_residual_tail_facet = True
                             pair_enc = getattr(model.ent_decoder, "encode_pair_representations", None)
+                            fb_enc = getattr(model.ent_decoder, "encode_fisher_bingham_query", None)
+                            rel_poles_u = None
+                            if getattr(model, "use_fisher_bingham_quadratic", False) and hasattr(model.evolution, "evolution_blocks"):
+                                pole_w_u = model.evolution.evolution_blocks.local_extractor.rgcn1.rel_normal_weight
+                                d0_u = int(getattr(model, "subsphere_dim", 4))
+                                xv_u = F.linear(rel_state_q, pole_w_u).reshape(rel_state_q.size(0), -1, d0_u)
+                                rel_poles_u = (xv_u * torch.rsqrt(xv_u.square().mean(dim=-1, keepdim=True).clamp_min(1e-12))).reshape_as(rel_state_q)
                             snaps_g = list(global_history)[-model.max_global_len :] if global_history else list(history_graphs)
                             snaps_l = list(history_graphs)[-model.L :]
                             dyn_e = aux.get("relation_dynamics_emb", rel_state_q)
@@ -1271,6 +1342,8 @@ class AblationMechanismCollector:
                                 global_history=snaps_g,
                                 pair_queries=aux["_qual_pair_queries"],
                                 pair_encoder=pair_enc,
+                                fb_encoder=fb_enc,
+                                rel_poles=rel_poles_u,
                             )
                             # Identify pairs where compression actually truncated >= 1 tail candidate
                             has_tail_elig = np.zeros(num_pairs, dtype=bool)
