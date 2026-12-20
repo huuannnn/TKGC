@@ -93,6 +93,37 @@ def expand_ranges(sorted_prefix: torch.Tensor, query_prefix: torch.Tensor):
     return row, starts[row] + offset
 
 
+def group_sort_perm_desc(group_ids: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
+    """Single-pass stable radix argsort ordering by `(group_ids ASC, scores DESC)`.
+
+    Packs `group_ids` (`0 <= g < 2^31`) into the upper 32 bits and the order-preserving inverted
+    IEEE-754 `float32` representation of `scores` into the lower 32 bits of a single `int64` key,
+    replacing two sequential `torch.argsort` passes + intermediate index gather with one radix sort.
+    """
+    n = group_ids.numel()
+    if n <= 1:
+        return torch.arange(n, device=group_ids.device, dtype=torch.long)
+    bits32 = scores.to(torch.float32).view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    desc_u32 = torch.where(bits32 < 0x80000000, bits32 ^ 0x7FFFFFFF, bits32)
+    comp_key = (group_ids.to(torch.int64) << 32) | desc_u32
+    return torch.argsort(comp_key, stable=True)
+
+
+def group_argmax_index(group_ids: torch.Tensor, num_groups: int, pos_scores: torch.Tensor) -> torch.Tensor:
+    """Exact O(N) per-group argmax index for non-negative scores (`pos_scores >= 0`), breaking ties by first occurrence."""
+    n = group_ids.numel()
+    device = group_ids.device
+    if n == 0 or num_groups <= 0:
+        return torch.empty(0, device=device, dtype=torch.long)
+    w_bits = pos_scores.to(torch.float32).view(torch.int32).to(torch.int64).clamp_min(0) & 0x7FFFFFFF
+    idx_tie = 0x7FFFFFFF - torch.arange(n, device=device, dtype=torch.long)
+    packed = (w_bits << 32) | (idx_tie & 0x7FFFFFFF)
+    best = torch.zeros(num_groups, device=device, dtype=torch.long).scatter_reduce(
+        0, group_ids, packed, reduce="amax", include_self=True
+    )
+    return 0x7FFFFFFF - (best & 0x7FFFFFFF)
+
+
 class WindowDiffusionIndex:
     """Relation-Transition Kernel Basis Index (`O(|E_K| + U_K log U_K)`, zero k-hop graph walks).
 
@@ -117,14 +148,31 @@ class WindowDiffusionIndex:
            `||P_{q, r^*} - P_tilde_{q, r^*}||_TV <= (eps_tilde_{r^*} * exp(2 * beta_tilt(q))) / ((1 - eps_tilde_{r^*}) + eps_tilde_{r^*} * exp(2 * beta_tilt(q))) < (e^2 * eps_tilde_{r^*}) / (1 + (e^2 - 1) * eps_tilde_{r^*})`.
     """
 
-    def __init__(self, max_entries: int = 2048):
+    def __init__(self, max_entries: int = 2048, max_cache_bytes: int = 768 * 1024**2):
         self.max_entries = max(1, int(max_entries))
+        self.max_cache_bytes = max(32 * 1024**2, int(max_cache_bytes))
         self._win_cache: OrderedDict = OrderedDict()
+        self._win_cache_bytes: int = 0
         self._query_cache: OrderedDict = OrderedDict()
 
     def clear(self) -> None:
         self._win_cache.clear()
+        self._win_cache_bytes = 0
         self._query_cache.clear()
+
+    @staticmethod
+    def _estimate_topo_bytes(topo: dict) -> int:
+        total = 0
+        for k, v in topo.items():
+            if k == "events":
+                continue
+            if torch.is_tensor(v):
+                total += v.numel() * v.element_size()
+            elif isinstance(v, (tuple, list)):
+                total += sum(x.numel() * x.element_size() for x in v if torch.is_tensor(x))
+            elif isinstance(v, dict):
+                total += sum(x.numel() * x.element_size() for x in v.values() if torch.is_tensor(x))
+        return total
 
     @staticmethod
     def _truncate_by_mass(
@@ -149,20 +197,16 @@ class WindowDiffusionIndex:
             return (empty_l, empty_f, empty_f, tail, *(pl.new_empty(0) for pl in payloads))
 
         pos = masses > 0
-        if not pos.any():
+        group_ids = group_ids[pos]
+        if group_ids.numel() == 0:
             empty_l = group_ids.new_empty(0)
             empty_f = masses.new_empty(0)
             tail = masses.new_zeros(num_groups)
             return (empty_l, empty_f, empty_f, tail, *(pl.new_empty(0) for pl in payloads))
-
-        group_ids = group_ids[pos]
         masses = masses[pos]
         payloads = tuple(pl[pos] for pl in payloads)
 
-        o1 = torch.argsort(masses, descending=True)
-        o2 = torch.argsort(group_ids[o1], stable=True)
-        perm = o1[o2]
-
+        perm = group_sort_perm_desc(group_ids, masses)
         g = group_ids[perm].contiguous()
         m = masses[perm]
 
@@ -211,9 +255,7 @@ class WindowDiffusionIndex:
     ) -> tuple[torch.Tensor, ...]:
         if group_ids.numel() == 0:
             return (group_ids, scores, *payloads)
-        o1 = torch.argsort(scores, descending=True)
-        o2 = torch.argsort(group_ids[o1], stable=True)
-        perm = o1[o2]
+        perm = group_sort_perm_desc(group_ids, scores)
         g = group_ids[perm].contiguous()
         cnt = torch.bincount(g, minlength=num_groups)
         rank = torch.arange(g.numel(), device=g.device) - (cnt.cumsum(0) - cnt)[g]
@@ -320,10 +362,8 @@ class WindowDiffusionIndex:
                 peer_struct = {
                     "n_sro": n_sro,
                     "sro_inv": sro_inv,
-                    "u_sro": u_sro,
                     "u_sr": u_sr,
                     "u_s": u_s,
-                    "u_r": u_r,
                     "u_o": u_o,
                     "u_ro": u_ro,
                     "u_rd_idx": u_rd_idx,
@@ -346,14 +386,25 @@ class WindowDiffusionIndex:
                 "peer_struct": peer_struct,
             }
             if cacheable:
-                self._win_cache[sig] = (tuple(weakref.ref(g.edge_attr) for g in snapshots), topo)
-                while len(self._win_cache) > self.max_entries:
-                    self._win_cache.popitem(last=False)
+                t_bytes = self._estimate_topo_bytes(topo)
+                while self._win_cache and (
+                    len(self._win_cache) >= self.max_entries
+                    or (self._win_cache_bytes + t_bytes > self.max_cache_bytes)
+                ):
+                    _, old_val = self._win_cache.popitem(last=False)
+                    self._win_cache_bytes = max(0, self._win_cache_bytes - old_val[2])
+                self._win_cache[sig] = (
+                    tuple(weakref.ref(g.edge_attr) for g in snapshots),
+                    topo,
+                    t_bytes,
+                )
+                self._win_cache_bytes += t_bytes
 
         # 3. Evaluate exact Relation-Temporal Target Measure M_r(o | t) = sum K_r(tau | t)
         #    and perform principled (1 - mass_eps) probability-mass truncation!
         role_topo = None
         rd_struct = topo["rd_struct"]
+        edge_mass_shared: torch.Tensor | None = None
         if rd_struct is not None:
             n_u, rd_inv, u_rel, u_dst, rd_lag = rd_struct
             _, rel, _, tau = topo["events"]
@@ -362,6 +413,7 @@ class WindowDiffusionIndex:
             else:
                 inv_win = 1.0 / float(max(window, 1))
                 edge_mass = ((tau.to(dtype) + 1.0) * inv_win) / float(max(window, 1))
+            edge_mass_shared = edge_mass
 
             rd_mass = edge_mass.new_zeros(n_u).index_add(0, rd_inv, edge_mass)
             rel_total_mass = edge_mass.new_zeros(num_rels).index_add(0, u_rel, rd_mass)
@@ -416,12 +468,15 @@ class WindowDiffusionIndex:
         if use_basis and peer_struct is not None and role_topo is not None and peer_struct["n_sro"] > 0:
             n_sro = peer_struct["n_sro"]
             sro_inv = peer_struct["sro_inv"]
-            _, rel_ev, _, tau_ev = topo["events"]
-            if kernel is not None:
-                ev_w = kernel[rel_ev, tau_ev].to(dtype)
+            if edge_mass_shared is not None:
+                ev_w = edge_mass_shared
             else:
-                inv_win = 1.0 / float(max(window, 1))
-                ev_w = ((tau_ev.to(dtype) + 1.0) * inv_win) / float(max(window, 1))
+                _, rel_ev, _, tau_ev = topo["events"]
+                if kernel is not None:
+                    ev_w = kernel[rel_ev, tau_ev].to(dtype)
+                else:
+                    inv_win = 1.0 / float(max(window, 1))
+                    ev_w = ((tau_ev.to(dtype) + 1.0) * inv_win) / float(max(window, 1))
 
             sro_mass = ev_w.new_zeros(n_sro).index_add(0, sro_inv, ev_w)
             u_ro_grp = peer_struct["u_ro_grp"]
@@ -640,6 +695,7 @@ class WindowDiffusionIndex:
         use_role: bool = True,
         use_same: bool = True,
         build_plan: bool = True,
+        precomputed_local: dict | None = None,
     ) -> dict:
         """Retrieve candidate entities across 4 temporal evidence channels (`0` k-hop entity walks).
 
@@ -678,25 +734,43 @@ class WindowDiffusionIndex:
         row_c = dst_c = te_c = rq_c = re_c = lag_c = empty_l
         mass_s = mass_c = empty_f
 
-        # 1. O(|E_q|) Direct 1-Hop Same-Relation & Cross-Relation Events
+        # 1. O(|E_q|) Direct 1-Hop Same-Relation & Cross-Relation Events (reuse `precomputed_local` when available!)
         src_order, src_sorted = win_topo["src_order"], win_topo["src_sorted"]
-        if src_order is not None and src_sorted is not None and num_pairs > 0:
+        if precomputed_local is not None:
+            if use_same:
+                row_s = precomputed_local["row_s"]
+                dst_s = precomputed_local["dst_s"]
+                te_s = precomputed_local["te_s"]
+                rq_s = precomputed_local["rq_s"]
+                lag_s = precomputed_local["lag_s"]
+                mass_s = precomputed_local["mass_s"]
+            if use_cross:
+                row_c = precomputed_local["row_c"]
+                dst_c = precomputed_local["dst_c"]
+                te_c = precomputed_local["te_c"]
+                rq_c = precomputed_local["rq_c"]
+                re_c = precomputed_local["re_c"]
+                lag_c = precomputed_local["lag_c"]
+                mass_c = precomputed_local["mass_c"]
+        elif src_order is not None and src_sorted is not None and num_pairs > 0:
             row, pos = expand_ranges(src_sorted, q_subject)
             if row.numel() > 0:
                 ev = src_order[pos]
                 rq, re, te, de, le = q_relation[row], rel[ev], tau[ev], dst[ev], lag_step[ev]
                 same = re == rq
-                if use_same and same.any():
+                if use_same:
                     row_s, dst_s, te_s, rq_s, lag_s = (
                         row[same], de[same], te[same], rq[same], le[same]
                     )
-                    mass_s = k_mat[rq_s, te_s]
-                if use_cross and (~same).any():
+                    if row_s.numel() > 0:
+                        mass_s = k_mat[rq_s, te_s]
+                if use_cross:
                     cm = ~same
                     row_c, rq_c, re_c, te_c, dst_c, lag_c = (
                         row[cm], rq[cm], re[cm], te[cm], de[cm], le[cm]
                     )
-                    mass_c = torch.sqrt(k_mat[rq_c, te_c] * k_mat[re_c, te_c]) * t_mat[rq_c, re_c]
+                    if row_c.numel() > 0:
+                        mass_c = torch.sqrt(k_mat[rq_c, te_c] * k_mat[re_c, te_c]) * t_mat[rq_c, re_c]
 
         has_same = torch.zeros(num_pairs, device=device, dtype=torch.bool)
         has_local = torch.zeros(num_pairs, device=device, dtype=torch.bool)
@@ -708,7 +782,21 @@ class WindowDiffusionIndex:
 
         # Per-channel (1 - mass_eps) truncation on Cross-Relation candidate facets (`row_c -> row_cf`)
         cross_tail_mass = empty_f.new_zeros(num_pairs)
-        if row_c.numel() > 0 and cross_facets > 0:
+        if (
+            precomputed_local is not None
+            and use_cross
+            and cross_facets > 0
+            and precomputed_local.get("_cross_facets_used", -1) == int(cross_facets)
+        ):
+            row_cf = precomputed_local["row_cf"]
+            dst_cf = precomputed_local["dst_cf"]
+            te_cf = precomputed_local["te_cf"]
+            rq_cf = precomputed_local["rq_cf"]
+            re_cf = precomputed_local["re_cf"]
+            lag_cf = precomputed_local["lag_cf"]
+            mass_cf = precomputed_local["mass_cf"]
+            cross_tail_mass = precomputed_local["cross_trunc_tail_mass"]
+        elif row_c.numel() > 0 and cross_facets > 0:
             po_key_c, po_inv_c = torch.unique(
                 row_c * num_entities + dst_c, return_inverse=True
             )
@@ -897,16 +985,7 @@ class WindowDiffusionIndex:
                                             ).scatter_reduce(
                                                 0, po_p_inv, c_lag, reduce="amin", include_self=True
                                             )
-                                            ord_pm = torch.argsort(c_w, descending=True)
-                                            ord_pg = torch.argsort(po_p_inv[ord_pm], stable=True)
-                                            perm_pop = ord_pm[ord_pg]
-                                            pop_sorted = po_p_inv[perm_pop]
-                                            first_pop = torch.ones(
-                                                pop_sorted.numel(), device=device, dtype=torch.bool
-                                            )
-                                            if pop_sorted.numel() > 1:
-                                                first_pop[1:] = pop_sorted[1:] != pop_sorted[:-1]
-                                            pop_rd = c_rd[perm_pop[first_pop]]
+                                            pop_rd = c_rd[group_argmax_index(po_p_inv, n_pop, c_w)]
                                             pop_pair = po_p_key // num_entities
                                             pop_obj = po_p_key % num_entities
 
@@ -1069,16 +1148,7 @@ class WindowDiffusionIndex:
                         ).scatter_reduce(
                             0, po_inv, cand_lag, reduce="amin", include_self=True
                         )
-                        ord_m = torch.argsort(cand_mass, descending=True)
-                        ord_g = torch.argsort(po_inv[ord_m], stable=True)
-                        perm_po = ord_m[ord_g]
-                        po_sorted = po_inv[perm_po]
-                        first_po = torch.ones(
-                            po_sorted.numel(), device=device, dtype=torch.bool
-                        )
-                        if po_sorted.numel() > 1:
-                            first_po[1:] = po_sorted[1:] != po_sorted[:-1]
-                        rep_idx = cand_idx[perm_po[first_po]]
+                        rep_idx = cand_idx[group_argmax_index(po_inv, n_po, cand_mass)]
 
                         u_pr = po_key // num_entities
                         u_co = po_key % num_entities
@@ -1253,6 +1323,7 @@ class WindowDiffusionIndex:
             "peer_subject_trunc_tail_mass": peer_sub_tail_mass,
             "peer_query_trunc_tail_mass": peer_query_tail_mass,
             "role_query_trunc_tail_mass": role_query_tail_mass,
+            "_cross_facets_used": int(cross_facets) if (use_cross and cross_facets > 0) else -1,
             "cand_group": cand_group,
         }
 
@@ -1318,17 +1389,16 @@ class WindowDiffusionIndex:
         ).scatter_reduce(0, u_row, u_min_lag, reduce="amin", include_self=True)
         u_gap_lag = (u_min_lag - p_min_lag[u_row]).clamp(0, max_lag_id)
 
-        # Per-(candidate, channel) minimum lag event index (for exact peak kernel mass k_{r}(min_lag))
-        ev_id = torch.arange(cat_row.numel(), device=device)
-        ord_lag = torch.argsort(cat_lag, descending=False)
-        ord_grp = torch.argsort(flat_idx[ord_lag], stable=True)
-        perm_ev = ord_lag[ord_grp]
-        grp_sorted = flat_idx[perm_ev]
-        is_first = torch.ones(grp_sorted.numel(), device=device, dtype=torch.bool)
-        if grp_sorted.numel() > 1:
-            is_first[1:] = grp_sorted[1:] != grp_sorted[:-1]
-        peak_grp_idx = grp_sorted[is_first]
-        peak_ev_idx = ev_id[perm_ev[is_first]]
+        # Exact O(N) per-(candidate, channel) minimum-lag event index (replaces 2x O(N log N) argsorts; ties -> first event)
+        n_ev = cat_row.numel()
+        ev_id = torch.arange(n_ev, device=device, dtype=torch.long)
+        packed_lag = (cat_lag.clamp_min(0) << 32) | (ev_id & 0xFFFFFFFF)
+        sentinel = torch.iinfo(torch.long).max
+        min_packed = torch.full(
+            (num_u * 4,), sentinel, device=device, dtype=torch.long
+        ).scatter_reduce(0, flat_idx, packed_lag, reduce="amin", include_self=True)
+        peak_grp_idx = torch.nonzero(min_packed < sentinel, as_tuple=False).squeeze(-1)
+        peak_ev_idx = min_packed[peak_grp_idx] & 0xFFFFFFFF
 
         return {
             "n_s": n_s,
