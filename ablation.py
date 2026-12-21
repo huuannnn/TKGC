@@ -436,7 +436,7 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
             display_name="Replace Sojourn Gate Vector with Repeat-Orthogonal Vector eta_perp(q)",
             contribution_group="C3: Retrieval & Tilting",
             research_hypothesis=(
-                "The kernel-weighted Same destination centroid mu_K(q) "
+                "Scale-matched persistence-coherence sojourn vector mu_bar_same(q) + mean_{tau in L_same(q)} e_lag[tau] "
                 "provides a cleaner regime-switching signal to scale_gate and conc_head than repeat-deflated residual eta_perp(q)."
             ),
             target_regimes=("new_tail", "repeat_in_window"),
@@ -455,8 +455,8 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
             display_name="w/o Pair-Level Persistence Sojourn Vector in Gate & ConcHead",
             contribution_group="C3: Retrieval & Tilting",
             research_hypothesis=(
-                "Tests the Same destination centroid mu_K in the gate and concentration head. "
-                "Range still receives kernel_mean_lag through its spherical transition."
+                "Tests mu_L + tangent_shift + kernel_mean_lag in the gate and concentration head. "
+                "Range still receives the tangent shift through its transition."
             ),
             target_regimes=("new_tail", "repeat_in_window"),
             manipulation_check_metric="post_mrr",
@@ -647,7 +647,7 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
             variant_id="E2_global_horizon_K4",
             display_name="Global Dynamics & Retrieval Horizon K = 4 (vs. K = 16)",
             contribution_group="E: Horizon Sensitivity",
-            research_hypothesis="K = 4 limits the fixed Periodic basis to P = 3 and may reduce window recall.",
+            research_hypothesis="K = 4 limits Periodic to P = 3 when the maximum lag reaches 3 and may reduce window recall.",
             target_regimes=("repeat_in_window", "new_tail", "all"),
             manipulation_check_metric="all_cand_recall",
             primary_evidence_metric="post_mrr",
