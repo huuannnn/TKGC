@@ -393,6 +393,84 @@ class TKGLossComposer(nn.Module):
 
         return per_q_nll, log_ppost_tgt
 
+    @staticmethod
+    def _non_copy_em_weighted_base_nll(
+        per_q_base_nll: torch.Tensor,
+        log_ppost_tgt: torch.Tensor,
+        ans_same_log_prob: Optional[torch.Tensor] = None,
+        p_ans: Optional[torch.Tensor] = None,
+        o_ans: Optional[torch.Tensor] = None,
+        q_to_pair: Optional[torch.Tensor] = None,
+        targets: Optional[torch.Tensor] = None,
+        win_rep: Optional[torch.Tensor] = None,
+        mix_w: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Exact scale-preserving non-copy posterior responsibility EM weighting for base expert `P_0`.
+
+        Under `complementary_base_loss=True`, each training observation `(q_i, o_i)` is weighted by its
+        exact non-copy posterior responsibility in `float64` under `torch.no_grad()`:
+            `r_{non_copy, i} = sg(1 - P_same(o_i | q_i) / P_post(o_i | q_i)) in [0, 1]`,
+        normalized across the snapshot batch `(sum_i r_{non_copy, i} * ell_{base, i}) / sum_i r_{non_copy, i}`
+        (reducing identically to `per_q_base_nll.mean()` when `sum_i r_{non_copy, i} <= 1e-12`).
+        Queries where `o_i not in O_{s,r}^{win}(< t)` (`new_tail`, `unseen_pair`, `cross_relation`) have
+        `P_same(o_i | q_i) == 0 => r_{non_copy, i} == 1.0`, focusing `ConvTransE` (`eta_0`) on inductive
+        and unexplained dynamics without heuristic floors or extra hyperparameters.
+        """
+        n_q = per_q_base_nll.size(0)
+        if n_q == 0:
+            return per_q_base_nll.sum() * 0.0
+
+        with torch.no_grad():
+            resp_non_copy: Optional[torch.Tensor] = None
+            if (
+                torch.is_tensor(ans_same_log_prob)
+                and torch.is_tensor(p_ans)
+                and torch.is_tensor(o_ans)
+                and torch.is_tensor(q_to_pair)
+                and torch.is_tensor(targets)
+                and o_ans.numel() > 0
+            ):
+                max_ent = torch.maximum(o_ans.max(), targets.max()) + 1
+                ans_keys = p_ans * max_ent + o_ans
+                q_keys = q_to_pair * max_ent + targets
+                q_ans_idx = torch.searchsorted(ans_keys, q_keys).clamp(max=ans_keys.numel() - 1)
+                lsame = ans_same_log_prob.detach()[q_ans_idx].to(torch.float64)
+                lpp = log_ppost_tgt.detach().to(torch.float64)
+                has_same = torch.isfinite(lsame) & torch.isfinite(lpp)
+                log_r_same = torch.where(
+                    has_same,
+                    (lsame - lpp).clamp(max=0.0),
+                    torch.full_like(lpp, -torch.inf),
+                )
+                r_same = torch.where(has_same, log_r_same.exp(), torch.zeros_like(lpp))
+                resp_non_copy = (1.0 - r_same).clamp(0.0, 1.0)
+            elif (
+                torch.is_tensor(win_rep)
+                and win_rep.ndim == 2
+                and win_rep.size(0) > 0
+                and torch.is_tensor(q_to_pair)
+                and torch.is_tensor(targets)
+            ):
+                max_ent_w = torch.maximum(win_rep[:, 1].max(), targets.max()) + 1
+                rep_keys = torch.sort(win_rep[:, 0] * max_ent_w + win_rep[:, 1]).values
+                q_keys_w = q_to_pair * max_ent_w + targets
+                pos_w = torch.searchsorted(rep_keys, q_keys_w).clamp(max=rep_keys.numel() - 1)
+                is_in_win_rep = rep_keys[pos_w] == q_keys_w
+                if torch.is_tensor(mix_w) and mix_w.size(0) == n_q:
+                    p0_prior = mix_w[:, 0].detach().to(torch.float64).clamp(0.0, 1.0)
+                    resp_non_copy = torch.where(is_in_win_rep, p0_prior, torch.ones_like(p0_prior))
+                else:
+                    resp_non_copy = (~is_in_win_rep).to(torch.float64)
+
+            if resp_non_copy is None:
+                return per_q_base_nll.mean()
+            w_sum = resp_non_copy.sum()
+            if float(w_sum.item()) <= 1e-12:
+                return per_q_base_nll.mean()
+            norm_w = resp_non_copy / w_sum
+
+        return (norm_w * per_q_base_nll.double()).sum().to(per_q_base_nll.dtype)
+
     def _responsibility_weighted_base_nll(
         self,
         per_q_base_nll: torch.Tensor,
@@ -446,6 +524,7 @@ class TKGLossComposer(nn.Module):
         aux = auxiliary if isinstance(auxiliary, dict) else {}
         pair_scores = aux.get("pair_ent_score", None)
         ans_post_log_prob = aux.get("ans_post_log_prob", None)
+        ans_same_log_prob = aux.get("ans_same_log_prob", None)
         comp_pair_scores = aux.get("comp_pair_ent_score", None)
         q_to_pair = aux.get("q_to_pair", None)
         mix_w = aux.get("facet_mixture_weights", None)
@@ -567,7 +646,21 @@ class TKGLossComposer(nn.Module):
                             )
                 else:
                     per_q_base = per_q_base_std
-                full_base_nll = per_q_base.mean()
+                full_base_nll = (
+                    self._non_copy_em_weighted_base_nll(
+                        per_q_base,
+                        log_ppost_tgt,
+                        ans_same_log_prob=ans_same_log_prob,
+                        p_ans=p_ans,
+                        o_ans=o_ans,
+                        q_to_pair=q_to_pair,
+                        targets=target_ent,
+                        win_rep=win_rep,
+                        mix_w=mix_w,
+                    )
+                    if self.complementary_base_loss
+                    else per_q_base.mean()
+                )
                 if self.base_weight > 0.0:
                     base_nll = full_base_nll
                     ent_nll = post_nll + self.base_weight * base_nll
@@ -660,7 +753,20 @@ class TKGLossComposer(nn.Module):
                     )
                 else:
                     per_q_base = per_q_base_std
-                full_base_nll = per_q_base.mean()
+                full_base_nll = (
+                    self._non_copy_em_weighted_base_nll(
+                        per_q_base,
+                        log_ppost_tgt,
+                        p_ans=p_ans,
+                        o_ans=o_ans,
+                        q_to_pair=q_to_pair,
+                        targets=target_ent,
+                        win_rep=win_rep,
+                        mix_w=mix_w,
+                    )
+                    if self.complementary_base_loss
+                    else per_q_base.mean()
+                )
                 if self.base_weight > 0.0:
                     base_nll = full_base_nll
                     ent_nll = post_nll + self.base_weight * base_nll
@@ -749,7 +855,18 @@ class TKGLossComposer(nn.Module):
                     per_q_base = F.cross_entropy(comp_comp_m, target_ent, reduction="none")
                 else:
                     per_q_base = per_q_base_std
-                full_base_nll = per_q_base.mean()
+                full_base_nll = (
+                    self._non_copy_em_weighted_base_nll(
+                        per_q_base,
+                        log_ppost_all[ar, target_ent],
+                        q_to_pair=q_to_pair,
+                        targets=target_ent,
+                        win_rep=win_rep,
+                        mix_w=mix_w,
+                    )
+                    if self.complementary_base_loss
+                    else per_q_base.mean()
+                )
                 if self.base_weight > 0.0:
                     base_nll = full_base_nll
                     ent_nll = post_nll + self.base_weight * base_nll
