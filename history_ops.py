@@ -728,6 +728,7 @@ class WindowDiffusionIndex:
         rel_coupling: torch.Tensor | None = None,
         rel_transition_avail: torch.Tensor | None = None,
         query_eta: torch.Tensor | None = None,
+        query_sub_tilt: torch.Tensor | None = None,
         query_target_dir: torch.Tensor | None = None,
         ent_norm: torch.Tensor | None = None,
         mass_eps: float = 0.05,
@@ -879,6 +880,8 @@ class WindowDiffusionIndex:
         srd_key = win_topo["srd_key"]
         row_b = dst_b = rd_idx_b = lag_b = empty_l
         mass_b = prior_b = empty_f
+        peer_walk_pair = peer_walk_peer_s = peer_walk_obj = empty_l
+        peer_walk_anc_w = empty_f
         row_r = dst_r = rd_idx_r = lag_r = empty_l
         mass_r = prior_r = empty_f
         peer_anc_tail_mass = empty_f.new_zeros(num_pairs)
@@ -887,6 +890,7 @@ class WindowDiffusionIndex:
         role_query_tail_mass = empty_f.new_zeros(num_pairs)
 
         q_tilt_vec = query_eta if query_eta is not None else query_target_dir
+        q_sub_vec = query_sub_tilt
 
         if role_topo is not None and num_pairs > 0:
             avail_rel_mask = role_topo["avail_rel_mask"]
@@ -902,6 +906,9 @@ class WindowDiffusionIndex:
                 rk_r = role_topo["rk_top"]
                 use_spherical_align = (
                     q_tilt_vec is not None and ent_norm is not None
+                )
+                use_peer_sub_align = (
+                    q_sub_vec is not None and ent_norm is not None
                 )
                 # Ensure transition into R_avail(t) is strictly masked and row-renormalized
                 if rel_transition_avail is not None:
@@ -958,7 +965,7 @@ class WindowDiffusionIndex:
                             aro_mass,
                             num_pairs,
                             mass_eps,
-                            basis_facets,
+                            max_facets,
                             u_aro,
                         )
                         if kp_row.numel() > 0:
@@ -973,7 +980,8 @@ class WindowDiffusionIndex:
                                     peer_s = peer_s[valid_peer]
                                     w_peer = kp_prob[r2_idx][valid_peer] * peer_topo["ro_peer_prob"][p2_pos][valid_peer]
 
-                                    # Deduplicate `(query_pair, peer_s)` across shared anchors and truncate by (1 - mass_eps)
+                                    # Deduplicate `(query_pair, peer_s)` across shared anchors, tilt on S_d by `<q_sub_tilt, e_hat_{s'}> / sqrt(d)`,
+                                    # and apply conditional (1 - mass_eps) truncation within max_facets budget
                                     ps_key, ps_inv = torch.unique(
                                         p_pair * num_entities + peer_s, return_inverse=True
                                     )
@@ -981,13 +989,30 @@ class WindowDiffusionIndex:
                                     u_ppair = ps_key // num_entities
                                     u_peers = ps_key % num_entities
 
-                                    sp_pair, _, sp_prob, peer_sub_tail_mass, sp_s = self._truncate_by_mass(
+                                    if use_peer_sub_align:
+                                        inv_sqrt_d_p = 1.0 / math.sqrt(float(ent_norm.size(-1)))
+                                        sub_tilt_dot = (
+                                            _as_dtype(q_sub_vec[u_ppair], dtype) * ent_norm[u_peers]
+                                        ).sum(dim=-1) * inv_sqrt_d_p
+                                        log_ps_tilt = ps_w.clamp_min(eps_f).log() + sub_tilt_dot
+                                        max_lp = log_ps_tilt.new_full((num_pairs,), -torch.inf).scatter_reduce(
+                                            0, u_ppair, log_ps_tilt, reduce="amax", include_self=True
+                                        )
+                                        max_lp = torch.where(
+                                            torch.isfinite(max_lp), max_lp, torch.zeros_like(max_lp)
+                                        )
+                                        ps_tilt_w = (log_ps_tilt - max_lp[u_ppair]).exp()
+                                    else:
+                                        ps_tilt_w = ps_w
+
+                                    sp_pair, _, sp_prob, peer_sub_tail_mass, sp_s, sp_anc_w = self._truncate_by_mass(
                                         u_ppair,
-                                        ps_w,
+                                        ps_tilt_w,
                                         num_pairs,
                                         mass_eps,
-                                        basis_facets,
+                                        max_facets,
                                         u_peers,
+                                        ps_w,
                                     )
                                     peer_sr_req = sp_s * num_rels + q_relation[sp_pair]
 
@@ -995,6 +1020,8 @@ class WindowDiffusionIndex:
                                     r3_idx, p3_pos = expand_ranges(peer_topo["sr_keys"], peer_sr_req)
                                     if r3_idx.numel() > 0:
                                         c_pair = sp_pair[r3_idx]
+                                        c_peer_s = sp_s[r3_idx]
+                                        c_anc_w = sp_anc_w[r3_idx] * peer_topo["sr_obj_prob"][p3_pos]
                                         c_obj = peer_topo["sr_obj"][p3_pos]
                                         c_w = sp_prob[r3_idx] * peer_topo["sr_obj_prob"][p3_pos]
                                         c_rd = peer_topo["sr_rd_idx"][p3_pos]
@@ -1012,10 +1039,17 @@ class WindowDiffusionIndex:
 
                                         c_pair = c_pair[nov_p]
                                         if c_pair.numel() > 0:
+                                            c_peer_s = c_peer_s[nov_p]
+                                            c_anc_w = c_anc_w[nov_p]
                                             c_obj = c_obj[nov_p]
                                             c_w = c_w[nov_p]
                                             c_rd = c_rd[nov_p]
                                             c_lag = c_lag[nov_p]
+
+                                            peer_walk_pair = c_pair
+                                            peer_walk_peer_s = c_peer_s
+                                            peer_walk_obj = c_obj
+                                            peer_walk_anc_w = c_anc_w
 
                                             # Aggregate co-transition prior mass M_peer(o | q) per unique (pair, o)
                                             po_p_key, po_p_inv = torch.unique(
@@ -1351,6 +1385,10 @@ class WindowDiffusionIndex:
             "mass_b": mass_b,
             "prior_b": prior_b,
             "lag_b": lag_b,
+            "peer_walk_pair": peer_walk_pair,
+            "peer_walk_peer_s": peer_walk_peer_s,
+            "peer_walk_obj": peer_walk_obj,
+            "peer_walk_anc_w": peer_walk_anc_w,
             "row_r": row_r,
             "dst_r": dst_r,
             "rd_idx_r": rd_idx_r,
