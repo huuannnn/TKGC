@@ -134,12 +134,11 @@ def group_argmax_index(group_ids: torch.Tensor, num_groups: int, pos_scores: tor
 class RangeScores:
     """Packed scores over all distinct historical (relation, object) pairs.
 
-    Each neural block is a scaled dot product over positive support, with
-    self and in-window copies excluded. The same logits feed the training
-    loss. Only the C9 prior-only ablation passes both towers as None.
+    Add a query-dependent log-mass term to the scaled dot product before
+    selection and training. C9 uses the historical prior alone.
     """
 
-    def __init__(self, pairs, role, num_entities, query, keys, mass, local):
+    def __init__(self, pairs, role, num_entities, query, keys, strength, mass, local):
         self.num_entities = num_entities
         self.relations = pairs[:, 1]
         rel, dst = role["u_rel"], role["u_dst"]
@@ -158,8 +157,8 @@ class RangeScores:
         q_start = rd_start = 0
         supported = mass > 0
         prior_only = query is None and keys is None
-        if prior_only:
-            log_prior = mass.masked_fill(~supported, 1).log()
+        # Avoid log(0) even when the learned coefficient is zero or negative.
+        log_prior = mass.masked_fill(~supported, 1).log()
         for nq, width in sizes.tolist():
             if nq:
                 self.shapes.append((nq, width, rd_start))
@@ -169,6 +168,7 @@ class RangeScores:
                     logits = log_prior[cols].expand(nq, -1)
                 else:
                     logits = (query[rows] @ keys[cols].T) / math.sqrt(query.size(-1))
+                    logits = logits + strength[rows, None] * log_prior[cols]
                 blocks.append(logits.masked_fill(~supported[cols], -torch.inf).flatten())
             q_start += nq
             rd_start += width

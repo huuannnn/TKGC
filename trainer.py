@@ -564,18 +564,18 @@ class Trainer:
     def load_checkpoint(self, path: str) -> None:
         checkpoint = torch.load(path, map_location=self.device, weights_only=False)
         state = checkpoint["model_state_dict"]
-        # Older checkpoints also scored Range in row 4 of the facet head.
-        # Keep rows Same, Cross, Peer and the corresponding AdamW moments.
+        # Unified Range checkpoints have no fourth row. Zero initialization
+        # preserves their dot-only retrieval and gives Range a neutral residual.
         prefix = "inductive_composer.kernel_potential.2."
         params = dict(self.model.named_parameters())
         weight = prefix + "weight"
-        legacy = (weight in state and weight in params and state[weight].shape[0] == 4
-                  and params[weight].shape[0] == 3)
+        legacy = (weight in state and weight in params and state[weight].shape[0] == 3
+                  and params[weight].shape[0] == 4)
         if legacy:
             for key in (weight, prefix + "bias"):
-                if state[key].shape != (4, *params[key].shape[1:]):
+                if state[key].shape != (3, *params[key].shape[1:]):
                     raise ValueError(f"Incompatible legacy facet parameter {key}")
-                state[key] = state[key][:3].clone()
+                state[key] = torch.cat((state[key], torch.zeros_like(state[key][:1])))
         self.model.load_state_dict(state)
         self.optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
         if legacy:
@@ -583,9 +583,9 @@ class Trainer:
                 param = params[key]
                 moments = self.optimizer.state.get(param, {})
                 for name, value in moments.items():
-                    if torch.is_tensor(value) and value.shape == (4, *param.shape[1:]):
-                        moments[name] = value[:3].clone()
-            self.logger.log("INFO", "Loaded legacy facet head without its Range row. Range now uses retrieval probabilities.")
+                    if torch.is_tensor(value) and value.shape == (3, *param.shape[1:]):
+                        moments[name] = torch.cat((value, torch.zeros_like(value[:1])))
+            self.logger.log("INFO", "Expanded three-channel checkpoint with a zero Range row and zero AdamW moments. Facet scoring now includes log weights.")
         self.epoch_losses = checkpoint.get("epoch_losses", [])
         self.val_losses = checkpoint.get("val_losses", [])
         self.val_mrrs = checkpoint.get("val_mrrs", [])

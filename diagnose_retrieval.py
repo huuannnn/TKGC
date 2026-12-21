@@ -298,12 +298,7 @@ def _gradient_batch(trainer, batch, t, params):
         dense_fallback_pairs=aux["ans_dense_fallback_pairs"])
     post = per_query.mean()
     pg = _vectors(torch.autograd.grad(post, params, retain_graph=True))
-    # Dot-only Range uses the shared input projection. Its derivative with
-    # respect to the facet-only output layer is identically zero.
-    g = torch.autograd.grad(ran, params, allow_unused=True)
-    if any(v is None for v in g[:2]) or any(v is not None for v in g[2:]):
-        raise RuntimeError("Unexpected Range gradient path through kernel_potential")
-    rg = _vectors(g[:2] + tuple(torch.zeros_like(p) for p in params[2:]))
+    rg = _vectors(torch.autograd.grad(ran, params))
     if not torch.isfinite(torch.stack((post, ran))).all():
         raise FloatingPointError(f"Invalid NLL at {t}")
     result = []
