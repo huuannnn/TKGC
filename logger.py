@@ -66,7 +66,7 @@ class Logger:
 
         self._metrics_csv_f = open(self.metrics_file, "w", newline="")
         self._metrics_writer = csv.writer(self._metrics_csv_f)
-        self._metrics_writer.writerow(["Epoch", "Train Loss", "Val Loss"])
+        self._metrics_writer.writerow(["Epoch", "Train Loss", "Val Loss", "Val MRR"])
         self._metrics_csv_f.flush()
 
     @property
@@ -133,8 +133,21 @@ class Logger:
     def write(self, message: str, plain: Optional[str] = None) -> None:
         self.logger.info(plain if plain is not None else message)
 
-    def log_metrics(self, epoch: int, train_loss: float, val_loss: Optional[float] = None) -> None:
-        self._metrics_writer.writerow([epoch, f"{train_loss:.6f}", f"{val_loss:.6f}" if val_loss is not None else ""])
+    def log_metrics(
+        self,
+        epoch: int,
+        train_loss: float,
+        val_loss: Optional[float] = None,
+        val_mrr: Optional[float] = None,
+    ) -> None:
+        self._metrics_writer.writerow(
+            [
+                epoch,
+                f"{train_loss:.6f}",
+                f"{val_loss:.6f}" if val_loss is not None else "",
+                f"{val_mrr:.6f}" if val_mrr is not None else "",
+            ]
+        )
         self._metrics_csv_f.flush()
 
     def _format_config(self, cfg: dict, indent: int = 2) -> list[str]:
@@ -171,8 +184,20 @@ class Logger:
     def log_train_epoch(self, epoch: int, loss: float, epoch_time: float) -> None:
         self.logger.log("TRAIN", f"Epoch {epoch} | Loss = {loss:.6f} | Time = {epoch_time:.2f}s")
 
-    def log_val_epoch(self, epoch: int, loss: float, epoch_time: float) -> None:
-        self.logger.log("VAL", f"Epoch {epoch} | Loss = {loss:.6f} | Time = {epoch_time:.2f}s")
+    def log_val_epoch(
+        self,
+        epoch: int,
+        loss: float,
+        epoch_time: float,
+        mrr: Optional[float] = None,
+    ) -> None:
+        if mrr is not None:
+            self.logger.log(
+                "VAL",
+                f"Epoch {epoch} | Loss = {loss:.6f} | MRR = {mrr:.6f} | Time = {epoch_time:.2f}s",
+            )
+        else:
+            self.logger.log("VAL", f"Epoch {epoch} | Loss = {loss:.6f} | Time = {epoch_time:.2f}s")
 
     def log_test(self, loss: float, test_time: float) -> None:
         self.logger.log("TEST", f"Loss = {loss:.6f} | Time = {test_time:.2f}s")

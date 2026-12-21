@@ -5,6 +5,7 @@ import sys
 import time
 from typing import Any, Optional
 
+import weakref
 import torch
 import yaml
 from tqdm import tqdm
@@ -12,6 +13,7 @@ from tqdm import tqdm
 from evaluation import (
     HistoricalRegimeEvaluator,
     RankingEvaluator,
+    build_filter_answers_from_quads,
     compute_filtered_ranks,
     compute_raw_ranks,
 )
@@ -54,6 +56,10 @@ class Trainer:
         self.min_delta = float(train_config.get("min_delta", 0.0))
         self.num_epochs = int(train_config["max_epochs"])
         self.grad_norm = float(train_config.get("grad_norm", 1.0))
+        val_monitor = str(train_config.get("val_monitor", "val_mrr")).strip().lower()
+        if val_monitor not in ("val_mrr", "val_loss"):
+            raise ValueError(f"Unsupported val_monitor={val_monitor!r}; expected 'val_mrr' or 'val_loss'.")
+        self.val_monitor = val_monitor
 
         self.loss_composer = (
             loss_composer
@@ -66,6 +72,8 @@ class Trainer:
         self._loss_component_values: dict[str, Any] = {}
         self._loss_component_cache: Optional[dict[str, float]] = None
         self._quads_device_cache: dict[int, tuple[Any, int, torch.Tensor]] = {}
+        self._val_ent_answers_cache: dict[int, Optional[dict]] = {}
+        self._val_pair_mask_cache: dict[tuple[int, int, int], tuple[Any, torch.Tensor, torch.Tensor]] = {}
 
         self.optimizer = self._build_optimizer()
         self.scheduler = self._build_scheduler()
@@ -76,6 +84,7 @@ class Trainer:
 
         self.epoch_losses: list[float] = []
         self.val_losses: list[float] = []
+        self.val_mrrs: list[float] = []
 
         self.model.to(self.device)
         self.loss_composer.to(self.device)
@@ -114,9 +123,10 @@ class Trainer:
             return torch.optim.AdamW(param_groups, lr=lr)
 
     def _build_scheduler(self):
+        sched_mode = "max" if self.val_monitor == "val_mrr" else "min"
         return torch.optim.lr_scheduler.ReduceLROnPlateau(
             self.optimizer,
-            mode="min",
+            mode=sched_mode,
             factor=float(self.train_config.get("lr_factor", 0.5)),
             patience=int(self.train_config.get("lr_patience", 5)),
             min_lr=float(self.train_config.get("min_lr", 1e-6)),
@@ -285,6 +295,202 @@ class Trainer:
             )
         return mean_loss
 
+    def _resolve_val_ent_answers(self, val_loader, val_ent_answers: Optional[dict] = None) -> Optional[dict]:
+        """Build strictly causal (`<= valid_time`) filtered entity answers from `val_loader.dataset` once."""
+        if val_ent_answers is not None:
+            return val_ent_answers
+        ds = getattr(val_loader, "dataset", None)
+        while ds is not None and hasattr(ds, "dataset") and not hasattr(ds, "valid_quads"):
+            ds = getattr(ds, "dataset", None)
+        if ds is None:
+            return None
+        ds_id = id(ds)
+        if ds_id in self._val_ent_answers_cache:
+            return self._val_ent_answers_cache[ds_id]
+        train_q = getattr(ds, "train_quads", None)
+        valid_q = getattr(ds, "valid_quads", None)
+        if train_q is not None and valid_q is not None:
+            raw_num_rels = getattr(ds, "raw_num_rels", self.dataset_config.get("raw_num_rels", None))
+            add_inv = bool(getattr(ds, "add_inverse", self.dataset_config.get("add_inverse", True)))
+            ent_ans, _ = build_filter_answers_from_quads(
+                train_q,
+                valid_q,
+                raw_num_rels=raw_num_rels,
+                add_inverse=add_inv,
+            )
+        else:
+            ent_ans = None
+        self._val_ent_answers_cache[ds_id] = ent_ans
+        return ent_ans
+
+    def _get_cached_pair_filter_indices(
+        self,
+        target_quads: torch.Tensor,
+        q_to_pair: torch.Tensor,
+        num_pairs: int,
+        num_candidates: int,
+        ent_answers: dict,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        key = (id(target_quads), target_quads._version, id(ent_answers))
+        hit = self._val_pair_mask_cache.get(key)
+        if hit is not None and hit[0]() is target_quads:
+            return hit[1], hit[2]
+
+        q2p_list = q_to_pair.detach().cpu().tolist()
+        quads_list = target_quads.detach().cpu().tolist()
+        seen_pair = [False] * num_pairs
+        p_rows: list[int] = []
+        o_cols: list[int] = []
+        for p_idx, (s, r, o, t) in zip(q2p_list, quads_list):
+            if seen_pair[p_idx]:
+                continue
+            seen_pair[p_idx] = True
+            ans_set = ent_answers.get((s, r, t))
+            if ans_set:
+                for ans in ans_set:
+                    ans_i = int(ans)
+                    if 0 <= ans_i < num_candidates:
+                        p_rows.append(p_idx)
+                        o_cols.append(ans_i)
+            elif 0 <= int(o) < num_candidates:
+                p_rows.append(p_idx)
+                o_cols.append(int(o))
+
+        if p_rows:
+            p_t = torch.tensor(p_rows, device=target_quads.device, dtype=torch.long)
+            o_t = torch.tensor(o_cols, device=target_quads.device, dtype=torch.long)
+        else:
+            p_t = torch.empty(0, device=target_quads.device, dtype=torch.long)
+            o_t = p_t
+
+        if len(self._val_pair_mask_cache) < 512:
+            self._val_pair_mask_cache[key] = (weakref.ref(target_quads), p_t, o_t)
+        return p_t, o_t
+
+    def _compute_batch_filtered_reciprocal_ranks(
+        self,
+        ent_score: Optional[torch.Tensor],
+        target_quads: torch.Tensor,
+        auxiliary: Optional[dict],
+        ent_answers: Optional[dict],
+    ) -> torch.Tensor:
+        """Exact filtered reciprocal ranks `1 / rank_i` matching `RankingEvaluator` without `[Q, |V|]` expansion."""
+        targets = target_quads[:, 2]
+        n_q = targets.numel()
+        if n_q == 0:
+            return torch.empty(0, device=self.device, dtype=torch.float64)
+
+        pair_scores = auxiliary.get("pair_ent_score") if isinstance(auxiliary, dict) else None
+        q_to_pair = auxiliary.get("q_to_pair") if isinstance(auxiliary, dict) else None
+        if torch.is_tensor(pair_scores) and torch.is_tensor(q_to_pair):
+            target_scores = pair_scores[q_to_pair, targets]
+            if bool(torch.isfinite(target_scores).all()):
+                num_pairs, num_cand = pair_scores.shape
+                if ent_answers is not None:
+                    p_mask, o_mask = self._get_cached_pair_filter_indices(
+                        target_quads, q_to_pair, num_pairs, num_cand, ent_answers
+                    )
+                    if p_mask.numel() > 0:
+                        masked_ps = pair_scores.clone()
+                        masked_ps[p_mask, o_mask] = float("-inf")
+                    else:
+                        masked_ps = pair_scores
+                else:
+                    masked_ps = pair_scores
+
+                col_ids = None
+                inv_ranks = torch.empty(n_q, device=pair_scores.device, dtype=torch.float64)
+                for st in range(0, n_q, 2048):
+                    ed = min(st + 2048, n_q)
+                    ps_c = masked_ps[q_to_pair[st:ed]]
+                    ts_c = target_scores[st:ed].unsqueeze(1)
+                    gt_c = (ps_c > ts_c).sum(dim=1)
+                    ties_c = ps_c == ts_c
+                    if bool(ties_c.any()):
+                        if col_ids is None:
+                            col_ids = torch.arange(num_cand, device=pair_scores.device).unsqueeze(0)
+                        ties_before = (ties_c & (col_ids < targets[st:ed].unsqueeze(1))).sum(dim=1)
+                        rk_c = gt_c + ties_before + 1
+                    else:
+                        rk_c = gt_c + 1
+                    inv_ranks[st:ed] = 1.0 / rk_c.to(torch.float64)
+                return inv_ranks
+
+        scores = (
+            ent_score
+            if torch.is_tensor(ent_score)
+            else pair_scores[q_to_pair]
+        )
+        flt = (
+            RankingEvaluator.lookup_entity_answers(target_quads, ent_answers)
+            if ent_answers is not None
+            else None
+        )
+        ranks = (
+            compute_filtered_ranks(scores, targets, flt, strict=self.evaluator.strict_filter)
+            if flt is not None
+            else compute_raw_ranks(scores, targets)
+        )
+        return 1.0 / ranks.to(torch.float64)
+
+    def _run_val_epoch(
+        self,
+        loader,
+        ent_answers: Optional[dict] = None,
+    ) -> tuple[float, float]:
+        """Single-pass validation computing exact predictive NLL (`val_loss`) and query-weighted Filtered MRR."""
+        if ent_answers is None:
+            ent_answers = self._resolve_val_ent_answers(loader)
+        was_training = bool(self.model.training)
+        total_loss = torch.zeros((), device=self.device, dtype=torch.float64)
+        total_rr = torch.zeros((), device=self.device, dtype=torch.float64)
+        num_batches = 0
+        num_queries = 0
+        try:
+            self.model.eval()
+            with torch.no_grad():
+                for batch in loader:
+                    ent_score, rel_score, target_quads = self._forward_batch(
+                        batch, return_pair_only=True, sparse_loss_targets=False
+                    )
+                    loss, components = self.loss_composer(
+                        ent_score=ent_score,
+                        rel_score=rel_score,
+                        target_quads=target_quads,
+                        auxiliary=self._last_auxiliary,
+                    )
+                    self.last_loss_components = components
+                    eval_metric = components.get("eval_nll", loss).detach()
+                    total_loss.add_(eval_metric)
+                    num_batches += 1
+
+                    inv_ranks = self._compute_batch_filtered_reciprocal_ranks(
+                        ent_score=ent_score,
+                        target_quads=target_quads,
+                        auxiliary=self._last_auxiliary,
+                        ent_answers=ent_answers,
+                    )
+                    total_rr.add_(inv_ranks.sum())
+                    num_queries += int(inv_ranks.numel())
+        finally:
+            self.model.train(was_training)
+
+        mean_loss = total_loss.item() / max(num_batches, 1)
+        if not (mean_loss == mean_loss and abs(mean_loss) != float("inf")):
+            raise FloatingPointError(
+                f"Non-finite validation loss encountered ({mean_loss}); last_components={self.last_loss_components}"
+            )
+        val_mrr = total_rr.item() / max(num_queries, 1)
+        return mean_loss, val_mrr
+
+    def _run_timed_val_epoch(self, loader, ent_answers: Optional[dict] = None):
+        self._reset_peak_vram()
+        start_time = time.time()
+        val_loss, val_mrr = self._run_val_epoch(loader, ent_answers=ent_answers)
+        elapsed_time = time.time() - start_time
+        vram_msg = self._get_vram_msg("Validation")
+        return val_loss, val_mrr, elapsed_time, vram_msg
+
     def _run_timed_epoch(self, loader, desc: str, train: bool):
         self._reset_peak_vram()
         start_time = time.time()
@@ -330,6 +536,7 @@ class Trainer:
                 "optimizer_state_dict": self.optimizer.state_dict(),
                 "epoch_losses": self.epoch_losses,
                 "val_losses": self.val_losses,
+                "val_mrrs": self.val_mrrs,
             },
             path,
         )
@@ -341,21 +548,32 @@ class Trainer:
         self.optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
         self.epoch_losses = checkpoint.get("epoch_losses", [])
         self.val_losses = checkpoint.get("val_losses", [])
+        self.val_mrrs = checkpoint.get("val_mrrs", [])
         self.logger.log_checkpoint_loaded(path)
 
-    def _step_scheduler(self, val_loss: float) -> None:
+    def _step_scheduler(self, metric_value: float) -> None:
         old_lr = self.optimizer.param_groups[0]["lr"]
-        self.scheduler.step(val_loss)
+        self.scheduler.step(metric_value)
         new_lr = self.optimizer.param_groups[0]["lr"]
         if new_lr < old_lr:
             self.logger.log("INFO", f"Learning rate reduced: {old_lr} -> {new_lr}")
 
-    def _update_best_checkpoint(self, val_loss: float, best_val_loss: float, bad_epochs: int):
-        improved = val_loss < best_val_loss - self.min_delta
+    def _update_best_checkpoint(
+        self,
+        metric_value: float,
+        best_metric: float,
+        bad_epochs: int,
+        maximize: bool = False,
+    ):
+        improved = (
+            metric_value > best_metric + self.min_delta
+            if maximize
+            else metric_value < best_metric - self.min_delta
+        )
         if improved:
             self.save_checkpoint("best.pt")
-            return val_loss, 0, True
-        return best_val_loss, bad_epochs + 1, False
+            return metric_value, 0, True
+        return best_metric, bad_epochs + 1, False
 
     def _should_stop_early(self, bad_epochs: int) -> bool:
         return self.patience is not None and bad_epochs >= self.patience
@@ -372,21 +590,39 @@ class Trainer:
         if self.val_losses:
             avg_val_loss = sum(self.val_losses) / len(self.val_losses)
             avg_val_time = sum(val_times) / len(val_times)
-            self.logger.log(
-                "INFO",
-                f"Avg Val Loss: {avg_val_loss:.6f} | Avg Val Time: {avg_val_time:.2f}s",
-            )
+            if self.val_mrrs:
+                best_val_mrr = max(self.val_mrrs)
+                self.logger.log(
+                    "INFO",
+                    f"Avg Val Loss: {avg_val_loss:.6f} | Best Val MRR: {best_val_mrr:.6f} | Avg Val Time: {avg_val_time:.2f}s",
+                )
+            else:
+                self.logger.log(
+                    "INFO",
+                    f"Avg Val Loss: {avg_val_loss:.6f} | Avg Val Time: {avg_val_time:.2f}s",
+                )
 
-    def fit(self, train_loader, val_loader=None) -> dict[str, list[float]]:
-        best_val_loss = float("inf")
+    def fit(
+        self,
+        train_loader,
+        val_loader=None,
+        val_ent_answers: Optional[dict] = None,
+    ) -> dict[str, list[float]]:
+        maximize_val = self.val_monitor == "val_mrr"
+        best_val_metric = float("-inf") if maximize_val else float("inf")
         bad_epochs = 0
         train_times: list[float] = []
         val_times: list[float] = []
         fit_start_time = time.time()
+        resolved_val_ent_ans = (
+            self._resolve_val_ent_answers(val_loader, val_ent_answers)
+            if val_loader is not None
+            else None
+        )
 
         self.logger.log(
             "INFO",
-            f"Starting training for {self.num_epochs} epochs on device: {self.device}",
+            f"Starting training for {self.num_epochs} epochs on device: {self.device} (monitor={self.val_monitor})",
         )
 
         for epoch in range(1, self.num_epochs + 1):
@@ -400,29 +636,42 @@ class Trainer:
             self.logger.log_train_epoch(epoch, train_loss, train_time)
 
             val_loss = None
+            val_mrr = None
             if val_loader is not None:
-                val_loss, val_time, val_vram_msg = self._run_timed_epoch(
+                val_loss, val_mrr, val_time, val_vram_msg = self._run_timed_val_epoch(
                     val_loader,
-                    desc=f"[{epoch}/{self.num_epochs}] Val",
-                    train=False,
+                    ent_answers=resolved_val_ent_ans,
                 )
                 self.val_losses.append(val_loss)
+                self.val_mrrs.append(val_mrr)
                 val_times.append(val_time)
-                self.logger.log_val_epoch(epoch, val_loss, val_time)
+                try:
+                    self.logger.log_val_epoch(epoch, val_loss, val_time, mrr=val_mrr)
+                except TypeError:
+                    self.logger.log_val_epoch(epoch, val_loss, val_time)
 
                 self._log_vram_messages(train_vram_msg, val_vram_msg)
-                self._step_scheduler(val_loss)
+                monitored_val = val_mrr if maximize_val else val_loss
+                self._step_scheduler(monitored_val)
 
-                best_val_loss, bad_epochs, _ = self._update_best_checkpoint(
-                    val_loss, best_val_loss, bad_epochs
+                best_val_metric, bad_epochs, _ = self._update_best_checkpoint(
+                    monitored_val,
+                    best_val_metric,
+                    bad_epochs,
+                    maximize=maximize_val,
                 )
 
                 if self._should_stop_early(bad_epochs):
                     elapsed_time = time.time() - fit_start_time
+                    best_label = (
+                        f"Best Val MRR: {best_val_metric:.6f}"
+                        if maximize_val
+                        else f"Best Val Loss: {best_val_metric:.6f}"
+                    )
                     self.logger.log(
                         "INFO",
                         f"Stopped at epoch {epoch} | "
-                        f"Best Val Loss: {best_val_loss:.6f} | "
+                        f"{best_label} | "
                         f"No improvement for {bad_epochs} epochs | "
                         f"Elapsed Time: {elapsed_time:.2f}s",
                     )
@@ -430,13 +679,16 @@ class Trainer:
             else:
                 self._log_vram_messages(train_vram_msg)
 
-            self.logger.log_metrics(epoch, train_loss, val_loss)
+            try:
+                self.logger.log_metrics(epoch, train_loss, val_loss, val_mrr)
+            except TypeError:
+                self.logger.log_metrics(epoch, train_loss, val_loss)
 
         self.save_checkpoint("final.pt")
         self.logger.log_training_completed()
         self._log_training_summary(train_times, val_times)
 
-        return {"train": self.epoch_losses, "val": self.val_losses}
+        return {"train": self.epoch_losses, "val": self.val_losses, "val_mrr": self.val_mrrs}
 
     def _get_entity_filter_answers(self, quads: torch.Tensor, ent_answers: dict) -> list[set[int]]:
         return RankingEvaluator.lookup_entity_answers(quads, ent_answers)
