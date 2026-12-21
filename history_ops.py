@@ -97,6 +97,49 @@ def expand_ranges(sorted_prefix: torch.Tensor, query_prefix: torch.Tensor):
     return row, starts[row] + offset
 
 
+def facet_events(candidates, weights, lags=None, *, role_ids=None, lag_prob=None):
+    """Positive event contributions within one channel, before the neural potential."""
+    if lags is not None:
+        # Same/Cross carry individual historical timestamps.
+        i = torch.where(weights > 0)[0]
+        return candidates[i], lags[i], weights[i].log()
+    # Distribute each Peer/Range stream over the lags of its source (r', u).
+    # Events at the same lag have identical network inputs, so one evaluation
+    # with their combined weight is exact. Never repeat the full stream weight.
+    if role_ids is None or lag_prob is None:
+        raise ValueError("Peer and Range events require source lag probabilities")
+    p = lag_prob[role_ids]
+    stream, lag = torch.where((p > 0) & (weights[:, None] > 0))
+    return candidates[stream], lag, weights[stream].log() + p[stream, lag].log()
+
+
+def _segment_logsumexp(values, index, size):
+    """Stable log-sum-exp on occupied groups. Empty groups have log mass -inf."""
+    shift = values.new_full((size,), -torch.inf).scatter_reduce_(
+        0, index, values.detach(), reduce="amax", include_self=True)
+    mass = values.new_zeros(size).index_add(0, index, (values - shift[index]).exp())
+    return shift + mass.masked_fill(mass == 0, 1).log()
+
+
+def marginalize_facet_events(logits, hidden, ids, candidate_rows, num_pairs):
+    """One event distribution per query in this channel, shared by facets and gate."""
+    rows = candidate_rows[ids]
+    # The max shifts only stabilize exponentiation. They are never model features.
+    shift = logits.new_full((num_pairs,), -torch.inf).scatter_reduce_(
+        0, rows, logits.detach(), reduce="amax", include_self=True)
+    centered = logits - shift[rows]
+    mass = centered.exp()
+    partition = mass.new_zeros(num_pairs).index_add(0, rows, mass)
+    active = partition > 0
+    safe = partition.masked_fill(~active, 1)
+    # Keep small candidate probabilities in log space even if their exp underflows.
+    log_mass = _segment_logsumexp(centered, ids, candidate_rows.numel())
+    log_p = log_mass - safe.log()[candidate_rows]
+    context = hidden.new_zeros(num_pairs, hidden.size(-1)).index_add(
+        0, rows, hidden * (mass / safe[rows])[:, None])
+    return log_p, context, active
+
+
 def group_sort_perm_desc(group_ids: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
     """Single-pass stable radix argsort ordering by `(group_ids ASC, scores DESC)`.
 
@@ -1384,36 +1427,24 @@ class WindowDiffusionIndex:
         n_s, n_c, n_b, n_r = row_s.numel(), row_cf.numel(), row_b.numel(), row_r.numel()
         if n_s + n_c + n_b + n_r == 0:
             return None
-        device = row_s.device
-
         cat_row = torch.cat((row_s, row_cf, row_b, row_r))
         cat_dst = torch.cat((dst_s, dst_cf, dst_b, dst_r))
         local_lags = torch.cat((lag_s, lag_cf))
-        cat_sc = torch.cat((
-            torch.zeros(n_s, device=device, dtype=torch.long),
-            torch.ones(n_c, device=device, dtype=torch.long),
-            torch.full((n_b,), 2, device=device, dtype=torch.long),
-            torch.full((n_r,), 3, device=device, dtype=torch.long),
-        ))
 
         rd_key, rd_inv = torch.unique(cat_row * num_ent + cat_dst, return_inverse=True)
         num_u = rd_key.numel()
         u_row, u_dst = rd_key // num_ent, rd_key % num_ent
-        flat_idx = rd_inv * 4 + cat_sc
 
         return {
             "n_s": n_s,
             "n_c": n_c,
             "n_b": n_b,
             "n_r": n_r,
-            "cat_row": cat_row,
             "local_lags": local_lags,
-            "cat_sc": cat_sc,
             "num_u": num_u,
             "u_row": u_row,
             "u_dst": u_dst,
             "rd_inv": rd_inv,
-            "flat_idx": flat_idx,
         }
 
 

@@ -225,7 +225,7 @@ class RangeTests(unittest.TestCase):
             hook = comp.conc_head.register_forward_pre_hook(
                 lambda module, args: inputs.append(args[0]))
             try:
-                _, _, bundle, _ = comp(
+                subjects, _, bundle, _ = comp(
                     ent, rel, rel, torch.zeros(2, 1), [snapshot], [snapshot],
                     torch.tensor([[0, 0], [2, 0]]), decoder.encode_pair_representations,
                 )
@@ -236,7 +236,12 @@ class RangeTests(unittest.TestCase):
             eta = bundle['precomputed_eta_comp'][0]
             alpha = bundle['tier_weights'][0]
             base = eta + comp.scale_emb.weight[4]
-            same = comp.lag_emb.weight[0] + comp.scale_emb.weight[0]
+            # The single event has probability one. Its context is the hidden
+            # state of the original 7d MLP evaluated on this event.
+            x = torch.cat((rel[0], rel[0], subjects[0], eta, ent[1],
+                           comp.lag_emb.weight[0] + comp.scale_emb.weight[0], ent[0]))
+            same = comp.kernel_potential[:2](x)
+            torch.testing.assert_close(inputs[0][0, -16:-8], ent[1])
             torch.testing.assert_close(inputs[0][0, -8:], alpha[0] * base + alpha[1] * same)
 
     @torch.no_grad()
@@ -362,7 +367,7 @@ class RangeTests(unittest.TestCase):
             args = (ent, rel, rel, torch.zeros(2, 1), [snap], [snap], pairs,
                     decoder.encode_pair_representations)
             potentials = []
-            hook = comp.kernel_potential.register_forward_hook(
+            hook = comp.kernel_potential[-1].register_forward_hook(
                 lambda mod, inputs, out: potentials.append(out.detach()))
             try:
                 with patch.object(comp, '_compose_facets', wraps=comp._compose_facets) as compose:
@@ -377,7 +382,9 @@ class RangeTests(unittest.TestCase):
             found, loc = scores.locate(rows, ids.flatten())
             self.assertEqual(len(found), 4)
             phi = ent.new_full((len(pairs), len(ent)), torch.nan)
-            phi[group['u_row'], group['u_dst']] = potentials[0][:, 3]
+            # Each selected Range ID has exactly one event in this snapshot.
+            ids_u = group['rd_inv']
+            phi[group['u_row'][ids_u], group['u_dst'][ids_u]] = potentials[0][:, 3]
             selected = scores.logits[loc].reshape_as(ids)
             adjustment = phi[rows, ids.flatten()].reshape_as(ids)
             expected = (selected + adjustment).softmax(1)

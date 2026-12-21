@@ -436,7 +436,7 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
             display_name="Replace Sojourn Gate Vector with Repeat-Orthogonal Vector eta_perp(q)",
             contribution_group="C3: Retrieval & Tilting",
             research_hypothesis=(
-                "Continuous kernel-weighted persistence-coherence sojourn vector mu_K(q) + a_bar_same(q) "
+                "The kernel-weighted Same destination centroid mu_K(q) "
                 "provides a cleaner regime-switching signal to scale_gate and conc_head than repeat-deflated residual eta_perp(q)."
             ),
             target_regimes=("new_tail", "repeat_in_window"),
@@ -455,7 +455,7 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
             display_name="w/o Pair-Level Persistence Sojourn Vector in Gate & ConcHead",
             contribution_group="C3: Retrieval & Tilting",
             research_hypothesis=(
-                "Tests mu_K + kernel_mean_lag in the gate and concentration head. "
+                "Tests the Same destination centroid mu_K in the gate and concentration head. "
                 "Range still receives kernel_mean_lag through its spherical transition."
             ),
             target_regimes=("new_tail", "repeat_in_window"),
