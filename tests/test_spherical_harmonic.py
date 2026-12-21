@@ -34,39 +34,36 @@ class HarmonicTests(unittest.TestCase):
         pooled = u.sum(1) / occ.sum()
         layer = self.layer
         logits = layer.period_harm_head(torch.cat((self.base, pooled), -1))
-        w = logits[:, :2].softmax(-1)
+        w = logits.softmax(-1)
         semantic = torch.cat((u, anchor.expand_as(u)), -1)
         a, b = layer.periodic_cos_proj(semantic), layer.periodic_sin_proj(semantic)
         raw = sum(w[:, i, None, None] * (a * (2 * math.pi * delta / p).cos()[:, None]
                                         + b * (2 * math.pi * delta / p).sin()[:, None])
-                  for i, p in enumerate((3, 4)))
+                  for i, p in enumerate(layer.periods.tolist()))
         for sphere, l2 in ((True, False), (False, True), (False, False)):
             layer.spherical_manifold, layer.euclidean_l2_norm = sphere, l2
-            z, _, weights, available = layer._harmonic_dynamics(self.base, u, pooled, delta, occ)
-            self.assertEqual(available.tolist(), [True, True, False, False, False, False])
-            torch.testing.assert_close(weights[:, :2], w)
-            self.assertEqual(weights[:, 2:].count_nonzero(), 0)
+            z, _, weights = layer._harmonic_dynamics(self.base, u, pooled, delta, occ)
+            torch.testing.assert_close(weights, w)
             expected = raw - anchor * (raw * anchor).sum(-1, keepdim=True) / 8 if sphere else raw
             torch.testing.assert_close(z, expected * occ)
 
-    def test_empty_and_insufficient_history(self):
+    def test_empty_and_short_history(self):
         for times in ([], [9], [8, 9]):
+            self.layer.zero_grad(set_to_none=True)
             state, aux = self.forward_history(times)
-            self.assertEqual(aux["period_weights"].count_nonzero(), 0)
-            self.assertFalse(aux["period_available_at_target"].any())
+            torch.testing.assert_close(
+                aux["period_weights"].sum(-1), aux["period_weights"].new_ones(1)
+            )
             self.assertEqual(aux["evidence_log_kernel"].shape, (2, len(times)))
             if not times:
                 torch.testing.assert_close(state, self.base)
                 continue
-            kernel = aux["expert_time_weights"][..., 2]
-            torch.testing.assert_close(kernel, torch.full_like(kernel, 1 / len(times)))
             state[:, 0].sum().backward()
             for p in self.layer.parameters():
                 if p.grad is not None:
                     self.assertTrue(torch.isfinite(p.grad).all())
-            for head in (self.layer.periodic_cos_proj, self.layer.periodic_sin_proj,
-                         self.layer.period_harm_head):
-                self.assertEqual(head.weight.grad.count_nonzero(), 0)
+            for head in (self.layer.periodic_cos_proj, self.layer.periodic_sin_proj):
+                self.assertGreater(head.weight.grad.norm(), 0)
 
     def test_shared_spectrum_irregular_lags_and_gradients(self):
         # Use the actual wave and snapshot states passed through the forward path.
