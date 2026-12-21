@@ -564,15 +564,10 @@ class Trainer:
     def load_checkpoint(self, path: str) -> None:
         checkpoint = torch.load(path, map_location=self.device, weights_only=False)
         state = checkpoint["model_state_dict"]
-        params = dict(self.model.named_parameters())
-        if "ratk.periodic_q_proj.weight" in state and "ratk.periodic_cos_proj.weight" in params:
-            raise ValueError(
-                "This checkpoint uses Periodic QKV. Spherical Harmonic Dynamics requires "
-                "a new training run or a compatible checkpoint."
-            )
         # Unified Range checkpoints have no fourth row. Zero initialization
         # preserves their dot-only retrieval and gives Range a neutral residual.
         prefix = "inductive_composer.kernel_potential.2."
+        params = dict(self.model.named_parameters())
         weight = prefix + "weight"
         legacy = (weight in state and weight in params and state[weight].shape[0] == 3
                   and params[weight].shape[0] == 4)

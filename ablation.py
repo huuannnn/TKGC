@@ -647,7 +647,7 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
             variant_id="E2_global_horizon_K4",
             display_name="Global Dynamics & Retrieval Horizon K = 4 (vs. K = 16)",
             contribution_group="E: Horizon Sensitivity",
-            research_hypothesis="K = 4 limits Periodic to P = 3 when the maximum lag reaches 3 and may reduce window recall.",
+            research_hypothesis="Short global window K = 4 restricts identifiable periods (P <= 2 -> fallback) and window recall.",
             target_regimes=("repeat_in_window", "new_tail", "all"),
             manipulation_check_metric="all_cand_recall",
             primary_evidence_metric="post_mrr",
