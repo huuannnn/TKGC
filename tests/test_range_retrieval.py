@@ -219,6 +219,104 @@ class RangeTests(unittest.TestCase):
             torch.testing.assert_close(compose.call_args.kwargs['eta_perp'], projected)
             torch.testing.assert_close(compose.call_args.kwargs['eta_tilt'], projected / math.sqrt(2))
 
+    def test_range_facets_reuse_selected_distribution_and_posterior_gradient(self):
+        ns = notebook_model()
+        with torch.random.fork_rng():
+            torch.manual_seed(17)
+            comp = ns['InductiveRepresentationComposer'](
+                num_rels=2, dim=8, use_peer_bridge=False, role_facets=2,
+                kernel_mass_eps=0., uncompressed_facets=True,
+            ).train()
+            decoder = ns['ConvTransE'](num_entities=6, embedding_dim=8).eval()
+            self.assertEqual(comp.kernel_potential[-1].out_features, 3)
+            # Hold the gate and concentrations constant to isolate the path
+            # from posterior NLL through Range probabilities to both towers.
+            with torch.no_grad():
+                for head in (comp.scale_gate, comp.conc_head):
+                    head[-1].weight.zero_()
+                    head[-1].bias.zero_()
+            snap = SimpleNamespace(edge_index=torch.tensor([[4, 4, 4], [1, 2, 3]]),
+                                   edge_attr=torch.zeros(3, dtype=torch.long))
+            ent = ns['spherical_project'](torch.randn(6, 8))
+            rel = ns['spherical_project'](torch.randn(2, 8))
+            pairs = torch.tensor([[0, 0], [5, 0]])
+            args = (ent, rel, rel, torch.zeros(2, 1), [snap], [snap], pairs,
+                    decoder.encode_pair_representations)
+            sub, relation, bundle, diag = comp(*args)
+            scores = diag['range_scores']
+            ids = bundle['facet_ent_id']
+            self.assertEqual(ids.shape, (2, 2))
+            rows = bundle['active_pairs'][:, None].expand_as(ids).flatten()
+            found, loc = scores.locate(rows, ids.flatten())
+            self.assertEqual(len(found), 4)
+            expected = scores.logits[loc].reshape_as(ids).softmax(1)
+            self.assertFalse(torch.allclose(expected[:, 0], expected[:, 1]))
+            torch.testing.assert_close(bundle['facet_log_alpha'].exp(),
+                                       expected * bundle['tier_weights'][:, 4:5])
+            log_post, _ = decoder.forward_facets(sub, relation, ent, bundle)
+            loss = -log_post[rows[0], ids[0, 0]]
+            g, weight_grad = torch.autograd.grad(loss, (scores.logits, comp.kernel_potential[0].weight))
+            self.assertEqual(torch.count_nonzero(g).item(), 2)
+            self.assertTrue(torch.isfinite(weight_grad).all())
+            for block in weight_grad.chunk(2, 1):
+                self.assertGreater(block.norm().item(), 0)
+
+    @torch.no_grad()
+    def test_overlapping_cross_and_range_add_their_gated_probabilities(self):
+        ns = notebook_model()
+        with torch.random.fork_rng():
+            torch.manual_seed(17)
+            comp = ns['InductiveRepresentationComposer'](
+                num_rels=2, dim=8, use_peer_bridge=False, kernel_mass_eps=0.,
+                uncompressed_facets=True,
+            ).eval()
+            # Entity 1 belongs to both channels. Entity 2 is Range-only.
+            snap = SimpleNamespace(edge_index=torch.tensor([[3, 3, 0], [1, 2, 1]]),
+                                   edge_attr=torch.tensor([0, 0, 1]))
+            ent = ns['spherical_project'](torch.randn(4, 8))
+            rel = ns['spherical_project'](torch.randn(2, 8))
+            with patch.object(comp, '_compose_facets', wraps=comp._compose_facets) as compose:
+                _, _, bundle, _ = comp(ent, rel, rel, torch.zeros(2, 1), [snap], [snap],
+                                        torch.tensor([[0, 0]]))
+            match = compose.call_args.args[0]
+            gate = bundle['tier_weights'][0]
+            self.assertGreater(gate[2].item(), 0)
+            self.assertGreater(gate[4].item(), 0)
+            expected = ent.new_zeros(4)
+            expected[match['dst_r']] = gate[4] * match['mass_r']
+            expected[1] += gate[2]
+            ids = bundle['facet_ent_id'][0]
+            self.assertEqual(sorted(ids.tolist()), [1, 2])
+            torch.testing.assert_close(bundle['facet_log_alpha'][0].exp(), expected[ids])
+
+    def test_legacy_checkpoint_keeps_three_facet_rows_and_optimizer_moments(self):
+        ns = notebook_model()
+        with tempfile.TemporaryDirectory() as folder, torch.random.fork_rng():
+            torch.manual_seed(17)
+            logger = SimpleNamespace(get_log_dir=lambda: folder, log=lambda *args: None,
+                                     log_checkpoint_loaded=lambda path: None,
+                                     log_checkpoint_saved=lambda path: None)
+            def build(outputs):
+                model = torch.nn.Module()
+                model.inductive_composer = ns['InductiveRepresentationComposer'](num_rels=2, dim=8)
+                model.inductive_composer.kernel_potential[2] = torch.nn.Linear(8, outputs)
+                return Trainer(model, logger, {}, dict(ns['train_config'], device='cpu'), {})
+
+            old, new = build(4), build(3)
+            old_head = old.model.inductive_composer.kernel_potential[2]
+            new_head = new.model.inductive_composer.kernel_potential[2]
+            old_head(torch.randn(2, 8)).square().sum().backward()
+            old.optimizer.step()
+            old.save_checkpoint('legacy.pt')
+            new.load_checkpoint(str(Path(folder) / 'chkpt' / 'legacy.pt'))
+            for src, dst in zip(old_head.parameters(), new_head.parameters()):
+                torch.testing.assert_close(dst, src[:3])
+                for key in ('exp_avg', 'exp_avg_sq'):
+                    torch.testing.assert_close(new.optimizer.state[dst][key],
+                                               old.optimizer.state[src][key][:3])
+            new_head(torch.randn(2, 8)).square().sum().backward()
+            new.optimizer.step()
+
     def test_notebook_training_and_target_independence(self):
         ns = notebook_model()
         with tempfile.TemporaryDirectory() as folder, torch.random.fork_rng():

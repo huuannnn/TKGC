@@ -563,8 +563,29 @@ class Trainer:
 
     def load_checkpoint(self, path: str) -> None:
         checkpoint = torch.load(path, map_location=self.device, weights_only=False)
-        self.model.load_state_dict(checkpoint["model_state_dict"])
+        state = checkpoint["model_state_dict"]
+        # Older checkpoints also scored Range in row 4 of the facet head.
+        # Keep rows Same, Cross, Peer and the corresponding AdamW moments.
+        prefix = "inductive_composer.kernel_potential.2."
+        params = dict(self.model.named_parameters())
+        weight = prefix + "weight"
+        legacy = (weight in state and weight in params and state[weight].shape[0] == 4
+                  and params[weight].shape[0] == 3)
+        if legacy:
+            for key in (weight, prefix + "bias"):
+                if state[key].shape != (4, *params[key].shape[1:]):
+                    raise ValueError(f"Incompatible legacy facet parameter {key}")
+                state[key] = state[key][:3].clone()
+        self.model.load_state_dict(state)
         self.optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+        if legacy:
+            for key in (weight, prefix + "bias"):
+                param = params[key]
+                moments = self.optimizer.state.get(param, {})
+                for name, value in moments.items():
+                    if torch.is_tensor(value) and value.shape == (4, *param.shape[1:]):
+                        moments[name] = value[:3].clone()
+            self.logger.log("INFO", "Loaded legacy facet head without its Range row. Range now uses retrieval probabilities.")
         self.epoch_losses = checkpoint.get("epoch_losses", [])
         self.val_losses = checkpoint.get("val_losses", [])
         self.val_mrrs = checkpoint.get("val_mrrs", [])
