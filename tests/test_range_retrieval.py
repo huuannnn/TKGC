@@ -70,7 +70,7 @@ class RangeTests(unittest.TestCase):
         novel = torch.tensor([True, False, True, True])
         loss, count = TKGLossComposer._range_nll(self.scores, q, o, novel)
         self.assertEqual(count, 1)
-        expected = math.log1p(100 * math.exp(-5) / 2)
+        expected = math.log1p(100 * math.exp(-5) / 2) / q.numel()
         self.assertAlmostEqual(loss.item(), expected, places=6)
         loss.backward()
         self.assertEqual(self.keys.grad[1].item(), 0)
@@ -80,6 +80,22 @@ class RangeTests(unittest.TestCase):
         empty = torch.zeros_like(novel)
         self.assertEqual(TKGLossComposer._range_nll(self.scores, q, o, empty), (None, 0))
 
+    def test_batch_denominator_scales_value_and_gradients(self):
+        # Same two eligible answers sharing one pair. Add a repeat in another
+        # pair and an unsupported novel answer, leaving the filtered logits intact.
+        q = torch.tensor([1, 1, 2, 3])
+        o = torch.tensor([2, 3, 1, 5])
+        novel = torch.tensor([True, True, False, True])
+        short, n_short = TKGLossComposer._range_nll(self.scores, q[:2], o[:2], novel[:2])
+        full, n_full = TKGLossComposer._range_nll(self.scores, q, o, novel)
+        self.assertEqual((n_short, n_full), (2, 2))
+        torch.testing.assert_close(full, short / 2)
+        params = (self.query, self.keys, self.mass)
+        grad_short = torch.autograd.grad(short, params, retain_graph=True)
+        grad_full = torch.autograd.grad(full, params)
+        for a, b in zip(grad_short, grad_full):
+            torch.testing.assert_close(b, a / 2)
+
     def test_no_negatives(self):
         loss, count = TKGLossComposer._range_nll(
             self.scores, torch.tensor([4]), torch.tensor([3]), torch.tensor([True]))
@@ -87,6 +103,38 @@ class RangeTests(unittest.TestCase):
         self.assertEqual(loss.item(), 0.)
         loss.backward()
         self.assertTrue(self.query.grad.isfinite().all())
+
+    @torch.no_grad()
+    def test_concentration_uses_native_base_eta(self):
+        ns = notebook_model()
+        with torch.random.fork_rng():
+            torch.manual_seed(17)
+            comp = ns['InductiveRepresentationComposer'](
+                num_rels=2, dim=8, use_peer_bridge=False, use_range_basis=False,
+                use_cross_channel=False,
+            ).eval()
+            decoder = ns['ConvTransE'](num_entities=3, embedding_dim=8).eval()
+            snapshot = SimpleNamespace(edge_index=torch.tensor([[0], [1]]),
+                                       edge_attr=torch.tensor([0]))
+            ent = ns['spherical_project'](torch.randn(3, 8))
+            rel = ns['spherical_project'](torch.randn(2, 8))
+            inputs = []
+            hook = comp.conc_head.register_forward_pre_hook(
+                lambda module, args: inputs.append(args[0]))
+            try:
+                _, _, bundle, _ = comp(
+                    ent, rel, rel, torch.zeros(2, 1), [snapshot], [snapshot],
+                    torch.tensor([[0, 0], [2, 0]]), decoder.encode_pair_representations,
+                )
+            finally:
+                hook.remove()
+            # Only pair 0 is active, with one Same message at lag zero.
+            self.assertEqual(bundle['active_pairs'].tolist(), [0])
+            eta = bundle['precomputed_eta_comp'][0]
+            alpha = bundle['tier_weights'][0]
+            base = eta + comp.scale_emb.weight[4]
+            same = comp.lag_emb.weight[0] + comp.scale_emb.weight[0]
+            torch.testing.assert_close(inputs[0][0, -8:], alpha[0] * base + alpha[1] * same)
 
     def test_notebook_training_and_target_independence(self):
         ns = notebook_model()
