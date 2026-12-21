@@ -69,16 +69,48 @@ class HarmonicTests(unittest.TestCase):
                 self.assertEqual(head.weight.grad.count_nonzero(), 0)
 
     def test_shared_spectrum_irregular_lags_and_gradients(self):
-        state, aux = self.forward_history([3, 6, 9])
+        # Use the actual wave and snapshot states passed through the forward path.
+        harmonic = self.layer._harmonic_dynamics
+        trace = {}
+
+        def capture(base, u_tan, pooled, delta, occ):
+            out = harmonic(base, u_tan, pooled, delta, occ)
+            trace.update(z=out[0][:1].detach(), u=u_tan[:1].detach())
+            return out
+
+        with patch.object(self.layer, "_harmonic_dynamics", new=capture):
+            state, aux = self.forward_history([3, 6, 9])
         delta = self.base.new_tensor([7, 4, 1])
         torch.testing.assert_close(aux["kernel_delta"], delta)
         phase = (2 * math.pi * delta[:, None] / self.layer.periods).cos()
         cosine = aux["period_weights"] @ phase.T
-        expected = (aux["periodic_strength"][:1, None] * cosine).softmax(1)
+        compat = torch.einsum("rtd,rtd->rt", trace["z"], trace["u"]) / math.sqrt(self.layer.dim)
+        expected = (aux["periodic_strength"][:1, None] * (cosine + compat)).softmax(1)
         torch.testing.assert_close(aux["expert_time_weights"][..., 2], expected)
         state[:, 0].sum().backward()
         for head in (self.layer.periodic_cos_proj, self.layer.periodic_sin_proj,
                      self.layer.period_harm_head):
+            self.assertTrue(torch.isfinite(head.weight.grad).all())
+            self.assertGreater(head.weight.grad.norm(), 0)
+
+    def test_equal_phase_distinguishes_content_and_backpropagates_through_lag(self):
+        # P=3 gives lags 4 and 1 the same phase. Detach the router so only
+        # the lag kernel can pass gradients to the two amplitude projections.
+        layer = self.ns["GlobalRelationDynamics"](
+            1, 8, max_history_len=4, dropout=0, detach_posterior=True
+        ).double()
+        graphs = [
+            SimpleNamespace(edge_index=torch.tensor([[0], [1]]), edge_attr=torch.tensor([0])),
+            SimpleNamespace(edge_index=torch.empty(2, 0, dtype=torch.long),
+                            edge_attr=torch.empty(0, dtype=torch.long)),
+            SimpleNamespace(edge_index=torch.tensor([[2], [0]]), edge_attr=torch.tensor([0])),
+        ]
+        _, aux = layer(self.base, graphs, [6, 8, 9], 10, self.entities)
+        kernel = aux["expert_time_weights"][0, :, 2]
+        self.assertEqual(kernel[1].item(), 0)
+        self.assertFalse(torch.isclose(kernel[0], kernel[2]))
+        aux["evidence_log_kernel"][0, 0].backward()
+        for head in (layer.periodic_cos_proj, layer.periodic_sin_proj):
             self.assertTrue(torch.isfinite(head.weight.grad).all())
             self.assertGreater(head.weight.grad.norm(), 0)
 
