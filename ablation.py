@@ -386,10 +386,10 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
         ),
         AblationSpec(
             variant_id="C5_no_range_basis",
-            display_name="w/o Tilted Relation Range Basis (Ch.3)",
+            display_name="w/o Two-Tower Range Retrieval and Its Supervision (Ch.3)",
             contribution_group="C3: Retrieval & Tilting",
             research_hypothesis=(
-                "Available-support relation target basis B_r supplies domain-consistent candidates when neither "
+                "Two-tower retrieval over all historical targets of r supplies candidates when neither "
                 "1-hop history nor peer co-transitions reach o*."
             ),
             target_regimes=("unseen_pair", "new_tail"),
@@ -471,7 +471,7 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
         ),
         AblationSpec(
             variant_id="C8_unbounded_raw_tilt",
-            display_name="Unbounded Exponential Tilting (w/o Unit-Ball Contraction)",
+            display_name="Peer Tilting without Unit-Ball Contraction",
             contribution_group="C3: Retrieval & Tilting",
             research_hypothesis=(
                 "Tilting Triad Arm 1: Without unit-ball contraction eta_perp / sqrt(1 + ||eta_perp||_2^2), large "
@@ -488,8 +488,8 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
             display_name="No Exponential Tilting (eta_tilt = 0, Historical Prior Only)",
             contribution_group="C3: Retrieval & Tilting",
             research_hypothesis=(
-                "Tilting Triad Arm 2: Tests whether semantic query-aligned exponential tilting improves Peer/Range "
-                "selection and weighting over pure kernel-weighted historical frequency priors P_tilde_r(o | t)."
+                "Tests Peer tilting and two-tower Range retrieval with its conditional loss "
+                "against kernel-weighted historical priors."
             ),
             target_regimes=("new_tail", "unseen_pair"),
             manipulation_check_metric="query_tilting_beta_mean",
@@ -1310,7 +1310,7 @@ class AblationMechanismCollector:
                 if "query_tilting_beta" in aux:
                     tilted_beta_list.append(aux["query_tilting_beta"].detach().to(torch.float64).cpu().numpy())
 
-                # Exact conditional post-tilt TV empirical error vs bound on B_{r*}
+                # Reference Markov basis tilt only. This is not the two-tower Range distribution.
                 if (
                     comp is not None
                     and ent_state is not None

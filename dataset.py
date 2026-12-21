@@ -5,6 +5,7 @@ import os
 from typing import Any
 
 import numpy as np
+import torch
 from torch.utils.data import DataLoader, Dataset
 
 from TKG import Quadruple, TemporalKnowledgeGraph
@@ -145,6 +146,8 @@ class TKGDataset(Dataset):
         self.joint_times = self._get_snapshot_times(joint_quads)
         self.graph = self.msg_graph
         self.num_rels = self.msg_graph.num_rels
+        if mode == "train":
+            self._index_training_novelty()
         self.target_indices = list(range(target_start + warmup, target_start + target_count))
         self.times = self.target_indices
         self._cached_time_interval: float | None = None
@@ -154,6 +157,17 @@ class TKGDataset(Dataset):
                 f"No usable samples for mode={mode}. "
                 f"Check history_len={history_len}, dilate_len={dilate_len}, and split sizes."
             )
+
+    def _index_training_novelty(self) -> None:
+        """Loss labels only. First timestamp includes simultaneous duplicates and inverses."""
+        graph = self.msg_graph
+        s, r, o, t = graph.quadruples.numpy().T  # sorted chronologically
+        keys = (s * self.num_rels + r) * self.num_nodes + o
+        _, first, inverse = np.unique(keys, return_index=True, return_inverse=True)
+        novel = torch.from_numpy(t == t[first[inverse.reshape(-1)]])
+        sizes = [snapshot.edge_attr.numel() for snapshot in graph.snapshots]
+        for snapshot, labels in zip(graph.snapshots, novel.split(sizes)):
+            snapshot.retrieval_novel = labels
 
     def _load_split(self, split: str, required: bool = True) -> list[Quadruple]:
         split_file = os.path.join(self.data_path, f"{split}.txt")

@@ -140,7 +140,8 @@ class TrueAnswerMasker:
 
 class TKGLossComposer(nn.Module):
     """Pure Predictive NLL Objective (Zero Auxiliary Temporal KL Losses):
-        `L_RELATE(theta) = L_post + gamma * L_base + lambda_r * L_rel`
+        `L_RELATE(theta) = L_post + gamma * L_base + lambda_r * L_rel + L_range`
+    L_range is a training-only conditional NLL over supported first occurrences.
 
     Components & Exact Gradient Scope:
     - `L_post` : Filtered mixture NLL `-log P_post(o_i | q_i, E_i) = -log P_post(o_i | q_i) + log P_post(E_i | q_i)`
@@ -511,6 +512,31 @@ class TKGLossComposer(nn.Module):
         ones_util = per_q_base_nll.new_ones(())
         return per_q_base_nll.mean(), ones_util
 
+    @staticmethod
+    def _range_nll(scores, q_to_pair, targets, novel):
+        """Filtered conditional NLL using native logits before any Range truncation."""
+        if novel.dtype != torch.bool or novel.shape != targets.shape:
+            raise ValueError("Expected one full-history novelty label per training query")
+        found, positions = scores.locate(q_to_pair, targets)
+        eligible = novel[found] & torch.isfinite(scores.logits[positions])
+        selected = found[eligible]
+        if selected.numel() == 0:
+            return None, 0
+        # Mask every simultaneous true answer, including out-of-window repeats.
+        # Each positive is restored separately by softplus(log Z_neg - score_pos).
+        negatives = scores.logits.index_fill(0, positions.unique(), -torch.inf)
+        partitions = []
+        for rows, _, block in scores.blocks(negatives):
+            if not block.size(1):
+                partitions.append(negatives.new_full(rows.shape, -torch.inf))
+                continue
+            has_neg = torch.isfinite(block).any(dim=1)
+            safe = block.masked_fill(~has_neg[:, None], 0)
+            partitions.append(torch.logsumexp(safe, 1).masked_fill(~has_neg, -torch.inf))
+        log_z = negatives.new_empty(scores.order.shape).scatter(0, scores.order, torch.cat(partitions))
+        positive = scores.logits[positions[eligible]]
+        return F.softplus(log_z[q_to_pair[selected]] - positive).mean(), selected.numel()
+
     def forward(
         self,
         ent_score: Optional[torch.Tensor],
@@ -865,6 +891,19 @@ class TKGLossComposer(nn.Module):
             "base_utilization": base_util,
             "relation_nll": rel_nll.detach(),
         }
+
+        if "range_scores" in aux:
+            if "retrieval_novel" not in aux:
+                raise ValueError("Range supervision requires full-history retrieval_novel labels")
+            novel = aux["retrieval_novel"]
+            range_loss, count = self._range_nll(aux["range_scores"], q_to_pair, target_ent, novel)
+            components["range_novel_count"] = novel.sum()
+            components["range_supported_count"] = novel.new_tensor(count, dtype=torch.long)
+            components["range_nll"] = (
+                range_loss.detach() if range_loss is not None else total_loss.new_full((), torch.nan)
+            )
+            if range_loss is not None:
+                total_loss = total_loss + range_loss
 
         for aux_key, weight in self.auxiliary_weights.items():
             term = aux.get(aux_key, zero)

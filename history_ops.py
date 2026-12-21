@@ -131,6 +131,96 @@ def group_argmax_index(group_ids: torch.Tensor, num_groups: int, pos_scores: tor
     return 0x7FFFFFFF - (best & 0x7FFFFFFF)
 
 
+class RangeScores:
+    """Packed scores over all distinct historical (relation, object) pairs.
+
+    Each block is a GEMM for one relation. Only self and in-window copies
+    are excluded before selection. The same logits feed the training loss.
+    """
+
+    def __init__(self, pairs, role, num_entities, query, keys, strength, mass, local):
+        self.num_entities = num_entities
+        self.relations = pairs[:, 1]
+        rel, dst = role["u_rel"], role["u_dst"]
+        self.rd_keys = rel * num_entities + dst  # sorted by get_window
+        n_rel = role["avail_rel_mask"].numel()
+        counts = torch.bincount(rel, minlength=n_rel)
+        self.starts = counts.cumsum(0) - counts
+        self.order = self.relations.argsort()
+        widths = counts[self.relations[self.order]]
+        self.offsets = torch.empty_like(widths)
+        self.offsets[self.order] = widths.cumsum(0) - widths
+        sizes = torch.stack((torch.bincount(self.relations, minlength=n_rel), counts), dim=1)
+        # One host transfer for all block shapes. No per-query loops or padded vocabulary.
+        self.shapes = []
+        blocks = []
+        q_start = rd_start = 0
+        # log M_r differs from log P_r by a row constant, even with learned strength.
+        log_mass = mass.masked_fill(mass == 0, 1).log()
+        for nq, width in sizes.tolist():
+            if nq:
+                self.shapes.append((nq, width, rd_start))
+                rows = self.order[q_start:q_start + nq]
+                cols = slice(rd_start, rd_start + width)
+                logits = (query[rows] @ keys[cols].T) / math.sqrt(query.size(-1))
+                logits = logits + strength[rows, None] * log_mass[cols]
+                blocks.append(logits.masked_fill(mass[cols] == 0, -torch.inf).flatten())
+            q_start += nq
+            rd_start += width
+        scores = torch.cat(blocks) if blocks else query.new_empty(0)
+        rows = torch.cat((torch.arange(len(pairs), device=pairs.device), local["row_s"]))
+        objects = torch.cat((pairs[:, 0], local["dst_s"]))
+        _, excluded = self.locate(rows, objects)
+        self.logits = scores.index_fill(0, excluded.unique(), -torch.inf)
+
+    def locate(self, rows, objects):
+        """Return matching input indices and packed positions. Never insert missing objects."""
+        ids = self.relations[rows] * self.num_entities + objects
+        pos = torch.searchsorted(self.rd_keys, ids)
+        matched = torch.where(pos < self.rd_keys.numel())[0]
+        matched = matched[self.rd_keys[pos[matched]] == ids[matched]]
+        p = rows[matched]
+        return matched, self.offsets[p] + pos[matched] - self.starts[self.relations[p]]
+
+    def blocks(self, values):
+        start = q_start = 0
+        for nq, width, rd_start in self.shapes:
+            end = start + nq * width
+            yield self.order[q_start:q_start + nq], rd_start, values[start:end].view(nq, width)
+            q_start += nq
+            start = end
+
+    def select(self, cap, mass_eps):
+        """Rank first, then retain the existing mass prefix subject to the Range budget."""
+        tail = self.logits.new_full(self.relations.shape, torch.nan)
+        selected = []
+        for rows, first, block in self.blocks(self.logits):
+            if not block.size(1):
+                continue
+            with torch.no_grad():
+                best, pos = block.topk(min(cap, block.size(1)), dim=1)
+                valid = torch.isfinite(best)
+                available = valid[:, 0]
+                shift = best[:, :1].masked_fill(~available[:, None], 0)
+                full = (block - shift).exp()
+                total = full.sum(1, keepdim=True)
+                previous = torch.zeros_like(best)
+                previous[:, 1:] = full.gather(1, pos[:, :-1]).cumsum(1)
+                keep = valid & (previous < (1.0 - mass_eps) * total)
+                # Sum the actual omitted mass to avoid 1 - p cancellation.
+                full.scatter_(1, pos, full.gather(1, pos).masked_fill(keep, 0))
+                tail[rows] = full.sum(1) / total[:, 0].masked_fill(~available, torch.nan)
+            # One normalization over retained scores, with gradients through both towers.
+            kept = (block.gather(1, pos) - shift).masked_fill(~keep, -torch.inf).exp()
+            weights = kept / kept.sum(1, keepdim=True).masked_fill(~available[:, None], 1)
+            selected.append((rows[:, None].expand_as(pos), pos + first, weights, keep))
+        if not selected:
+            empty = self.order[:0]
+            return empty, empty, self.logits[:0], tail
+        row, idx, weight, keep = (torch.cat([x.flatten() for x in parts]) for parts in zip(*selected))
+        return row[keep], idx[keep], weight[keep], tail
+
+
 class WindowDiffusionIndex:
     """Relation-Transition Kernel Basis Index (`O(|E_K| + U_K log U_K)`, zero k-hop graph walks).
 
@@ -141,6 +231,8 @@ class WindowDiffusionIndex:
        `Z_{r'}(t) = sum_{o in E} M_{r'}(o | t)`. Defining `R_avail(t) = {r' : Z_{r'}(t) > 0}`,
        the empirical target distribution is defined strictly for `r' in R_avail(t)`:
            `P_{r'}(o | t) = M_{r'}(o | t) / Z_{r'}(t)`.
+    The following basis compression and tilt apply to the Markov bridge.
+    RangeScores uses the complete rd_struct before any basis pruning.
     2. **Conditional `(1 - epsilon)`-Mass Truncation (`_truncate_by_mass`)**:
        For `r' in R_avail(t)`, retains the minimal positive-mass prefix `B_{r'}` reaching `1 - epsilon`
        cumulative mass (bounded by `max_support`), renormalizing into:
@@ -334,11 +426,6 @@ class WindowDiffusionIndex:
                 if src.numel() > 0
                 else torch.empty(0, device=device, dtype=torch.long)
             )
-            if srd_key.numel() > 0:
-                _, sr_inv_srd = torch.unique(srd_key // num_entities, return_inverse=True)
-                max_sr_obj_deg = int(torch.bincount(sr_inv_srd).max().item())
-            else:
-                max_sr_obj_deg = 0
             avail_rel_mask_static = (
                 torch.bincount(rel, minlength=num_rels) > 0
                 if rel.numel() > 0
@@ -402,7 +489,6 @@ class WindowDiffusionIndex:
                 "has_any_rel": bool(rel.numel() > 0),
                 "avail_rel_mask_static": avail_rel_mask_static,
                 "n_avail_rels_static": n_avail_rels_static,
-                "max_sr_obj_deg": max_sr_obj_deg,
                 "latest_seen_dev": latest_seen_dev,
                 "lag_step": lag_step,
                 "srd_key": srd_key,
@@ -474,6 +560,7 @@ class WindowDiffusionIndex:
                 "u_rel": u_rel,
                 "u_dst": u_dst,
                 "rd_mass": rd_mass,
+                "rd_lag": rd_lag,
                 "rel_total_mass": rel_total_mass,
                 "rel_tail_mass": rel_tail_mass,
                 "avail_rel_mask": avail_rel_mask,
@@ -739,6 +826,7 @@ class WindowDiffusionIndex:
         use_same: bool = True,
         build_plan: bool = True,
         precomputed_local: dict | None = None,
+        range_selection: tuple | None = None,
     ) -> dict:
         """Retrieve candidate entities across 4 temporal evidence channels (`0` k-hop entity walks).
 
@@ -750,7 +838,7 @@ class WindowDiffusionIndex:
             `(s, r') --[anchor x]--> (r', x) --[peer s' != s]--> (s', r) --[novel o]--> o`
             with exact anti-hub degree normalization, canonical `1/sqrt(d)` exponential tilting, and fallback
             to the Available-Support Relation Markov Bridge for queries without active 3-hop peer paths.
-          - Channel 3 (`range`): Exponentially tilted marginal relation basis `P_tilde_{q, r}(o | t)` over `B_r`.
+          - Channel 3 (`range`): Subject-conditioned retrieval over all historical targets of r.
         """
         q_subject, q_relation = pair_queries[:, 0], pair_queries[:, 1]
         num_pairs = pair_queries.size(0)
@@ -1255,101 +1343,14 @@ class WindowDiffusionIndex:
                             agg_prior,
                         )
 
-                # (B) Exponentially Tilted Relation Target Basis P_tilde_{q, r}(o | t) strictly for r in R_avail(t)
-                if use_role and role_facets > 0:
-                    valid_qr = avail_rel_mask[q_relation]
-                    if use_spherical_align:
-                        qr_pairs = torch.nonzero(valid_qr, as_tuple=False).squeeze(-1)
-                        if qr_pairs.numel() > 0:
-                            qr_rels = q_relation[qr_pairs]
-                            qr_ones = ent_norm.new_ones(qr_pairs.numel())
-                            # Bound fetch purely by exact cached distinct in-window (s, r) target degree + self-loop (0 per-batch sync!)
-                            max_rep_headroom = int(win_topo.get("max_sr_obj_deg", 0)) if row_s.numel() > 0 else 0
-                            k_role_fetch = min(
-                                int(role_facets) + max_rep_headroom + 1,
-                                int(role_topo["max_cnt_top"]),
-                            )
-                            pr_r, cand_ro, cand_ridx, cand_rlag, cand_rmass, cand_rprior = (
-                                self._select_query_aligned_basis(
-                                    role_topo,
-                                    qr_pairs,
-                                    qr_rels,
-                                    qr_ones,
-                                    q_tilt_vec,
-                                    ent_norm,
-                                    k_per_req=k_role_fetch,
-                                    num_rels=num_rels,
-                                )
-                            )
-                            if pr_r.numel() > 0:
-                                valid_r = (cand_ro != q_subject[pr_r]) & (cand_rmass > 0)
-                                if srd_key.numel() > 0:
-                                    cand_srd_r = (
-                                        q_subject[pr_r] * num_rels + q_relation[pr_r]
-                                    ) * num_entities + cand_ro
-                                    idx_srd_r = torch.searchsorted(
-                                        srd_key, cand_srd_r
-                                    ).clamp(max=srd_key.numel() - 1)
-                                    is_rep_r = srd_key[idx_srd_r] == cand_srd_r
-                                    valid_r = valid_r & (~is_rep_r)
-                                pr_r_v = pr_r[valid_r]
-                                if pr_r_v.numel() > 0:
-                                    (
-                                        row_r,
-                                        _,
-                                        mass_r,
-                                        role_query_tail_mass,
-                                        dst_r,
-                                        rd_idx_r,
-                                        lag_r,
-                                        prior_r,
-                                    ) = self._truncate_by_mass(
-                                        pr_r_v,
-                                        cand_rmass[valid_r],
-                                        num_pairs,
-                                        mass_eps,
-                                        int(role_facets),
-                                        cand_ro[valid_r],
-                                        cand_ridx[valid_r],
-                                        cand_rlag[valid_r],
-                                        cand_rprior[valid_r],
-                                    )
-                    else:
-                        # Fetch full (1 - mass_eps) relation basis B_r, filter novel candidates, then apply (1 - mass_eps) truncation
-                        pr_r, pos_rr = expand_ranges(top_rel, q_relation)
-                        if pr_r.numel() > 0:
-                            cand_ro = top_dst[pos_rr]
-                            cand_rmass = top_prob[pos_rr]
-                            valid_r = valid_qr[pr_r] & (cand_ro != q_subject[pr_r]) & (cand_rmass > 0)
-                            if srd_key.numel() > 0:
-                                cand_srd_r = (
-                                    q_subject[pr_r] * num_rels + q_relation[pr_r]
-                                ) * num_entities + cand_ro
-                                idx_srd_r = torch.searchsorted(
-                                    srd_key, cand_srd_r
-                                ).clamp(max=srd_key.numel() - 1)
-                                valid_r = valid_r & (srd_key[idx_srd_r] != cand_srd_r)
-                            pr_r_v = pr_r[valid_r]
-                            if pr_r_v.numel() > 0:
-                                (
-                                    row_r,
-                                    _,
-                                    mass_r,
-                                    role_query_tail_mass,
-                                    dst_r,
-                                    rd_idx_r,
-                                    lag_r,
-                                ) = self._truncate_by_mass(
-                                    pr_r_v,
-                                    cand_rmass[valid_r],
-                                    num_pairs,
-                                    mass_eps,
-                                    int(role_facets),
-                                    cand_ro[valid_r],
-                                    top_idx[pos_rr][valid_r],
-                                    top_lag[pos_rr][valid_r],
-                                )
-                                prior_r = mass_r
+        # (B) Range is independent of the compressed Markov bridge basis.
+        if use_role and role_facets > 0 and role_topo is not None:
+            if range_selection is None:
+                raise ValueError("Range requires scores from the two-tower encoder")
+            row_r, rd_idx_r, mass_r, role_query_tail_mass = range_selection
+            dst_r = role_topo["u_dst"][rd_idx_r]
+            lag_r = role_topo["rd_lag"][rd_idx_r]
+            prior_r = role_topo["rd_mass"][rd_idx_r] / role_topo["rel_total_mass"][q_relation[row_r]]
 
         cand_group = (
             self._group_candidate_channels(

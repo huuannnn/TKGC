@@ -241,6 +241,12 @@ class Trainer:
             ent_score, rel_score = out
             self._last_auxiliary = getattr(self.model, "last_auxiliary", None)
 
+        # Only attach labels after the complete model forward. Candidate construction
+        # never consumes the current snapshot's labels, even in sparse training.
+        if self._last_auxiliary is not None and "range_scores" in self._last_auxiliary:
+            labels = getattr(batch[1][0], "retrieval_novel", None)
+            if labels is not None:
+                self._last_auxiliary["retrieval_novel"] = labels.to(target_quads.device)
         return ent_score, rel_score, target_quads
 
     def _step(self, batch, train: bool, _return_tensor: bool = False):
@@ -270,7 +276,7 @@ class Trainer:
                 torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_norm)
             self.optimizer.step()
 
-        # Report true inference predictive NLL (`L_post + lambda_r * L_rel`, excluding auxiliary `gamma * L_base`
+        # Report true inference predictive NLL (`L_post + lambda_r * L_rel`, excluding base and Range
         # M-step regularization) so Train & Validation curves share the exact same scale and LR scheduling /
         # early stopping track true mixture generalization rather than cold-entity standalone P_0 noise.
         eval_metric = components.get("eval_nll", loss)
@@ -280,6 +286,8 @@ class Trainer:
     def _run_epoch(self, loader, desc: str, train: bool) -> float:
         self.model.train(train)
         total_loss = torch.zeros((), device=self.device, dtype=torch.float64)
+        range_counts = torch.zeros(2, device=self.device, dtype=torch.long)
+        range_batches = 0
         num_batches = 0
         iterator = tqdm(loader, desc=desc, leave=False, file=sys.stdout) if train else loader
         grad_context = torch.enable_grad() if train else torch.no_grad()
@@ -287,7 +295,18 @@ class Trainer:
             for batch in iterator:
                 batch_loss = self._step(batch, train=train, _return_tensor=True)
                 total_loss.add_(batch_loss)
+                parts = self._loss_component_values
+                if train and "range_supported_count" in parts:
+                    range_counts[0] += parts["range_supported_count"]
+                    range_counts[1] += parts["range_novel_count"]
+                    range_batches += 1
                 num_batches += 1
+        if range_batches and self.logger is not None:
+            supported, novel = range_counts.tolist()
+            self.logger.log(
+                "TRAIN", f"Range before truncation | supported novel {supported}/{novel} "
+                f"| outside support {novel - supported} | batches {range_batches}/{num_batches}",
+            )
         mean_loss = total_loss.item() / max(num_batches, 1)
         if not (mean_loss == mean_loss and abs(mean_loss) != float("inf")):
             raise FloatingPointError(

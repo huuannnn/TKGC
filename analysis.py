@@ -3374,7 +3374,7 @@ def format_spherical_diagnostics_table(report: dict[str, Any]) -> str:
     tv_emp_med = tv_info.get("empirical_tilted_tv_summary", {}).get("median", float("nan"))
     tv_bnd_med = tv_info.get("theoretical_tilted_tv_bound_summary", {}).get("median", float("nan"))
     tv_line = (
-        f" | Tilted basis TV (med emp={tv_emp_med:.4f} <= bound={tv_bnd_med:.4f}, "
+        f" | Markov basis reference TV (med emp={tv_emp_med:.4f}, bound={tv_bnd_med:.4f}, "
         f"verified={tv_info.get('bound_satisfied_all', True)})"
         if math.isfinite(tv_emp_med) and math.isfinite(tv_bnd_med)
         else ""
