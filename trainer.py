@@ -309,16 +309,17 @@ class Trainer:
         self.efficiency_profiler.log_efficiency_stats(loader)
 
     def save_configs(self) -> None:
+        clean_ds_cfg = {k: v for k, v in self.dataset_config.items() if not str(k).startswith("_")}
         config = {
             "model": self.model_config,
             "training": self.train_config,
-            "dataset": self.dataset_config,
+            "dataset": clean_ds_cfg,
         }
         path = os.path.join(self.save_dir, "config.yaml")
         with open(path, "w", encoding="utf-8") as f:
             yaml.dump(config, f, default_flow_style=False, sort_keys=False)
 
-        self.logger.log_config(self.model_config, self.train_config, self.dataset_config)
+        self.logger.log_config(self.model_config, self.train_config, clean_ds_cfg)
         self.logger.log("SAVE", f"Config saved to {path}")
 
     def save_checkpoint(self, filename: str) -> None:

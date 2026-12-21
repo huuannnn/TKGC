@@ -112,6 +112,11 @@ class TKGDataset(Dataset):
             self.test_quads = self._load_split("test", required=True)
 
         self.train_graph = self._make_graph(self.train_quads, add_inverse=False)
+        self.trained_entity_mask = (
+            self.train_graph.snapshots[-1].seen_entities_through.clone()
+            if self.train_graph.num_snapshots > 0
+            else None
+        )
         self.valid_graph = (
             self._make_graph(self.valid_quads, add_inverse=False)
             if self.valid_quads
@@ -308,6 +313,8 @@ class TKGDataset(Dataset):
         dataset_config["raw_num_rels"] = train_ds.raw_num_rels
         dataset_config["num_times"] = train_ds.num_times
         dataset_config["time_interval"] = train_ds.time_interval
+        if train_ds.trained_entity_mask is not None:
+            dataset_config["_trained_entity_mask"] = train_ds.trained_entity_mask
         return train_ds, valid_ds, test_ds
 
     def stat(self) -> str:
