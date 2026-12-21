@@ -134,11 +134,12 @@ def group_argmax_index(group_ids: torch.Tensor, num_groups: int, pos_scores: tor
 class RangeScores:
     """Packed scores over all distinct historical (relation, object) pairs.
 
-    Each block is a GEMM for one relation. Only self and in-window copies
-    are excluded before selection. The same logits feed the training loss.
+    Each neural block is a scaled dot product over positive support, with
+    self and in-window copies excluded. The same logits feed the training
+    loss. Only the C9 prior-only ablation passes both towers as None.
     """
 
-    def __init__(self, pairs, role, num_entities, query, keys, strength, mass, local):
+    def __init__(self, pairs, role, num_entities, query, keys, mass, local):
         self.num_entities = num_entities
         self.relations = pairs[:, 1]
         rel, dst = role["u_rel"], role["u_dst"]
@@ -155,19 +156,23 @@ class RangeScores:
         self.shapes = []
         blocks = []
         q_start = rd_start = 0
-        # log M_r differs from log P_r by a row constant, even with learned strength.
-        log_mass = mass.masked_fill(mass == 0, 1).log()
+        supported = mass > 0
+        prior_only = query is None and keys is None
+        if prior_only:
+            log_prior = mass.masked_fill(~supported, 1).log()
         for nq, width in sizes.tolist():
             if nq:
                 self.shapes.append((nq, width, rd_start))
                 rows = self.order[q_start:q_start + nq]
                 cols = slice(rd_start, rd_start + width)
-                logits = (query[rows] @ keys[cols].T) / math.sqrt(query.size(-1))
-                logits = logits + strength[rows, None] * log_mass[cols]
-                blocks.append(logits.masked_fill(mass[cols] == 0, -torch.inf).flatten())
+                if prior_only:
+                    logits = log_prior[cols].expand(nq, -1)
+                else:
+                    logits = (query[rows] @ keys[cols].T) / math.sqrt(query.size(-1))
+                blocks.append(logits.masked_fill(~supported[cols], -torch.inf).flatten())
             q_start += nq
             rd_start += width
-        scores = torch.cat(blocks) if blocks else query.new_empty(0)
+        scores = torch.cat(blocks) if blocks else mass.new_empty(0)
         rows = torch.cat((torch.arange(len(pairs), device=pairs.device), local["row_s"]))
         objects = torch.cat((pairs[:, 0], local["dst_s"]))
         _, excluded = self.locate(rows, objects)

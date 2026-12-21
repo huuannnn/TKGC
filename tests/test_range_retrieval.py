@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -49,14 +50,14 @@ class RangeTests(unittest.TestCase):
         pairs = torch.tensor([[4, 1], [0, 0], [5, 0], [1, 2], [1, 0]])
         local = dict(row_s=torch.tensor([4, 4]), dst_s=torch.tensor([2, 2]))
         self.scores = RangeScores(pairs, self.role, 6, self.query, self.keys,
-                                  torch.ones(5), self.mass, local)
+                                  self.mass, local)
 
     def test_selection_precedes_truncation(self):
         rows, indices, weights, tail = self.scores.select(1, 0.05)
         self.assertEqual(dict(zip(rows.tolist(), self.role['u_dst'][indices].tolist())), {1:2, 2:1, 4:3})
         self.assertTrue(tail[[0, 3]].isnan().all())
         torch.testing.assert_close(weights, torch.ones_like(weights))
-        expected = (self.keys[:, 0][:3] * 5 + self.mass[:3].log()).softmax(0)
+        expected = (self.keys[:, 0][:3] * 5).softmax(0)
         torch.testing.assert_close(tail[1], 1 - expected[1])
         rows, indices, weights, _ = self.scores.select(3, 0.)
         ordered = torch.zeros(3).scatter(0, indices[rows == 1], weights[rows == 1])
@@ -70,11 +71,12 @@ class RangeTests(unittest.TestCase):
         novel = torch.tensor([True, False, True, True])
         loss, count = TKGLossComposer._range_nll(self.scores, q, o, novel)
         self.assertEqual(count, 1)
-        expected = math.log1p(100 * math.exp(-5) / 2) / q.numel()
+        expected = math.log1p(math.exp(-5)) / q.numel()
         self.assertAlmostEqual(loss.item(), expected, places=6)
         loss.backward()
         self.assertEqual(self.keys.grad[1].item(), 0)
-        for tensor in (self.query, self.keys, self.mass):
+        self.assertIsNone(self.mass.grad)  # Only the support mask depends on supplied mass.
+        for tensor in (self.query, self.keys):
             self.assertTrue(tensor.grad.isfinite().all())
             self.assertGreater(tensor.grad.abs().sum().item(), 0)
         empty = torch.zeros_like(novel)
@@ -90,7 +92,7 @@ class RangeTests(unittest.TestCase):
         full, n_full = TKGLossComposer._range_nll(self.scores, q, o, novel)
         self.assertEqual((n_short, n_full), (2, 2))
         torch.testing.assert_close(full, short / 2)
-        params = (self.query, self.keys, self.mass)
+        params = (self.query, self.keys)
         grad_short = torch.autograd.grad(short, params, retain_graph=True)
         grad_full = torch.autograd.grad(full, params)
         for a, b in zip(grad_short, grad_full):
@@ -103,6 +105,63 @@ class RangeTests(unittest.TestCase):
         self.assertEqual(loss.item(), 0.)
         loss.backward()
         self.assertTrue(self.query.grad.isfinite().all())
+
+    @torch.no_grad()
+    def test_range_uses_dot_only_and_preserves_prior_only_ablation(self):
+        ns = notebook_model()
+        with torch.random.fork_rng():
+            torch.manual_seed(17)
+            comp = ns['InductiveRepresentationComposer'](num_rels=2, dim=8).eval()
+            # Equal keys at one lag. Different positive masses must not break the tie.
+            role = dict(u_rel=torch.zeros(3, dtype=torch.long), u_dst=torch.tensor([1, 2, 3]),
+                        avail_rel_mask=torch.tensor([True, False]), rd_inv=torch.arange(3),
+                        rd_lag=torch.zeros(3, dtype=torch.long), n_u=3)
+            empty = torch.empty(0, dtype=torch.long)
+            local = dict(row_s=empty, dst_s=empty)
+            ent = torch.ones(4, 8)
+            args = (torch.tensor([[0, 0]]), role, local, torch.tensor([1., 0.5, 0.]),
+                    role['rd_lag'], ent, ent[:2], ent[:2], ent[:1], ent[:1])
+            scores = comp._range_scores(*args)
+            torch.testing.assert_close(scores.logits[0], scores.logits[1])
+            self.assertTrue(torch.isneginf(scores.logits[2]))
+            comp.use_exponential_tilting = False
+            prior = comp._range_scores(*args)
+            torch.testing.assert_close(prior.logits.exp(), args[3])
+
+    @torch.no_grad()
+    def test_binary_incidence_ignores_role_multiplicity(self):
+        ns = notebook_model()
+        with torch.random.fork_rng():
+            dyn = ns['GlobalRelationDynamics'](raw_num_rels=3, dim=8).eval()
+            # Relation 0 shares one head each with 1 and 2, even if head 0
+            # has multiple tails and a duplicate edge under relation 1.
+            snap = SimpleNamespace(edge_index=torch.tensor([[0, 1, 0, 0, 0, 1], [2, 3, 4, 5, 5, 6]]),
+                                   edge_attr=torch.tensor([0, 0, 1, 1, 1, 2]))
+            counts, adjacency, _, _, distinct = dyn._snapshot_graph(snap, torch.device('cpu'), torch.float32)
+            torch.testing.assert_close(adjacency[0, 0], torch.tensor([0., 0.5, 0.5]))
+            self.assertEqual(counts.tolist(), [2, 3, 1])
+            self.assertEqual(distinct.tolist(), [2, 2, 1])
+
+    @torch.no_grad()
+    def test_facet_logits_use_only_neural_potential_within_channel(self):
+        ns = notebook_model()
+        with torch.random.fork_rng():
+            torch.manual_seed(17)
+            comp = ns['InductiveRepresentationComposer'](
+                num_rels=2, dim=8, use_peer_bridge=False, use_range_basis=False,
+                use_cross_channel=False, uncompressed_facets=True,
+            ).eval()
+            comp.kernel_potential[-1].weight.zero_()
+            history = [SimpleNamespace(edge_index=torch.tensor([[0], [dst]]),
+                                       edge_attr=torch.tensor([0])) for dst in (1, 2)]
+            ent = ns['spherical_project'](torch.randn(3, 8))
+            rel = ns['spherical_project'](torch.randn(2, 8))
+            log_kernel = torch.tensor([[0.1, 0.9], [0.5, 0.5]]).log()
+            _, _, bundle, _ = comp(ent, rel, rel, log_kernel, history, history, torch.tensor([[0, 0]]))
+            self.assertEqual(sorted(bundle['facet_ent_id'][0].tolist()), [1, 2])
+            # Equal neural logits yield half the Same gate mass each, despite unequal weights.
+            probs = bundle['facet_log_alpha'][0].exp()
+            torch.testing.assert_close(probs, bundle['tier_weights'][0, 1].expand(2) / 2)
 
     @torch.no_grad()
     def test_concentration_uses_native_base_eta(self):
@@ -135,6 +194,30 @@ class RangeTests(unittest.TestCase):
             base = eta + comp.scale_emb.weight[4]
             same = comp.lag_emb.weight[0] + comp.scale_emb.weight[0]
             torch.testing.assert_close(inputs[0][0, -8:], alpha[0] * base + alpha[1] * same)
+
+    @torch.no_grad()
+    def test_range_keeps_base_eta_while_peer_and_gate_use_projection(self):
+        ns = notebook_model()
+        with torch.random.fork_rng():
+            torch.manual_seed(17)
+            comp = ns['InductiveRepresentationComposer'](
+                num_rels=2, dim=8, use_repeat_orthogonal_tilting=True,
+                use_repeat_orthogonal_gate_input=True,
+            ).eval()
+            snapshot = SimpleNamespace(edge_index=torch.tensor([[0, 2], [1, 3]]),
+                                       edge_attr=torch.tensor([0, 0]))
+            ent = torch.eye(4, 8) * math.sqrt(8)
+            rel = ent[:2]
+            # Pair (0, 0) previously reached entity 1. Projection removes only its axis.
+            eta = torch.tensor([[1., 2., 0., 0., 0., 0., 0., 0.]])
+            projected = torch.tensor([[1., 0., 0., 0., 0., 0., 0., 0.]])
+            with patch.object(comp, '_range_scores', wraps=comp._range_scores) as score, \
+                 patch.object(comp, '_compose_facets', wraps=comp._compose_facets) as compose:
+                comp(ent, rel, rel, torch.zeros(2, 1), [snapshot], [snapshot],
+                     torch.tensor([[0, 0]]), lambda sub, relation: eta)
+            torch.testing.assert_close(score.call_args.args[-1], eta)
+            torch.testing.assert_close(compose.call_args.kwargs['eta_perp'], projected)
+            torch.testing.assert_close(compose.call_args.kwargs['eta_tilt'], projected / math.sqrt(2))
 
     def test_notebook_training_and_target_independence(self):
         ns = notebook_model()
