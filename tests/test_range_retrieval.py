@@ -123,18 +123,66 @@ class RangeTests(unittest.TestCase):
             ent = torch.ones(4, 8)
             args = (torch.tensor([[0, 0]]), role, local, torch.tensor([1., 0.5, 0.]),
                     role['rd_lag'], ent, ent[:2], ent[:2], ent[:1], ent[:1])
+            src = torch.tensor([2, 3, 1])
             for value in (-2., 0., 2.):
                 with torch.no_grad():
                     head.bias[3] = value
-                scores = comp._range_scores(*args)
+                scores = comp._range_scores(*args, src=src)
                 gap = scores.logits[0] - scores.logits[1]
                 torch.testing.assert_close(gap, torch.tensor(value * math.log(2)))
                 self.assertTrue(torch.isneginf(scores.logits[2]))
                 grad, = torch.autograd.grad(gap, head.bias)
                 torch.testing.assert_close(grad[3], torch.tensor(math.log(2)))
             comp.use_exponential_tilting = False
-            prior = comp._range_scores(*args)
+            prior = comp._range_scores(*args, src=src)
             torch.testing.assert_close(prior.logits.exp(), args[3])
+
+    def test_range_subject_prototype_is_event_weighted_and_differentiable(self):
+        ns = notebook_model()
+        with torch.random.fork_rng():
+            torch.manual_seed(17)
+            comp = ns['InductiveRepresentationComposer'](num_rels=2, dim=8).eval()
+            # Same target under two relations. Subject 4 occurs twice in (0,1).
+            src = torch.tensor([4, 6, 5, 4, 7])
+            role = dict(u_rel=torch.tensor([0, 0, 1]), u_dst=torch.tensor([1, 2, 1]),
+                        avail_rel_mask=torch.tensor([True, True]), n_u=3,
+                        rd_inv=torch.tensor([0, 2, 0, 0, 1]), rd_lag=torch.tensor([0, 0, 1]))
+            empty = torch.empty(0, dtype=torch.long)
+            ent = (torch.eye(8) * math.sqrt(8)).requires_grad_()
+            rel = torch.randn(2, 8)
+            weights = torch.tensor([0.25, 1., 0.75, 0.75, 0.75], requires_grad=True)
+            scores = comp._range_scores(
+                torch.tensor([[0, 0], [3, 1]]), role, dict(row_s=empty, dst_s=empty),
+                weights, torch.tensor([1, 1, 0, 0, 0]), ent, rel, rel, ent[[0, 3]], rel,
+                src=src)
+            with torch.no_grad():
+                lag = comp.lag_emb.weight
+                prototypes = torch.stack(((ent[4] + 0.75 * ent[5]) / 1.75, ent[7], ent[6]))
+                means = torch.stack(((0.25 * lag[1] + 1.5 * lag[0]) / 1.75, lag[0], lag[1]))
+                key_input = torch.cat((ent[[1, 2, 1]], lag[[0, 0, 1]],
+                                       means + comp.scale_emb.weight[3], prototypes), dim=1)
+                linear, activation, _ = comp.kernel_potential
+                self.assertEqual(linear.in_features, 8 * comp.dim)
+                key = activation(key_input @ linear.weight[:, 4 * comp.dim:].T)
+                key = ns['spherical_project'](key)
+                query_input = torch.cat((rel, rel, ent[[0, 3]], rel), dim=1)
+                query = activation(query_input @ linear.weight[:, :4 * comp.dim].T + linear.bias)
+                rows = torch.tensor([0, 0, 1])
+                expected = (key * query[rows]).sum(1) / math.sqrt(comp.dim)
+                strength = comp.kernel_potential[-1](query)[rows, 3]
+                expected += strength * torch.tensor([1.75, 0.75, 1.]).log()
+                torch.testing.assert_close(scores.logits, expected)
+            loss, count = TKGLossComposer._range_nll(
+                scores, torch.tensor([0]), torch.tensor([1]), torch.tensor([True]))
+            self.assertEqual(count, 1)
+            grad_ent, grad_w = torch.autograd.grad(loss, (ent, weights))
+            self.assertTrue(torch.isfinite(grad_ent).all() and torch.isfinite(grad_w).all())
+            self.assertGreater(grad_ent[4].norm().item(), 0)
+            torch.testing.assert_close(grad_ent[5], 0.75 * grad_ent[4])
+            self.assertEqual(grad_ent[6].norm().item(), 0)
+            self.assertEqual(grad_w[1].item(), 0)
+            # Same lag and mass derivative. Distinct gradients require subject content.
+            self.assertNotEqual(grad_w[2].item(), grad_w[3].item())
 
     @torch.no_grad()
     def test_binary_incidence_ignores_role_multiplicity(self):
