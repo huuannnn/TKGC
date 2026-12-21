@@ -1230,20 +1230,16 @@ class AblationMechanismCollector:
                         matches = (f_ent[rows_a] == o_gt) & f_val[rows_a]
                         cand_hit_q[valid_q_idx] = np.any(matches, axis=1)
 
-                    if "facet_eta" in fb and fb.get("precomputed_eta_comp") is not None:
-                        eta_0_act = fb["precomputed_eta_comp"][fb["active_pairs"]].to(torch.float64)
-                        f_eta = fb["facet_eta"].to(torch.float64)
-                        f_v = fb["facet_valid"]
-                        f_eid = fb["facet_ent_id"]
-                        top_mask = f_v & (f_eid >= 0)
-                        d_sq = math.sqrt(float(f_eta.size(-1)))
-                        ukap_est = (f_eta - eta_0_act[:, None, :]).norm(dim=-1) / d_sq
-                        ukap_max = ukap_est.masked_fill(~top_mask, -torch.inf).amax(dim=1)
-                        ukap_min = ukap_est.masked_fill(~top_mask, torch.inf).amin(dim=1)
-                        multi_top = top_mask.sum(dim=1) >= 2
-                        if bool(multi_top.any().item()):
-                            spread = (ukap_max[multi_top] - ukap_min[multi_top]).clamp_min(0.0)
-                            channel_kappa_spread_list.append(spread.detach().cpu().numpy())
+                    # Rotation changes ||eta_j - eta_0||. Read the evidence
+                    # concentration directly from the composer before rotation.
+                    top_mask = fb["facet_valid"] & (fb["facet_ent_id"] >= 0)
+                    ukap = fb["explicit_kappa"].to(torch.float64)
+                    multi_top = top_mask.sum(dim=1) >= 2
+                    if bool(multi_top.any().item()):
+                        ukap_max = ukap.masked_fill(~top_mask, -torch.inf).amax(dim=1)
+                        ukap_min = ukap.masked_fill(~top_mask, torch.inf).amin(dim=1)
+                        spread = ukap_max[multi_top] - ukap_min[multi_top]
+                        channel_kappa_spread_list.append(spread.detach().cpu().numpy())
 
                 # Direct tail compression approximation error D_TV(P_uncompressed, P_variant) on tail-eligible pairs
                 comp = getattr(model, "inductive_composer", None)
@@ -1576,7 +1572,7 @@ class AblationMechanismCollector:
             "tilted_tv_bound_median": float(np.median(tv_bnd_arr)) if tv_bnd_arr.size > 0 else float("nan"),
             "tilted_tv_bound_max": float(np.max(tv_bnd_arr)) if tv_bnd_arr.size > 0 else float("nan"),
             "tilted_tv_bound_verified": bool(np.all(tv_emp_arr <= tv_bnd_arr + 1e-9)) if tv_emp_arr.size > 0 else True,
-            "channel_kappa_spread": float(np.mean(kap_spread_arr)) if kap_spread_arr.size > 0 else 0.0,
+            "channel_kappa_spread": float(np.mean(kap_spread_arr)) if kap_spread_arr.size else float("nan"),
             "tail_residual_query_share": float(np.mean(tail_has_res)) if tail_has_res.size > 0 else 0.0,
             "max_tail_shrinkage_identity_err": max_tail_identity_err,
             "tail_approx_tv_vs_uncompressed_mean": float(np.mean(tail_tv_arr)) if tail_tv_arr.size > 0 else float("nan"),
