@@ -577,21 +577,7 @@ class Trainer:
                     raise ValueError(f"Incompatible legacy facet parameter {key}")
                 state[key] = torch.cat((state[key], torch.zeros_like(state[key][:1])))
         self.model.load_state_dict(state)
-        opt_state = checkpoint["optimizer_state_dict"]
-        refiner_prefix = "inductive_composer.facet_refiner."
-        added = {id(p) for name, p in params.items() if name.startswith(refiner_prefix)}
-        if added and not any(k.startswith(refiner_prefix) for k in state):
-            # v19 AdamW uses positional IDs. Insert empty slots in the actual
-            # parameter order so decoder moments stay with their original tensors.
-            for saved, live in zip(opt_state["param_groups"], self.optimizer.param_groups):
-                group = live["params"]
-                if len(saved["params"]) != sum(id(p) not in added for p in group):
-                    raise ValueError("Incompatible pre-refinement optimizer parameter group")
-                old_ids = iter(saved["params"])
-                saved["params"] = [-(i + 1) if id(p) in added else next(old_ids)
-                                   for i, p in enumerate(group)]
-            self.logger.log("INFO", "Loaded pre-refinement weights with identity facet rotation and fresh refiner moments.")
-        self.optimizer.load_state_dict(opt_state)
+        self.optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
         if legacy:
             for key in (weight, prefix + "bias"):
                 param = params[key]
