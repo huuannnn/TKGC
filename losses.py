@@ -581,21 +581,8 @@ class TKGLossComposer(nn.Module):
                     and win_rep.size(0) > 0
                 )
                 if use_comp_rep:
-                    # `per_q_base_std` is strictly detached for monitoring & responsibility diagnostics
-                    with torch.no_grad():
-                        per_q_base_std = (
-                            self._pair_masked_nll(
-                                comp_pair_scores.detach(),
-                                q_to_pair,
-                                target_ent,
-                                p_ans,
-                                o_ans,
-                                lse_all=lse_p0.detach(),
-                                assume_unique_mask=True,
-                            )
-                            if self.mask_true_answers
-                            else -log_p0_tgt.detach()
-                        )
+                    # Fast O(N_q) detached monitoring approximation during complementary training (eliminates duplicate _pair_masked_nll pass!)
+                    per_q_base_std = -log_p0_tgt.detach()
                 else:
                     per_q_base_std = (
                         self._pair_masked_nll(
@@ -697,20 +684,7 @@ class TKGLossComposer(nn.Module):
                     and win_rep.size(0) > 0
                 )
                 if use_comp_rep:
-                    with torch.no_grad():
-                        per_q_base_std = (
-                            self._pair_masked_nll(
-                                comp_pair_scores.detach(),
-                                q_to_pair,
-                                target_ent,
-                                p_ans,
-                                o_ans,
-                                lse_all=lse_p0.detach(),
-                                assume_unique_mask=True,
-                            )
-                            if self.mask_true_answers
-                            else -log_p0_tgt.detach()
-                        )
+                    per_q_base_std = -log_p0_tgt.detach()
                 else:
                     per_q_base_std = (
                         self._pair_masked_nll(

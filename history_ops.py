@@ -880,8 +880,10 @@ class WindowDiffusionIndex:
         srd_key = win_topo["srd_key"]
         row_b = dst_b = rd_idx_b = lag_b = empty_l
         mass_b = prior_b = empty_f
-        peer_walk_pair = peer_walk_peer_s = peer_walk_obj = empty_l
+        peer_walk_ps_pair = peer_walk_ps_s = peer_walk_ps_idx = empty_l
+        peer_walk_po_idx = peer_walk_po_key = peer_walk_po_pair = empty_l
         peer_walk_anc_w = empty_f
+        peer_walk_num_po = 0
         row_r = dst_r = rd_idx_r = lag_r = empty_l
         mass_r = prior_r = empty_f
         peer_anc_tail_mass = empty_f.new_zeros(num_pairs)
@@ -1020,7 +1022,6 @@ class WindowDiffusionIndex:
                                     r3_idx, p3_pos = expand_ranges(peer_topo["sr_keys"], peer_sr_req)
                                     if r3_idx.numel() > 0:
                                         c_pair = sp_pair[r3_idx]
-                                        c_peer_s = sp_s[r3_idx]
                                         c_anc_w = sp_anc_w[r3_idx] * peer_topo["sr_obj_prob"][p3_pos]
                                         c_obj = peer_topo["sr_obj"][p3_pos]
                                         c_w = sp_prob[r3_idx] * peer_topo["sr_obj_prob"][p3_pos]
@@ -1039,17 +1040,12 @@ class WindowDiffusionIndex:
 
                                         c_pair = c_pair[nov_p]
                                         if c_pair.numel() > 0:
-                                            c_peer_s = c_peer_s[nov_p]
+                                            c_ps_idx = r3_idx[nov_p]
                                             c_anc_w = c_anc_w[nov_p]
                                             c_obj = c_obj[nov_p]
                                             c_w = c_w[nov_p]
                                             c_rd = c_rd[nov_p]
                                             c_lag = c_lag[nov_p]
-
-                                            peer_walk_pair = c_pair
-                                            peer_walk_peer_s = c_peer_s
-                                            peer_walk_obj = c_obj
-                                            peer_walk_anc_w = c_anc_w
 
                                             # Aggregate co-transition prior mass M_peer(o | q) per unique (pair, o)
                                             po_p_key, po_p_inv = torch.unique(
@@ -1065,6 +1061,15 @@ class WindowDiffusionIndex:
                                             pop_rd = c_rd[group_argmax_index(po_p_inv, n_pop, c_w)]
                                             pop_pair = po_p_key // num_entities
                                             pop_obj = po_p_key % num_entities
+
+                                            peer_walk_ps_pair = sp_pair
+                                            peer_walk_ps_s = sp_s
+                                            peer_walk_ps_idx = c_ps_idx
+                                            peer_walk_po_idx = po_p_inv
+                                            peer_walk_po_key = po_p_key
+                                            peer_walk_po_pair = pop_pair
+                                            peer_walk_anc_w = c_anc_w
+                                            peer_walk_num_po = int(n_pop)
 
                                             pair_tot_pop = pop_mass.new_zeros(num_pairs).index_add(
                                                 0, pop_pair, pop_mass
@@ -1385,10 +1390,14 @@ class WindowDiffusionIndex:
             "mass_b": mass_b,
             "prior_b": prior_b,
             "lag_b": lag_b,
-            "peer_walk_pair": peer_walk_pair,
-            "peer_walk_peer_s": peer_walk_peer_s,
-            "peer_walk_obj": peer_walk_obj,
+            "peer_walk_ps_pair": peer_walk_ps_pair,
+            "peer_walk_ps_s": peer_walk_ps_s,
+            "peer_walk_ps_idx": peer_walk_ps_idx,
+            "peer_walk_po_idx": peer_walk_po_idx,
+            "peer_walk_po_key": peer_walk_po_key,
+            "peer_walk_po_pair": peer_walk_po_pair,
             "peer_walk_anc_w": peer_walk_anc_w,
+            "peer_walk_num_po": peer_walk_num_po,
             "row_r": row_r,
             "dst_r": dst_r,
             "rd_idx_r": rd_idx_r,
