@@ -260,7 +260,11 @@ class Trainer:
                 torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_norm)
             self.optimizer.step()
 
-        reported = loss.detach()
+        # Report true inference predictive NLL (`L_post + lambda_r * L_rel`, excluding auxiliary `gamma * L_base`
+        # M-step regularization) so Train & Validation curves share the exact same scale and LR scheduling /
+        # early stopping track true mixture generalization rather than cold-entity standalone P_0 noise.
+        eval_metric = components.get("eval_nll", loss)
+        reported = eval_metric.detach()
         return reported if _return_tensor else reported.item()
 
     def _run_epoch(self, loader, desc: str, train: bool) -> float:

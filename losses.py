@@ -405,16 +405,17 @@ class TKGLossComposer(nn.Module):
         win_rep: Optional[torch.Tensor] = None,
         mix_w: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Exact scale-preserving non-copy posterior responsibility EM weighting for base expert `P_0`.
+        """Exact `1 / N` fixed-denominator non-copy posterior responsibility EM loss for base expert `P_0`.
 
-        Under `complementary_base_loss=True`, each training observation `(q_i, o_i)` is weighted by its
-        exact non-copy posterior responsibility in `float64` under `torch.no_grad()`:
+        Computes in `float64` under `torch.no_grad()`:
             `r_{non_copy, i} = sg(1 - P_same(o_i | q_i) / P_post(o_i | q_i)) in [0, 1]`,
-        normalized across the snapshot batch `(sum_i r_{non_copy, i} * ell_{base, i}) / sum_i r_{non_copy, i}`
-        (reducing identically to `per_q_base_nll.mean()` when `sum_i r_{non_copy, i} <= 1e-12`).
-        Queries where `o_i not in O_{s,r}^{win}(< t)` (`new_tail`, `unseen_pair`, `cross_relation`) have
-        `P_same(o_i | q_i) == 0 => r_{non_copy, i} == 1.0`, focusing `ConvTransE` (`eta_0`) on inductive
-        and unexplained dynamics without heuristic floors or extra hyperparameters.
+            `L_base = (1 / N) * sum_{i=1}^N r_{non_copy, i} * ell_{base, i}`.
+        Dividing strictly by fixed batch size `N` (never by dynamic `sum_i r_{non_copy, i}`!):
+          1. Eliminates the self-shifting moving-target objective where `r_{non_copy, i} -> 0` on easy
+             repeats concentrates 100% of the denominator onto cold/rare triples (`1 / U` gradient explosion
+             and overfitting of `ConvTransE`).
+          2. Guarantees monotonic epoch-to-epoch comparability (`0 <= L_base <= (1 / N) sum_i ell_{base, i}`)
+             while still attenuating duplicate copy gradients once Channel 0 (`Same`) explains `o_i`!
         """
         n_q = per_q_base_nll.size(0)
         if n_q == 0:
@@ -464,12 +465,8 @@ class TKGLossComposer(nn.Module):
 
             if resp_non_copy is None:
                 return per_q_base_nll.mean()
-            w_sum = resp_non_copy.sum()
-            if float(w_sum.item()) <= 1e-12:
-                return per_q_base_nll.mean()
-            norm_w = resp_non_copy / w_sum
 
-        return (norm_w * per_q_base_nll.double()).sum().to(per_q_base_nll.dtype)
+        return (resp_non_copy * per_q_base_nll.double()).mean().to(per_q_base_nll.dtype)
 
     def _responsibility_weighted_base_nll(
         self,
@@ -852,12 +849,15 @@ class TKGLossComposer(nn.Module):
                 base_util = post_nll.new_ones(())
                 ent_nll = post_nll
 
-        predictive_loss = ent_nll + (self.rel_weight * rel_nll if self.rel_weight > 0.0 else ent_nll.detach() * 0.0)
+        rel_term = self.rel_weight * rel_nll if self.rel_weight > 0.0 else ent_nll.detach() * 0.0
+        eval_nll = (post_nll + rel_term).detach()
+        predictive_loss = ent_nll + rel_term
         total_loss = predictive_loss
         zero = total_loss.new_zeros(())
 
         components: dict[str, torch.Tensor] = {
             "predictive": predictive_loss.detach(),
+            "eval_nll": eval_nll,
             "entity_nll": post_nll.detach(),
             "base_em_nll": base_nll.detach(),
             "base_resp_nll": resp_base_nll if resp_base_nll is not None else base_nll.detach(),
