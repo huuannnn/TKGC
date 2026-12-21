@@ -192,7 +192,7 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
             manipulation_check_metric="max_candidate_norm_sd_err",
             primary_evidence_metric="post_mrr",
             expected_mechanistic_signature=(
-                "Candidate norms remain on S_d (~1e-7 err), but lacks tangent gating, equatorial projection (eq_lat > 0), and PT."
+                "Candidate norms remain on S_d. Tangent gating, equatorial projection, PT and the Range exponential map are disabled."
             ),
             model_overrides={"spherical_manifold": False, "euclidean_l2_norm": True},
         ),
@@ -418,12 +418,12 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
             contribution_group="C3: Retrieval & Tilting",
             research_hypothesis=(
                 "Projecting eta_0(q) orthogonal to the in-window same-relation mean pole Pi_{mu_hat_same(q)}^perp(eta_0(q)) "
-                "prevents novel Peer/Range tilting from collapsing onto already-known 1-hop repeats."
+                "may reduce repeat bias in Peer retrieval. Range retains its learned spherical transition."
             ),
             target_regimes=("new_tail", "repeat_in_window"),
             manipulation_check_metric="eta_perp_deflation_norm_mean",
             primary_evidence_metric="new_tail_mrr",
-            expected_mechanistic_signature="eta_perp == eta_0 in novel-channel tilting while keeping sojourn vector in gate.",
+            expected_mechanistic_signature="Peer tilting uses eta_0 before contraction. The gate retains its sojourn vector.",
             model_overrides={
                 "inductive_kwargs": {
                     "use_repeat_orthogonal_tilting": False,
@@ -455,8 +455,8 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
             display_name="w/o Pair-Level Persistence Sojourn Vector in Gate & ConcHead",
             contribution_group="C3: Retrieval & Tilting",
             research_hypothesis=(
-                "Isolates the contribution of the scale-matched persistence-coherence sojourn vector "
-                "mu_bar_same(q) + mean_{tau in L_same(q)} e_lag[tau] beyond nearest-lag embedding e_lag[tau_min]."
+                "Tests mu_L + tangent_shift + kernel_mean_lag in the gate and concentration head. "
+                "Range still receives the tangent shift through its transition."
             ),
             target_regimes=("new_tail", "repeat_in_window"),
             manipulation_check_metric="post_mrr",

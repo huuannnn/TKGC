@@ -276,6 +276,79 @@ class RangeTests(unittest.TestCase):
             torch.testing.assert_close(compose.call_args.kwargs['eta_perp'], projected)
             torch.testing.assert_close(compose.call_args.kwargs['eta_tilt'], projected / math.sqrt(2))
 
+    def test_transition_geometry_and_exponential_map(self):
+        ns = notebook_model()
+        with torch.random.fork_rng():
+            torch.manual_seed(17)
+            comp = ns['InductiveRepresentationComposer'](num_rels=2, dim=8).double().eval()
+            ent = torch.eye(8, dtype=torch.double) * math.sqrt(8)
+            ent[4] = -ent[3]
+            # Changing history, cancelling directions, dormant history, no history.
+            local = dict(row_s=torch.tensor([0, 0, 1, 1, 2]), dst_s=torch.tensor([1, 2, 3, 4, 5]),
+                         rq_s=torch.zeros(5, dtype=torch.long), te_s=torch.tensor([0, 1, 1, 1, 0]),
+                         lag_s=torch.tensor([1, 0, 0, 0, 1]))
+            kernel = torch.tensor([[0.25, 0.75]], dtype=torch.double, requires_grad=True)
+            geo = comp._same_geometry(local, kernel, ent, 4, 1)
+            self.assertEqual(geo['valid'].tolist(), [True, False, True, False])
+            pole = (ent[1] + 3 * ent[2]) / math.sqrt(10)
+            torch.testing.assert_close(geo['pole'][0], pole)
+            torch.testing.assert_close(geo['shift'][0], ent[2] - (ent[2] @ pole) * pole / 8)
+            torch.testing.assert_close(geo['shift'][1:], torch.zeros_like(ent[:3]))
+            rel, dyn, sub = ent[:4], ent[2:6], ent[4:8]
+            out = comp._range_transition(rel, dyn, sub, geo)
+            torch.testing.assert_close(out[[1, 3]], dyn[[1, 3]], rtol=0, atol=0)
+            torch.testing.assert_close(out[[0, 2]].square().sum(1), ent.new_full((2,), 8))
+            linear = comp.kernel_potential[0]
+            x = torch.cat((rel[0], dyn[0], sub[0], geo['shift'][0]))
+            raw = torch.nn.functional.gelu(linear.weight[:, :32] @ x + linear.bias)
+            v = raw - (raw @ pole) * pole / 8
+            angle = v.norm() / math.sqrt(8)
+            torch.testing.assert_close(out[0], pole * angle.cos() + v * angle.sin() / angle)
+            grad, = torch.autograd.grad(out[0, 0], kernel)
+            self.assertTrue(grad.isfinite().all() and grad.norm() > 0)
+            self.assertIs(comp._range_transition(rel, dyn, sub, None), dyn)
+            comp.spherical_manifold = False
+            self.assertIs(comp._range_transition(rel, dyn, sub, geo), dyn)
+
+    def test_transition_zero_velocity_and_range_loss_path(self):
+        ns = notebook_model()
+        with torch.random.fork_rng():
+            torch.manual_seed(17)
+            comp = ns['InductiveRepresentationComposer'](
+                num_rels=2, dim=8, use_peer_bridge=False, dropout=0.).train()
+            ent = torch.eye(8) * math.sqrt(8)
+            rel = ent[:2]
+            hist = [SimpleNamespace(edge_index=torch.tensor([[0, 5, 6], [o, 3, 4]]),
+                                    edge_attr=torch.zeros(3, dtype=torch.long)) for o in (1, 2)]
+            pairs = torch.tensor([[0, 0], [7, 0]])
+            transitions = []
+            predict = comp._range_transition
+            def capture(r, dyn, subject, geo):
+                out = predict(r, dyn, subject, geo)
+                transitions.append((out, geo))
+                return out
+            log_kernel = torch.zeros(2, 2, requires_grad=True).log_softmax(1)
+            with patch.object(comp, '_range_transition', new=capture):
+                _, _, _, diag = comp(ent, rel, rel, log_kernel,
+                                     hist[-1:], hist, pairs)
+            (direction, geo), = transitions
+            torch.testing.assert_close(geo['mu_local'][0], ent[2])
+            torch.testing.assert_close(direction[1], rel[0])
+            loss, count = TKGLossComposer._range_nll(
+                diag['range_scores'], torch.tensor([0]), torch.tensor([3]), torch.tensor([True]))
+            self.assertEqual(count, 1)
+            grad_dir, grad_shift = torch.autograd.grad(loss, (direction, geo['shift']))
+            for grad in (grad_dir, grad_shift):
+                self.assertTrue(grad.isfinite().all() and grad[0].norm() > 0)
+                torch.testing.assert_close(grad[1], torch.zeros_like(grad[1]))
+            with torch.no_grad():
+                comp.kernel_potential[0].weight.zero_()
+                comp.kernel_potential[0].bias.zero_()
+            zero = predict(rel, rel, ent[:2], {k: v.detach() for k, v in geo.items()})
+            torch.testing.assert_close(zero[0], geo['pole'][0])
+            grad, = torch.autograd.grad(zero[0, 0], comp.kernel_potential[0].bias)
+            self.assertTrue(grad.isfinite().all() and grad.norm() > 0)
+
     def test_range_facets_add_potential_to_log_retrieval_and_keep_posterior_gradient(self):
         ns = notebook_model()
         with torch.random.fork_rng():
