@@ -440,14 +440,16 @@ class HistoricalRegimeEvaluator:
             "object_in_rel_range": idx["ro_first"].get((r, o), inf) < t,
         }
 
-    def collect_ranks(self, trainer, loader, evaluator, ent_answers, rel_answers, show_progress=True):
+    def collect_ranks(self, trainer, loader, evaluator, ent_answers, rel_answers, show_progress=True,
+                      *, forward_batch_fn=None):
         """Keep the exact query order and history boundary of each ranked snapshot."""
         coverage = SnapshotCoverage(self.dataset, "test")
         snapshots = []
+        forward_batch = trainer._forward_batch if forward_batch_fn is None else forward_batch_fn
 
         def forward(batch):
             t, start = coverage.check(trainer, batch)
-            ent, rel, quads = trainer._forward_batch(batch)
+            ent, rel, quads = forward_batch(batch)
             rows = quads.detach().cpu()
             if not torch.equal(rows, batch[2][0].cpu()):
                 raise ValueError(f"Forward changed query order at {t}")

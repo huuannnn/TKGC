@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import sys
 import time
+from contextlib import nullcontext
 from typing import Any, Optional
 
 import weakref
@@ -745,8 +746,14 @@ class Trainer:
         ks: tuple[int, ...] = (1, 3, 10),
         *,
         regime_dataset=None,
+        retrieval_audit: bool = False,
     ) -> dict:
-        """Optionally report historical regimes from the same filtered entity ranks."""
+        """Collect optional regimes and retrieval diagnostics in the same ranking pass."""
+        if retrieval_audit:
+            from diagnose_retrieval import capture_retrieval, summarize_retrieval
+
+            if regime_dataset is None or ent_answers is None:
+                raise ValueError("Retrieval audit requires regime_dataset and ent_answers")
         self._reset_peak_vram()
         evaluator = self.evaluator if tuple(self.evaluator.ks) == tuple(ks) else RankingEvaluator(ks=ks)
         regimes = HistoricalRegimeEvaluator(regime_dataset, ks) if regime_dataset is not None else None
@@ -760,9 +767,12 @@ class Trainer:
                     ent_answers=ent_answers, rel_answers=rel_answers,
                 )
             else:
-                ranks, snapshots, coverage = regimes.collect_ranks(
-                    self, test_loader, evaluator, ent_answers, rel_answers
-                )
+                capture = (capture_retrieval(self, ent_answers, evaluator.strict_filter)
+                           if retrieval_audit else nullcontext((None, None)))
+                with capture as (forward, observations):
+                    ranks, snapshots, coverage = regimes.collect_ranks(
+                        self, test_loader, evaluator, ent_answers, rel_answers, forward_batch_fn=forward
+                    )
             test_time = time.time() - start_time
         finally:
             for module, mode in modes:
@@ -778,6 +788,8 @@ class Trainer:
         if regimes is not None:
             report = regimes.summarize_filtered(ranks["ent_filter"], snapshots, coverage)
             metrics["regime_report"] = report
+            if retrieval_audit:
+                metrics["retrieval_report"] = summarize_retrieval(observations, report)
             self._log_regime_report(report)
         return metrics
 

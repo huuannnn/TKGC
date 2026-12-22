@@ -126,18 +126,15 @@ def _facets(bundle, p, o, num_pairs):
     return rank.index_copy(0, idx[i], 1 + (valid[i] & before).sum(1).float())
 
 
-def _filtered(scores, p, o, filters):
+def _filtered(scores, p, o, filters, strict):
     # Bound the temporary expanded query x vocabulary matrix.
-    return torch.cat([compute_filtered_ranks(scores[p[i:i+512]], o[i:i+512], filters[i:i+512])
+    return torch.cat([compute_filtered_ranks(scores[p[i:i+512]], o[i:i+512], filters[i:i+512], strict=strict)
                       for i in range(0, len(p), 512)])
 
 
-def _snapshot(trainer, batch, trace, ev, start, answers):
-    trace.clear()
-    _, _, q = trainer._forward_batch(batch, return_pair_only=True, sparse_loss_targets=False)
-    aux = trainer._last_auxiliary
+def _snapshot(q, aux, trace, answers, strict):
     p, o = aux["q_to_pair"], q[:, 2]
-    base, post = aux["comp_pair_ent_score"], aux["pair_ent_score"]
+    base = aux["comp_pair_ent_score"]
     hist, eligible, selected, pool = _range(trace, aux, p, o)
     prior = _facets(trace["facets"], p, o, len(base))
     if (prior.isfinite() & ~pool).any():
@@ -145,15 +142,28 @@ def _snapshot(trainer, batch, trace, ev, start, answers):
     filters = RankingEvaluator.lookup_entity_answers(q, answers)
     if any(obj not in f for obj, f in zip(o.tolist(), filters)):
         raise ValueError("Incomplete ent_answers. Check inverse queries and test split")
-    br = _filtered(base, p, o, filters)
-    pr = _filtered(post, p, o, filters)
-    values = torch.stack((hist, eligible, selected, pool, prior, br, pr), dim=1).tolist()
-    for (s, r, obj, t), (h, e, sel, merged, a, b, z) in zip(q.tolist(), values):
-        info = ev.classify_query(s, r, obj, t, start)
-        yield dict(s=s, r=r, o=obj, t=t, window_start=start, regime=info["regime"],
-                   subject_seen=info["subject_seen"], historical_ro=bool(h), eligible=bool(e),
-                   selected=bool(sel), pool=bool(merged), facet=bool(np.isfinite(a)), prior_rank=a,
-                   base_rank=int(b), post_rank=int(z))
+    br = _filtered(base, p, o, filters, strict)
+    values = torch.stack((hist, eligible, selected, pool, prior, br), dim=1).tolist()
+    for (s, r, obj, t), (h, e, sel, merged, a, b) in zip(q.tolist(), values, strict=True):
+        yield dict(s=s, r=r, o=obj, t=t, historical_ro=bool(h), eligible=bool(e),
+                   selected=bool(sel), pool=bool(merged), facet=bool(np.isfinite(a)),
+                   prior_rank=a, base_rank=int(b))
+
+
+@contextmanager
+def capture_retrieval(trainer, answers, strict):
+    """Observe native retrieval before filtering. Post ranking belongs to RankingEvaluator."""
+    observations = []
+    with _probe(trainer, False) as comp, _trace(comp) as trace:
+        def forward(batch):
+            trace.clear()
+            _, rel, q = trainer._forward_batch(batch, return_pair_only=True)
+            aux = trainer._last_auxiliary
+            observations.extend(_snapshot(q, aux, trace, answers, strict))
+            trace.clear()
+            return aux["pair_ent_score"][aux["q_to_pair"]], rel, q
+
+        yield forward, observations
 
 
 def _mean(x):
@@ -169,10 +179,30 @@ def _se(x):
 
 
 def _fmt(x):
-    return f"{x:.4f}" if np.isfinite(x) else "N/A"
+    return f"{x:.6f}" if np.isfinite(x) else "N/A"
 
 
-def _summarize(rows):
+def summarize_retrieval(observations, report):
+    """Join by position, retaining duplicate queries and the exact filtered Post rank."""
+    rows = []
+    for obs, rec in zip(observations, report["records"], strict=True):
+        if (obs["s"], obs["r"], obs["o"], obs["t"]) != (rec["s"], rec["relation_id"], rec["o"], rec["t"]):
+            raise ValueError("Retrieval observations and filtered ranks are out of order")
+        rows.append(dict(obs, window_start=rec["window_start"], regime=rec["regime"],
+                         subject_seen=rec["subject_seen"], post_rank=int(rec["rank"])))
+    info = report["coverage"]
+    if info["evaluated"] != len(rows):
+        raise ValueError("Retrieval coverage and filtered ranks differ")
+    label = "Full Test Split" if info["full"] else "Partial Test Evaluation"
+    lines = [f"{label} | expected/seen/evaluated/skipped | "
+             f"queries {info['expected']}/{info['seen']}/{info['evaluated']}/{info['skipped']} | "
+             f"batches {info['batches_expected']}/{info['batches_seen']}/"
+             f"{info['batches_evaluated']}/{info['batches_skipped']} | history < t verified"]
+    canonical = dict(report["by_regime"], micro=report["groups"]["all"],
+                     novel=report["groups"]["inductive_all (non-repeat)"],
+                     unseen_seen=report["groups"]["unseen_pair (seen_subject)"],
+                     unseen_cold=report["groups"]["unseen_pair (cold_subject)"])
+
     def col(name, dtype):
         return np.array([r[name] for r in rows], dtype=dtype)
 
@@ -180,6 +210,7 @@ def _summarize(rows):
     hist, elig, sel, pool, hit = (col(k, bool) for k in ("historical_ro", "eligible", "selected", "pool", "facet"))
     prior = col("prior_rank", float)
     base, post = 1 / col("base_rank", float), 1 / col("post_rank", float)
+    delta = post - base
     regimes = {r: reg == r for r in HistoricalRegimeEvaluator.REGIME_ORDER}
     novel = regimes["cross_relation"] | regimes["new_tail"] | regimes["unseen_pair"]
     if not np.all(np.logical_or.reduce(list(regimes.values()))):
@@ -187,9 +218,9 @@ def _summarize(rows):
     groups = dict(regimes, novel=novel, unseen_seen=regimes["unseen_pair"] & seen,
                   unseen_cold=regimes["unseen_pair"] & ~seen, micro=np.ones(len(rows), bool))
     summary, paired = [], []
-    print("Counts | Hist=(r,o) in window, Elig=finite logit, Sel=Range kept, F=explicit facet (any channel)")
-    print("Pool = merged IDs before compression. Conditional rates use ID overlap. Prior ranks exclude residuals and base.")
-    print("Group                      n   Hist   Elig    Sel   Pool      F  Sel&F  Sel-F  F-Sel   Sel|Elig     F|Sel     F|Pool      F/n   priorMed|F   prior1|F")
+    lines.append("Counts | Hist=(r,o) in window, Elig=finite logit, Sel=Range kept, F=explicit facet (any channel)")
+    lines.append("Pool = merged IDs before compression. Conditional rates use ID overlap. Prior ranks exclude residuals and base.")
+    lines.append("Group                      n   Hist   Elig    Sel   Pool      F  Sel&F  Sel-F  F-Sel   Sel|Elig     F|Sel     F|Pool      F/n   priorMed|F   prior1|F")
     for name, m in groups.items():
         counts = [int((m & flag).sum()) for flag in (hist, elig, sel, pool, hit, sel & hit, sel & ~hit, hit & ~sel)]
         rates = [_mean(sel[m & elig]), _mean(hit[m & sel]), _mean(hit[m & pool]), _mean(hit[m]),
@@ -198,7 +229,7 @@ def _summarize(rows):
             ("hist", "eligible", "selected", "pool", "facet", "both", "selected_only", "facet_only",
              "sel_given_eligible", "facet_given_sel", "facet_given_pool", "cand_recall",
              "prior_median_hit", "prior_top1_hit"), counts + rates))))
-        print(f"{name:20} {m.sum():7}" + "".join(f"{v:7}" for v in counts)
+        lines.append(f"{name:20} {m.sum():7}" + "".join(f"{v:7}" for v in counts)
               + "".join(f"{_fmt(v):>11}" for v in rates))
         splits = {"all": m}
         if name != "micro":
@@ -209,40 +240,46 @@ def _summarize(rows):
                           pool_miss=m & ~pool, compressed_out=m & pool & ~hit)
         for subset, mask in splits.items():
             item = dict(group=name, subset=subset, n=int(mask.sum()))
-            for key, rr in (("base", base), ("post", post), ("delta", post-base)):
-                item[key] = _mean(rr[mask])
-                item[key+"_se"] = _se(rr[mask])
+            for key, rr in (("base", base), ("post", post), ("delta", delta)):
+                if key == "post" and subset == "all":
+                    if canonical[name]["count"] != item["n"]:
+                        raise ValueError(f"Retrieval and regime population mismatch for {name}")
+                    item.update(post=canonical[name]["mrr"], post_se=canonical[name]["mrr_se"])
+                else:
+                    item[key] = _mean(rr[mask])
+                    item[key+"_se"] = _se(rr[mask])
             paired.append(item)
     present = [r for r in paired if r["group"] in regimes and r["subset"] == "all" and r["n"]]
     macro = dict(group="macro", subset="nonempty", n=sum(r["n"] for r in present))
-    for k in ("base", "post", "delta"):
+    for k in ("base", "delta"):
         macro[k] = _mean([r[k] for r in present])
         macro[k+"_se"] = np.sqrt(sum(r[k+"_se"]**2 for r in present))/len(present) if present else np.nan
+    macro.update(post=report["macro_mrr"], post_se=report["macro_mrr_se"])
     paired.append(macro)
-    print(f"Filtered MRR ± query SE | paired Δ = Post − Base | macro over {len(present)} nonempty regimes | * n < 50")
+    lines.append(f"Filtered MRR ± query SE | paired Δ = Post − Base | macro over {len(present)} nonempty regimes | * n < 50")
     for r in paired:
         if r["subset"] not in ("all", "nonempty") and (r["group"] not in ("novel", "new_tail", "unseen_pair")
                                                          or r["subset"] not in ("facet_hit", "facet_miss")):
             continue
-        print(f"{r['group']:18} {r['subset']:11} {r['n']:6}{'*' if 0 < r['n'] < 50 else ' '}",
-              " ".join(f"{k} {_fmt(r[k])} ± {_fmt(r[k+'_se'])}" for k in ("base", "post", "delta")))
-    return summary, paired
+        lines.append(f"{r['group']:18} {r['subset']:11} {r['n']:6}{'*' if 0 < r['n'] < 50 else ' '} "
+              + " ".join(f"{k} {_fmt(r[k])} ± {_fmt(r[k+'_se'])}" for k in ("base", "post", "delta")))
+    return dict(coverage=info, stages=summary, paired=paired, queries=rows, text="\n".join(lines))
 
 
-@torch.no_grad()
+def report_retrieval(metrics, folder="retrieval_audit"):
+    """Display and export a completed test pass without invoking the model again."""
+    report = metrics["retrieval_report"]
+    print(report["text"])
+    for name in ("queries", "stages", "paired", "coverage"):
+        _save(folder, name, [report[name]] if name == "coverage" else report[name])
+    return report
+
+
 def audit_retrieval(trainer, test_loader, ent_answers, folder="retrieval_audit"):
-    coverage = _Coverage(test_loader, "test")
-    ev = HistoricalRegimeEvaluator(test_loader.dataset)
-    rows = []
-    with _probe(trainer, False) as comp, _trace(comp) as trace:
-        for batch in tqdm(test_loader, desc="Test retrieval"):
-            _, start = coverage.check(trainer, batch)
-            rows.extend(_snapshot(trainer, batch, trace, ev, start, ent_answers))
-    info = coverage.report(len(rows), len(coverage.seen))
-    summary, paired = _summarize(rows)
-    for name, data in (("queries", rows), ("stages", summary), ("paired", paired), ("coverage", [info])):
-        _save(folder, name, data)
-    return dict(coverage=info, stages=summary, paired=paired, queries=rows)
+    """Standalone entry point. For an existing test pass use report_retrieval(metrics)."""
+    metrics = trainer.test(test_loader, ent_answers=ent_answers, regime_dataset=test_loader.dataset,
+                           retrieval_audit=True)
+    return report_retrieval(metrics, folder)
 
 
 def _vectors(grads, params, q_dim):
