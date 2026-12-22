@@ -148,7 +148,14 @@ class RangeTests(unittest.TestCase):
                 src=src)
             with torch.no_grad():
                 lag = comp.lag_emb.weight
-                prototypes = torch.stack(((ent[4] + 0.75 * ent[5]) / 1.75, ent[7], ent[6]))
+                # Independent event-by-event reference, before pooling by (r,o).
+                wt, ws = comp.kernel_potential[0].weight[:, 40:].split(8, dim=1)
+                def event(s, t):
+                    return ent[s] + ws.T @ ((ws @ ent[s]) * (wt @ lag[t]).tanh())
+                prototypes = torch.stack((
+                    (0.25 * event(4, 1) + 0.75 * event(5, 0) + 0.75 * event(4, 0)) / 1.75,
+                    event(7, 0), event(6, 1),
+                ))
                 means = torch.stack(((0.25 * lag[1] + 1.5 * lag[0]) / 1.75, lag[0], lag[1]))
                 key_input = torch.cat((ent[[1, 2, 1]],
                                        means + comp.scale_emb.weight[3], prototypes), dim=1)
@@ -167,11 +174,134 @@ class RangeTests(unittest.TestCase):
             grad_ent, grad_w = torch.autograd.grad(loss, (ent, weights))
             self.assertTrue(torch.isfinite(grad_ent).all() and torch.isfinite(grad_w).all())
             self.assertGreater(grad_ent[4].norm().item(), 0)
-            torch.testing.assert_close(grad_ent[5], 0.75 * grad_ent[4])
+            self.assertGreater(grad_ent[5].norm().item(), 0)
+            # The subject Jacobian now depends on the lag of each event.
+            self.assertFalse(torch.allclose(grad_ent[5], 0.75 * grad_ent[4]))
             self.assertEqual(grad_ent[6].norm().item(), 0)
             self.assertEqual(grad_w[1].item(), 0)
             # Same lag expectation derivative; distinct gradients require subject content.
             self.assertNotEqual(grad_w[2].item(), grad_w[3].item())
+
+    def test_same_persistence_incidence_order_duplicates_and_observation_mask(self):
+        ns = notebook_model()
+        with torch.random.fork_rng():
+            torch.manual_seed(17)
+            comp = ns['InductiveRepresentationComposer'](2, 8, max_history_len=4).double()
+            rel = torch.randn(2, 8, dtype=torch.double)
+            # Same ids are non-contiguous. The last row is Cross and overlaps id 2.
+            group = dict(n_s=4, rd_inv=torch.tensor([2, 0, 2, 2, 2]),
+                         u_row=torch.tensor([0, 1, 0]), local_lags=torch.tensor([1, 0, 1, 2, 0]))
+            qr = torch.tensor([1, 0])
+            ids, h = comp._same_persistence(group, qr, rel, 3)
+            self.assertEqual(ids.tolist(), [0, 2])
+            table = comp.lag_emb.weight
+            x = rel.new_tensor([[1, 0, 0, 0], [0, 1, 1, 0]])
+            obs = rel.new_tensor([1, 1, 1, 0])
+            layer = comp.kernel_potential[0]
+            expected = torch.nn.functional.gelu(
+                rel[1] @ layer.weight[:, :8].T + layer.bias
+                + (obs @ table) @ layer.weight[:, 8:16].T
+                + (x @ table) @ layer.weight[:, 40:48].T
+            )
+            torch.testing.assert_close(h, expected)
+            _, longer = comp._same_persistence(group, qr, rel, 4)
+            self.assertFalse(torch.allclose(h, longer))
+            grad, = torch.autograd.grad(h.sum(), table)
+            torch.testing.assert_close(grad[3], torch.zeros_like(grad[3]))
+            self.assertTrue((grad[:3].norm(dim=1) > 0).all())
+
+    def test_same_state_drives_facet_and_gate_including_singleton(self):
+        ns = notebook_model()
+        with torch.random.fork_rng():
+            torch.manual_seed(17)
+            comp = ns['InductiveRepresentationComposer'](
+                2, 8, use_peer_bridge=False, use_cross_channel=False, use_range_basis=False,
+                uncompressed_facets=True, dropout=0.,
+            ).double().eval()
+            ent = ns['spherical_project'](torch.randn(6, 8, dtype=torch.double))
+            rel = ent[:2]
+            hist = [SimpleNamespace(edge_index=torch.tensor([[0, 3], [o, 4]]),
+                                    edge_attr=torch.zeros(2, dtype=torch.long)) for o in (1, 2)]
+            log_k = ent.new_tensor([[0.25, 0.75], [0.5, 0.5]]).log()
+            pairs = torch.tensor([[0, 0], [3, 0], [5, 0]])
+            native = comp._same_persistence
+            states, gates = [], []
+            def capture(*args):
+                ids, h = native(*args)
+                states.append(h)
+                return ids, h
+            hook = comp.scale_gate.register_forward_pre_hook(lambda mod, args: gates.append(args[0]))
+            try:
+                with patch.object(comp, '_same_persistence', new=capture):
+                    _, _, bundle, _ = comp(ent, rel, rel, log_k, hist, hist, pairs)
+            finally:
+                hook.remove()
+            h, = states
+            gate_in, = gates
+            self.assertEqual(h.shape, (3, 8))
+            self.assertEqual(sorted(bundle['active_pairs'].tolist()), [0, 1])
+            two = bundle['active_pairs'].tolist().index(0)
+            single = bundle['active_pairs'].tolist().index(1)
+            order = bundle['facet_ent_id'][two].argsort()
+            p = bundle['facet_log_alpha'][two, order].exp() / bundle['tier_weights'][two, 1]
+            lag = comp.lag_emb.weight
+            lag_mean = 0.25 * lag[1] + 0.75 * lag[0]
+            torch.testing.assert_close(gate_in[0, 32:40],
+                                       0.25 * ent[1] + 0.75 * ent[2] + lag_mean + p @ h[:2])
+            torch.testing.assert_close(gate_in[1, 32:40], ent[4] + lag_mean + h[2])
+            # Gate cancels out of the conditional score. The singleton must
+            # still send a gradient to its state via the gate itself.
+            log_odds = bundle['facet_log_alpha'][two, 0] - bundle['facet_log_alpha'][two, 1]
+            facet_grad, = torch.autograd.grad(log_odds, h, retain_graph=True)
+            # tier_weights is a detached diagnostic. With only Base and Same
+            # active the singleton log mixture weight is exactly log P(Same).
+            gate_grad, = torch.autograd.grad(bundle['facet_log_alpha'][single, 0], h)
+            self.assertTrue((facet_grad[:2].norm(dim=1) > 0).all())
+            self.assertGreater(gate_grad[2].norm().item(), 0)
+            torch.testing.assert_close(gate_grad[:2], torch.zeros_like(gate_grad[:2]))
+
+    def test_role_context_distinguishes_joint_assignments_with_equal_marginals(self):
+        ns = notebook_model()
+        with torch.random.fork_rng():
+            torch.manual_seed(17)
+            comp = ns['InductiveRepresentationComposer'](2, 8).double()
+            ent = torch.randn(5, 8, dtype=torch.double, requires_grad=True)
+            role = dict(rd_inv=torch.tensor([0, 0, 1, 1, 2]), n_u=3)
+            w = ent.new_tensor([1., 1., 1., 1., 0.], requires_grad=True)
+            src, lag = torch.tensor([0, 1, 1, 0, 3]), torch.tensor([0, 1, 0, 1, 0])
+            mass, proto, mean = comp._role_context(role, w, lag, ent, src)
+            torch.testing.assert_close(mass, w.new_tensor([2., 2., 0.]))
+            torch.testing.assert_close(mean[0], mean[1])
+            self.assertFalse(torch.allclose(proto[0], proto[1]))
+            torch.testing.assert_close(proto[2], torch.zeros_like(proto[2]))
+            torch.testing.assert_close(mean[2], torch.zeros_like(mean[2]))
+            perm = torch.tensor([2, 4, 3, 1, 0])
+            changed = dict(role, rd_inv=role['rd_inv'][perm])
+            _, perm_proto, perm_mean = comp._role_context(changed, 5 * w[perm], lag[perm], ent, src[perm])
+            torch.testing.assert_close(perm_proto, proto)
+            torch.testing.assert_close(perm_mean, mean)
+            grads = torch.autograd.grad(proto[0].sum(), (comp.lag_emb.weight,
+                                        comp.kernel_potential[0].weight, ent, w))
+            self.assertTrue(all(g.isfinite().all() for g in grads))
+            self.assertTrue((grads[0][:2].norm(dim=1) > 0).all())
+            self.assertTrue(all(g.norm() > 0 for g in grads[1][:, 40:].split(8, 1)))
+            self.assertTrue((grads[2][:2].norm(dim=1) > 0).all())
+            self.assertGreater(grads[3][:2].norm().item(), 0)
+
+    def test_range_and_facets_reuse_one_role_context(self):
+        ns = notebook_model()
+        with torch.random.fork_rng():
+            torch.manual_seed(17)
+            comp = ns['InductiveRepresentationComposer'](2, 8).eval()
+            snap = SimpleNamespace(edge_index=torch.tensor([[0, 3, 4], [1, 2, 2]]),
+                                   edge_attr=torch.tensor([0, 0, 0]))
+            ent = torch.eye(5, 8) * math.sqrt(8)
+            with patch.object(comp, '_role_context', wraps=comp._role_context) as build, \
+                 patch.object(comp, '_range_scores', wraps=comp._range_scores) as score, \
+                 patch.object(comp, '_compose_facets', wraps=comp._compose_facets) as compose:
+                comp(ent, ent[:2], ent[:2], torch.zeros(2, 1), [snap], [snap], torch.tensor([[0, 0]]))
+            build.assert_called_once()
+            self.assertIs(score.call_args.kwargs['role_context'], compose.call_args.kwargs['role_context'])
 
     @torch.no_grad()
     def test_binary_incidence_ignores_role_multiplicity(self):
@@ -188,7 +318,7 @@ class RangeTests(unittest.TestCase):
             self.assertEqual(distinct.tolist(), [2, 2, 1])
 
     @torch.no_grad()
-    def test_facet_logits_add_log_weight_within_channel(self):
+    def test_equal_same_potentials_ignore_kernel_mass_in_logits(self):
         ns = notebook_model()
         with torch.random.fork_rng():
             torch.manual_seed(17)
@@ -204,9 +334,9 @@ class RangeTests(unittest.TestCase):
             log_kernel = torch.tensor([[0.1, 0.9], [0.5, 0.5]]).log()
             _, _, bundle, _ = comp(ent, rel, rel, log_kernel, history, history, torch.tensor([[0, 0]]))
             self.assertEqual(sorted(bundle['facet_ent_id'][0].tolist()), [1, 2])
-            # Equal potentials preserve the 1:9 ratio of the two historical weights.
+            # Equal neural scores give equal probabilities despite the 1:9 mass ratio.
             probs = bundle['facet_log_alpha'][0].exp()
-            expected = log_kernel[0, bundle['facet_ent_id'][0] - 1].exp()
+            expected = torch.full_like(probs, 0.5)
             torch.testing.assert_close(probs, bundle['tier_weights'][0, 1] * expected)
 
     @torch.no_grad()
@@ -419,7 +549,12 @@ class RangeTests(unittest.TestCase):
             finally:
                 hook.remove()
             self.assertEqual(len(captured_in), 1)
-            expected_proto = 0.25 * ent[3] + 0.75 * ent[0]
+            wt, ws = comp.kernel_potential[0].weight[:, 40:].split(8, dim=1)
+            lag = comp.lag_emb.weight
+            expected_proto = 0.25 * ent[3] + 0.75 * ent[0] + ws.T @ (
+                0.25 * (ws @ ent[3]) * (wt @ lag[1]).tanh()
+                + 0.75 * (ws @ ent[0]) * (wt @ lag[0]).tanh()
+            )
             torch.testing.assert_close(captured_in[0][0, 6 * 8:7 * 8], expected_proto)
 
     @torch.no_grad()
@@ -476,6 +611,23 @@ class RangeTests(unittest.TestCase):
                     torch.testing.assert_close(new.optimizer.state[dst][key], old.optimizer.state[src][key])
             new_head(torch.randn(2, 8)).square().sum().backward()
             new.optimizer.step()
+
+    def test_model_rejects_misaligned_or_noncausal_persistence_history(self):
+        ns = notebook_model()
+        with torch.random.fork_rng():
+            model = ns['Model'].from_config(
+                ns['model_config'], dict(max_global_len=3, history_len=2, num_times=4), 9, 4,
+            ).eval()
+            q = torch.tensor([[0, 0, 1, 3]])
+            for local, glob, reason in (
+                ([1, 3], [0, 1, 2], 'strictly earlier'),
+                ([1, 2], [0, 1, 4], 'strictly earlier'),
+                ([1, 2], [0, 2, 1], 'strictly increasing'),
+                ([1, 2], [0, 1], 'one strictly increasing timestamp'),
+            ):
+                with self.subTest(local=local, glob=glob), self.assertRaisesRegex(ValueError, reason):
+                    model([None] * 2, q, history_times=local, target_time=3,
+                          global_history=[None] * 3, global_history_times=glob)
 
     def test_notebook_training_and_target_independence(self):
         ns = notebook_model()
