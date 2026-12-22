@@ -186,7 +186,19 @@ def _filtered(scores, p, o, filters, strict):
                       for i in range(0, len(p), 512)])
 
 
-def _snapshot(q, aux, trace, answers, strict):
+_HISTORY_GROUPS = ("in_L", "K_only", "outside_K")
+
+
+def _subject_history(subjects, local, horizon):
+    """Use both endpoints of observed edges, including when inverse edges are disabled."""
+    def endpoints(graphs):
+        return {entity for graph in graphs for entity in graph.edge_index.flatten().tolist()}
+
+    recent, window = endpoints(local), endpoints(horizon)
+    return ["in_L" if s in recent else "K_only" if s in window else "outside_K" for s in subjects]
+
+
+def _snapshot(q, aux, trace, answers, strict, local, horizon):
     p, o = aux["q_to_pair"], q[:, 2]
     base = aux["comp_pair_ent_score"]
     features = _range(trace, aux, p, o)
@@ -200,9 +212,10 @@ def _snapshot(q, aux, trace, answers, strict):
     br = _filtered(base, p, o, filters, strict)
     features.update(prior_rank=prior, base_rank=br)
     columns = {name: value.tolist() for name, value in features.items()}
+    history = _subject_history(q[:, 0].tolist(), local, horizon)
     for i, (s, r, obj, t) in enumerate(q.tolist()):
         item = {name: values[i] for name, values in columns.items()}
-        yield dict(item, s=s, r=r, o=obj, t=t, facet=bool(np.isfinite(item["prior_rank"])))
+        yield dict(item, s=s, r=r, o=obj, t=t, subject_history=history[i], facet=bool(np.isfinite(item["prior_rank"])))
 
 
 @contextmanager
@@ -214,7 +227,11 @@ def capture_retrieval(trainer, answers, strict):
             trace.clear()
             _, rel, q = trainer._forward_batch(batch, return_pair_only=True)
             aux = trainer._last_auxiliary
-            observations.extend(_snapshot(q, aux, trace, answers, strict))
+            # SnapshotCoverage has validated these histories before the forward.
+            local = batch[0][0][-trainer.model.L:]
+            horizon = batch[6][0] if len(batch) == 8 else None
+            horizon = (local if horizon is None else horizon)[-trainer.model.max_global_len:]
+            observations.extend(_snapshot(q, aux, trace, answers, strict, local, horizon))
             trace.clear()
             return aux["pair_ent_score"][aux["q_to_pair"]], rel, q
 
@@ -235,6 +252,42 @@ def _se(x):
 
 def _fmt(x):
     return f"{x:.6f}" if np.isfinite(x) else "N/A"
+
+
+def _base_by_history(history, groups, base_ranks, post_rr, lines):
+    """Partition native ranks by subject history, retaining duplicates and empty strata."""
+    if not np.isin(history, _HISTORY_GROUPS).all():
+        raise ValueError("Unknown subject history group")
+    base_rr = 1 / base_ranks
+    values = dict(base=base_rr, post=post_rr, delta=post_rr - base_rr,
+                  base_h1=base_ranks <= 1, base_h3=base_ranks <= 3, base_h10=base_ranks <= 10)
+    rows = []
+    lines.append("Subject history | filtered MRR ± query SE | Base Hits@1/3/10 | * n < 50")
+    for label in _HISTORY_GROUPS:
+        selected = history == label
+        nonempty = []
+        for group, mask in groups.items():
+            subset = selected & mask
+            n = int(subset.sum())
+            row = dict(subject_history=label, group=group, n=n, small_n=0 < n < 50)
+            for key, series in values.items():
+                sample = series[subset]
+                row[key], row[key + "_se"] = _mean(sample), _se(sample)
+            rows.append(row)
+            if n and group in HistoricalRegimeEvaluator.REGIME_ORDER:
+                nonempty.append(row)
+        n = int(selected.sum())
+        macro = dict(subject_history=label, group="macro", n=n, small_n=0 < n < 50)
+        for key in values:
+            macro[key] = _mean([row[key] for row in nonempty])
+            macro[key + "_se"] = (np.sqrt(sum(row[key + "_se"] ** 2 for row in nonempty))
+                                  / len(nonempty) if nonempty else np.nan)
+        rows.append(macro)
+    for row in rows:
+        lines.append(f"{row['subject_history']:10} {row['group']:18} {row['n']:6}{'*' if row['small_n'] else ' '} "
+                     + " ".join(f"{key} {_fmt(row[key])} ± {_fmt(row[key+'_se'])}" for key in ("base", "post", "delta"))
+                     + " H " + "/".join(_fmt(row[k]) for k in ("base_h1", "base_h3", "base_h10")))
+    return rows
 
 
 def summarize_retrieval(observations, report, raw_num_rels):
@@ -266,7 +319,8 @@ def summarize_retrieval(observations, report, raw_num_rels):
     reg, seen = col("regime", str), col("subject_seen", bool)
     hist, elig, sel, pool, hit = (col(k, bool) for k in ("historical_ro", "eligible", "selected", "pool", "facet"))
     prior = col("prior_rank", float)
-    base, post = 1 / col("base_rank", float), 1 / col("post_rank", float)
+    base_ranks = col("base_rank", float)
+    base, post = 1 / base_ranks, 1 / col("post_rank", float)
     delta = post - base
     regimes = {r: reg == r for r in HistoricalRegimeEvaluator.REGIME_ORDER}
     novel = regimes["cross_relation"] | regimes["new_tail"] | regimes["unseen_pair"]
@@ -381,7 +435,8 @@ def summarize_retrieval(observations, report, raw_num_rels):
                 kappa = "/".join(_fmt(item[k]) for k in _KAPPA)
                 lines.append(f"{name:12} {label:10} n={item['n']}{'*' if item['small_n'] else ''} "
                              f"gate B/S/C/P/R={alpha} kappa={kappa}")
-    return dict(coverage=info, stages=summary, paired=paired, queries=rows, range_metrics=range_table,
+    by_history = _base_by_history(col("subject_history", str), groups, base_ranks, post, lines)
+    return dict(coverage=info, base_by_history=by_history, stages=summary, paired=paired, queries=rows, range_metrics=range_table,
                 by_relation=relations, facet_context=contexts, text="\n".join(lines))
 
 
@@ -389,7 +444,7 @@ def report_retrieval(metrics, folder="retrieval_audit"):
     """Display and export a completed test pass without invoking the model again."""
     report = metrics["retrieval_report"]
     print(report["text"])
-    for name in ("queries", "stages", "paired", "coverage", "range_metrics", "by_relation", "facet_context"):
+    for name in ("queries", "stages", "paired", "coverage", "range_metrics", "by_relation", "facet_context", "base_by_history"):
         _save(folder, name, [report[name]] if name == "coverage" else report[name])
     return report
 

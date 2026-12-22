@@ -13,7 +13,7 @@ from unittest.mock import patch
 import torch
 
 from diagnose_retrieval import (
-    _gate_context, _gradient_batch, _range, audit_gradients, report_retrieval, summarize_retrieval,
+    _gate_context, _gradient_batch, _range, _subject_history, audit_gradients, report_retrieval, summarize_retrieval,
 )
 from dataset import TKGDataset
 from evaluation import HistoricalRegimeEvaluator, build_filter_answers_from_quads
@@ -392,6 +392,68 @@ class SnapshotReuseTests(unittest.TestCase):
         for name in ('standalone_base_nll', 'base_nll', 'base_resp_nll', 'base_utilization'):
             self.assertTrue(torch.isnan(parts[name]))
 
+    def test_p91_shared_table_for_range_facets_and_both_decoders(self):
+        ns = notebook_model()
+        ds = TKGDataset(**self.cfg)
+        batch = ds.collate_fn([ds[1]])
+        logger = SimpleNamespace(get_log_dir=lambda: self.root, log=lambda *args: None)
+        with torch.random.fork_rng():
+            torch.manual_seed(17)
+            cfg = ns['model_config']
+            model = ns['Model'].from_config(cfg, self.cfg, ds.num_nodes, ds.num_rels).double().train()
+            trainer = Trainer(model, logger, cfg, dict(ns['train_config'], device='cpu'), self.cfg)
+            comp = model.inductive_composer
+            for sparse in (False, True):
+                decoder = 'forward_facets_sparse_targets' if sparse else 'forward_facets'
+                with (patch.object(comp, '_evolve_horizon_entities', wraps=comp._evolve_horizon_entities) as evolve,
+                      patch.object(comp, '_range_scores', wraps=comp._range_scores) as retrieve,
+                      patch.object(comp, '_compose_facets', wraps=comp._compose_facets) as compose,
+                      patch.object(model.ent_decoder, decoder, wraps=getattr(model.ent_decoder, decoder)) as decode,
+                      patch.object(model.rel_decoder, 'forward', wraps=model.rel_decoder.forward) as relation):
+                    trainer._forward_batch(batch, return_pair_only=True, sparse_loss_targets=sparse)
+                evolve.assert_called_once()
+                initial = evolve.call_args.args[0]
+                table = decode.call_args.args[2]
+                self.assertIs(table, retrieve.call_args.args[5])
+                self.assertIs(table, compose.call_args.args[6])
+                self.assertIs(table, relation.call_args.args[0])
+                self.assertNotIn('entity_state', trainer._last_auxiliary)
+                active = evolve.call_args.args[2].unique()
+                inactive = ~torch.isin(torch.arange(len(table)), active)
+                self.assertTrue(inactive.any())
+                torch.testing.assert_close(table[inactive], initial[inactive], rtol=0, atol=0)
+                self.assertFalse(torch.allclose(initial[active], table[active]))
+                torch.testing.assert_close(table.norm(dim=1), initial.norm(dim=1))
+                bundle = decode.call_args.kwargs['facet_bundle']
+                if not sparse:
+                    ids = bundle['facet_ent_id']
+                    valid = bundle['facet_valid'] & (ids >= 0)
+                    self.assertTrue(valid.any())
+                    torch.testing.assert_close(bundle['facet_dir'][valid], table[ids[valid]])
+                eta = bundle['precomputed_eta_comp']
+                base = trainer._last_auxiliary['comp_pair_ent_score']
+                torch.testing.assert_close(base, eta @ table.T / math.sqrt(table.size(1)))
+                # Isolate the candidate-side gradient by fixing the query.
+                grad, = torch.autograd.grad((eta.detach() @ table.T).sum(), comp.horizon_ent_proj[0].weight)
+                self.assertTrue(torch.isfinite(grad).all())
+                self.assertGreater(grad.norm().item(), 0.)
+
+    def test_p91_empty_history_returns_original_table(self):
+        ns = notebook_model()
+        comp = ns['InductiveRepresentationComposer'](num_rels=2, dim=8).eval()
+        ent = ns['spherical_project'](torch.randn(4, 8))
+        rel = ent[:2]
+        for pairs in (torch.tensor([[0, 1]]), torch.empty(0, 2, dtype=torch.long)):
+            _, _, _, diag = comp(ent, rel, rel, torch.empty(2, 0), [], pairs)
+            self.assertIs(diag['entity_state'], ent)
+
+    def test_p91_history_uses_both_endpoints_and_preserves_duplicates(self):
+        recent = SimpleNamespace(edge_index=torch.tensor([[0], [1]]))
+        older = SimpleNamespace(edge_index=torch.tensor([[1], [2]]))
+        self.assertEqual(_subject_history([0, 1, 2, 3, 2], [recent], [older, recent]),
+                         ['in_L', 'in_L', 'K_only', 'outside_K', 'K_only'])
+        self.assertEqual(_subject_history([0], [], []), ['outside_K'])
+
     def test_p71_base_loss_and_gradients_agree_across_decoder_paths(self):
         ns = notebook_model()
         ds = TKGDataset(**self.cfg)
@@ -461,7 +523,7 @@ class SnapshotReuseTests(unittest.TestCase):
                 self.assertEqual(forward.call_count, 2)
                 self.assertEqual(rank.call_count, 2)
             self.assertTrue((Path(self.root) / 'queries.csv').is_file())
-            for key in ('range_metrics', 'by_relation', 'facet_context'):
+            for key in ('range_metrics', 'by_relation', 'facet_context', 'base_by_history'):
                 self.assertTrue((Path(self.root) / (key + '.csv')).is_file())
             eligible = [r for r in audit['queries'] if r['eligible']]
             self.assertTrue(eligible)
@@ -487,6 +549,34 @@ class SnapshotReuseTests(unittest.TestCase):
             self.assertIn('Full Test Split', audit['text'])
             self.assertEqual([r['base_rank'] for r in audit['queries']], base_ranks)
             self.assertEqual([r['post_rank'] for r in audit['queries']], [r['rank'] for r in report['records']])
+            entries = audit['base_by_history']
+            micro_history = [x for x in entries if x['group'] == 'micro']
+            self.assertEqual(sum(x['n'] for x in micro_history), len(base_ranks))
+            self.assertEqual(len(micro_history), 3)
+            for row in micro_history:
+                group = [q for q in audit['queries'] if q['subject_history'] == row['subject_history']]
+                self.assertEqual(len(group), row['n'])
+                self.assertEqual(row['small_n'], 0 < len(group) < 50)
+                strata = [x for x in entries if x['subject_history'] == row['subject_history']]
+                parts = [x for x in strata if x['group'] in HistoricalRegimeEvaluator.REGIME_ORDER and x['n']]
+                macro = next(x for x in strata if x['group'] == 'macro')
+                self.assertEqual(sum(x['n'] for x in parts), row['n'])
+                if parts:
+                    self.assertAlmostEqual(macro['base'], sum(x['base'] for x in parts) / len(parts))
+                else:
+                    self.assertTrue(math.isnan(macro['base']))
+                if not group:
+                    self.assertTrue(math.isnan(row['base']))
+                    continue
+                rr = torch.tensor([1 / q['base_rank'] for q in group], dtype=torch.double)
+                self.assertAlmostEqual(row['base'], rr.mean().item())
+                if len(group) > 1:
+                    self.assertAlmostEqual(row['base_se'], rr.std().item() / math.sqrt(len(group)))
+                else:
+                    self.assertTrue(math.isnan(row['base_se']))
+                for k in (1, 3, 10):
+                    self.assertEqual(row[f'base_h{k}'], sum(q['base_rank'] <= k for q in group) / len(group))
+                self.assertAlmostEqual(row['delta'], row['post'] - row['base'])
             self.assertEqual(audit['paired'][-1]['post'], report['macro_mrr'])
             micro = next(r for r in audit['paired'] if r['group'] == 'micro')
             self.assertEqual(micro['post'], metrics['entity']['filter']['mrr'])
@@ -506,6 +596,7 @@ class SnapshotReuseTests(unittest.TestCase):
             self.assertIn('Partial Test Evaluation', empty['text'])
             self.assertEqual(empty['coverage']['batches_skipped'], 2)
             self.assertTrue(all(math.isnan(item['post']) for item in empty['paired']))
+            self.assertTrue(all(not item['n'] and math.isnan(item['base']) for item in empty['base_by_history']))
             self.assertTrue(all(math.isnan(item['range_mrr']) for item in empty['range_metrics']))
 
     def test_cached_forward_loss_and_gradients_match_rebuilt_targets(self):
@@ -1431,7 +1522,7 @@ class RangeTests(unittest.TestCase):
             expected = scores.logits[loc].reshape_as(ids).softmax(1)
             torch.testing.assert_close(bundle['facet_log_alpha'].exp(),
                                        expected * bundle['tier_weights'][:, 4:5])
-            log_post, _ = decoder.forward_facets(sub, relation, ent, bundle)
+            log_post, _ = decoder.forward_facets(sub, relation, diag['entity_state'], bundle)
             loss = -log_post[rows[0], ids[0, 0]]
             g, weight_grad, head_grad = torch.autograd.grad(
                 loss, (scores.logits, comp.kernel_potential[0].weight, comp.kernel_potential[-1].weight),
@@ -1465,13 +1556,15 @@ class RangeTests(unittest.TestCase):
             )
             pairs = torch.tensor([[0, 0]])
             rel = torch.ones(2, 8)
-            # Equal features must give equal probabilities despite unequal walk weights.
+            # Disable dropout for identical peer features despite unequal walk counts.
+            comp.eval()
             _, _, tied, _ = comp(torch.ones(6, 8), rel, rel, torch.zeros(2, 1), [snap],
                                  pairs, decoder.encode_pair_representations)
             ids = tied['facet_ent_id'][0].tolist()
             probs = tied['facet_log_alpha'][0].exp()
             torch.testing.assert_close(probs[ids.index(4)], probs[ids.index(5)])
 
+            comp.train()
             ent = torch.eye(6, 8) * math.sqrt(8)
             calls = []
             hook = comp.kernel_potential.register_forward_hook(
@@ -1479,7 +1572,7 @@ class RangeTests(unittest.TestCase):
             gates = []
             gate_hook = comp.scale_gate.register_forward_pre_hook(lambda module, args: gates.append(args[0]))
             try:
-                sub, relation, bundle, _ = comp(ent, rel, rel, torch.zeros(2, 1), [snap], pairs,
+                sub, relation, bundle, diag = comp(ent, rel, rel, torch.zeros(2, 1), [snap], pairs,
                                                 decoder.encode_pair_representations)
             finally:
                 hook.remove()
@@ -1493,7 +1586,7 @@ class RangeTests(unittest.TestCase):
             torch.testing.assert_close(actual, bundle['tier_weights'][0, 3] * peer.softmax(0))
             peer_context = peer.softmax(0) @ ent[[4, 5]] + comp.lag_emb.weight[0] + comp.scale_emb.weight[2]
             torch.testing.assert_close(gates[0][0, -16:-8], peer_context)
-            log_post, _ = decoder.forward_facets(sub, relation, ent, bundle)
+            log_post, _ = decoder.forward_facets(sub, relation, diag['entity_state'], bundle)
             grad, = torch.autograd.grad(-log_post[0, 4], comp.kernel_potential[-1].weight)
             self.assertTrue(grad.isfinite().all())
             self.assertGreater(grad[2].norm().item(), 0)
@@ -1521,15 +1614,17 @@ class RangeTests(unittest.TestCase):
                 lambda mod, inputs: captured_in.append(inputs[0].detach())
             )
             try:
-                comp(ent, rel, rel, log_kernel, hist, torch.tensor([[0, 0]]))
+                _, _, _, diag = comp(ent, rel, rel, log_kernel, hist, torch.tensor([[0, 0]]))
             finally:
                 hook.remove()
             self.assertEqual(len(captured_in), 1)
             wt, ws = comp.kernel_potential[0].weight[:, 40:].split(8, dim=1)
             lag = comp.lag_emb.weight
-            expected_proto = 0.25 * ent[3] + 0.75 * ent[0] + ws.T @ (
-                0.25 * (ws @ ent[3]) * (wt @ lag[1]).tanh()
-                + 0.75 * (ws @ ent[0]) * (wt @ lag[0]).tanh()
+            evolved = diag['entity_state']
+            self.assertFalse(torch.allclose(evolved[[0, 3]], ent[[0, 3]]))
+            expected_proto = 0.25 * evolved[3] + 0.75 * evolved[0] + ws.T @ (
+                0.25 * (ws @ evolved[3]) * (wt @ lag[1]).tanh()
+                + 0.75 * (ws @ evolved[0]) * (wt @ lag[0]).tanh()
             )
             torch.testing.assert_close(captured_in[0][0, 6 * 8:7 * 8], expected_proto)
 
@@ -1768,11 +1863,12 @@ class RangeTests(unittest.TestCase):
             self.assertIsNone(pot_head_grad)
 
             # 3. Verify full-sphere Base + Facet mixture decoding consistency (dense == sparse, sum_o P == 1)
-            dense_post, _ = decoder.forward_facets(q_sub, q_rel, ent, bundle)
+            evolved = diag['entity_state']
+            dense_post, _ = decoder.forward_facets(q_sub, q_rel, evolved, bundle)
             p_ans = torch.tensor([0, 0, 0, 1, 1])
             o_ans = torch.tensor([1, 2, 3, 2, 4])
             sparse_post, _, _ = decoder.forward_facets_sparse_targets(
-                q_sub, q_rel, ent, p_ans, o_ans, facet_bundle=bundle
+                q_sub, q_rel, evolved, p_ans, o_ans, facet_bundle=bundle
             )
             torch.testing.assert_close(sparse_post, dense_post[p_ans, o_ans])
             torch.testing.assert_close(dense_post.exp().sum(dim=-1), ent.new_ones(2))
