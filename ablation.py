@@ -148,9 +148,9 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
         display_name="RELATE (Full V8)",
         contribution_group="Reference",
         research_hypothesis=(
-            "Unified spherical Riemannian evolution, causal innovation-driven Dirichlet soft-count lag kernels, "
-            "pair-sojourn regime gating, channel-conditional conjugate tail compression, and complementary "
-            "leave-in-window-repeat-out base supervision jointly improve extraction and induction."
+            "Unified spherical Riemannian evolution, neural semantic evidence Dirichlet lag kernels, "
+            "pair-sojourn regime gating, channel-conditional conjugate tail compression, and zero-hyperparameter "
+            "population-consistent predictive + pre-cut Range NLL jointly improve extraction and induction."
         ),
         target_regimes=("all", "repeat_in_window", "cross_relation", "new_tail", "unseen_pair"),
         manipulation_check_metric="max_candidate_norm_sd_err",
@@ -584,43 +584,46 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
             model_overrides={"inductive_kwargs": {"use_channel_stratified_truncation": False}},
         ),
         AblationSpec(
-            variant_id="D3_no_anti_starvation_base_loss",
-            display_name="w/o Auxiliary Full-Graph Base Supervision (gamma = 0)",
+            variant_id="D3_pure_post_loss",
+            display_name="Option A: Pure Unified Predictive NLL (w/o Pre-Cut Range Loss)",
             contribution_group="C4: Conjugate vMF & Loss",
             research_hypothesis=(
-                "Auxiliary full-population supervision gamma * L_base mitigates gradient starvation of base expert "
-                "P_0 when historical facets dominate posterior responsibility (U_0 << 1)."
+                "Isolates population-consistent pre-cut Range retrieval supervision (1/N_t sum_{i in I_t} l_range,i) "
+                "against pure end-to-end mixture NLL L_post^full across the discrete top-k selection boundary."
             ),
             target_regimes=("new_tail", "unseen_pair", "all"),
-            manipulation_check_metric="base_utilization_u0",
-            primary_evidence_metric="base_mrr",
-            expected_mechanistic_signature="Hypothesized increase in standalone_base_nll and decrease in Base / inductive MRR.",
-            train_overrides={"base_weight": 0.0},
-        ),
-        AblationSpec(
-            variant_id="D3b_non_complementary_base_loss",
-            display_name="Standard Repeat-Overlapping Base Supervision (No Window-Repeat Mask)",
-            contribution_group="C4: Conjugate vMF & Loss",
-            research_hypothesis=(
-                "Conditioning L_base on the complementary domain E \\ (O_{s,r}^{win}(<t) \\ {o_i}) keeps P_0 focused "
-                "on novel non-repeat alternatives instead of duplicating Channel-0 in-window repeat memory."
-            ),
-            target_regimes=("new_tail", "unseen_pair", "all"),
-            manipulation_check_metric="base_mrr",
+            manipulation_check_metric="post_mrr",
             primary_evidence_metric="new_tail_mrr",
-            expected_mechanistic_signature="Trains P_0 without masking causal in-window historical repeats O_{s,r}^{win}(<t) \\ {o_i}.",
-            train_overrides={"complementary_base_loss": False},
+            expected_mechanistic_signature="Trains exclusively on L_post^full (range_weight = 0, base_weight = 0).",
+            train_overrides={"range_weight": 0.0},
         ),
         AblationSpec(
-            variant_id="D3c_half_base_loss",
-            display_name="Half-weight Base supervision",
+            variant_id="D3b_with_aux_base_loss",
+            display_name="Option B: Unified Predictive NLL + Auxiliary Full-Domain Base Loss",
             contribution_group="C4: Conjugate vMF & Loss",
-            research_hypothesis="Test whether halving the Base term changes filtered entity ranking.",
+            research_hypothesis=(
+                "Tests Option B (L_post^full + L_base^full, without Range supervision) against Option C "
+                "(L_post^full + population-consistent Range supervision)."
+            ),
+            target_regimes=("new_tail", "unseen_pair", "all"),
+            manipulation_check_metric="standalone_base_nll",
+            primary_evidence_metric="new_tail_mrr",
+            expected_mechanistic_signature="Adds full-domain Base NLL (base_weight = 1.0) while disabling Range NLL (range_weight = 0.0).",
+            train_overrides={"base_weight": 1.0, "range_weight": 0.0},
+        ),
+        AblationSpec(
+            variant_id="D3c_post_base_and_pop_range",
+            display_name="Option C + Auxiliary Full-Domain Base Supervision (gamma = 1.0)",
+            contribution_group="C4: Conjugate vMF & Loss",
+            research_hypothesis=(
+                "Tests whether adding explicit auxiliary Base supervision on top of Option C helps or hurts "
+                "by double-supervising shared natural parameter eta_0(q) on dominant repeat queries."
+            ),
             target_regimes=("new_tail", "unseen_pair", "all"),
             manipulation_check_metric="standalone_base_nll",
             primary_evidence_metric="post_mrr",
-            expected_mechanistic_signature="At fixed parameters, the direct Base gradient is halved.",
-            train_overrides={"base_weight": 0.5},
+            expected_mechanistic_signature="Combines L_post^full + L_base^full + (1/N_t) sum_{i in I_t} l_range,i.",
+            train_overrides={"base_weight": 1.0, "range_weight": 1.0},
         ),
         AblationSpec(
             variant_id="D4_with_rel_aux_loss",

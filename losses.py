@@ -143,49 +143,23 @@ class TrueAnswerMasker:
         return cls.exclude(scores, rows, candidates)
 
 
-def expired_pairs(previous, pairs, q_to_pair, targets, num_rels, num_nodes):
-    """Distinct (pair, object) in the preceding snapshot but absent now, for loss only."""
-    keys = pairs[:, 0] * num_rels + pairs[:, 1]  # sorted by Model._cached_pair_queries
-    src, dst = previous.edge_index.to(device=keys.device, dtype=torch.long)
-    old = src * num_rels + previous.edge_attr.reshape(-1).to(device=keys.device, dtype=torch.long)
-    pos = torch.searchsorted(keys, old)
-    valid = pos < keys.numel()
-    pos, dst, old = pos[valid], dst[valid], old[valid]
-    matched = keys[pos] == old
-    past = torch.unique(pos[matched] * num_nodes + dst[matched])
-    current = q_to_pair * num_nodes + targets
-    expired = past[~torch.isin(past, current)]
-    return expired // num_nodes, expired % num_nodes
-
-
 class TKGLossComposer(nn.Module):
-    """Pure Predictive NLL Objective (Zero Auxiliary Temporal KL Losses):
-        `L_RELATE(theta) = L_post + L_base + L_range`
-    D4 additionally enables ConvTransR and adds 0.2 * L_rel.
-    P7 adds the P5 mean over eligible Range rows in the current snapshot.
-    P7.1 supervises Base on every row with a fixed 1/N denominator.
-
-    B2.1 replaces the filtered Post term only on training rows with expired
-    competitors. Evaluation always uses the original filtered Post NLL.
-
-    Components & Exact Gradient Scope:
-    - `L_post` : Filtered mixture NLL `-log P_post(o_i | q_i, E_i) = -log P_post(o_i | q_i) + log P_post(E_i | q_i)`
-                 evaluated via global conditioning over `E_i = E \\ (True_t(q_i) \\ {o_i})` (using strictly
-                 same-snapshot answers `True_t(q_i)`, zero future/val/test leakage). Because `GlobalRelationDynamics`
-                 (`K_r(tau | t)`, `pi_r(t)`), `EvolutionModule`, and `InductiveRepresentationComposer` are 100%
-                 end-to-end differentiable, `L_post` trains the temporal lag kernels directly from predictive
-                 likelihood without intermediate KL regularizers. Note that when `E_i != E`, `grad_theta L_post`
-                 includes the normalization gradient `grad_theta log P_post(E_i | q_i)`.
-    - `L_base` : B1 keeps historical objects in competition unless they are other true answers
-                 at the current snapshot. Explicit complementary mode retains the P7.1 mask.
-                 Base utilization and base_resp_nll are separate diagnostics.
-    - `L_rel`  : Filtered relation prediction NLL (`ConvTransR`), weighted by `lambda_r` (D4 only, `rel_weight = 0.2`).
+    """Unified Predictive NLL + Population-Consistent Range Objective (Option C):
+        `L_RELATE(theta) = L_post^full + (1 / N_t) * sum_{i in I_t} l_range,i`
+    with zero balancing hyperparameters in the default configuration:
+      - Eliminates B2.1 conditional post replacement (`L_post` is 100% unified between training and evaluation).
+      - Eliminates default auxiliary Base supervision (`base_weight = 0.0` by default; `base_nll`,
+        `standalone_base_nll`, `base_resp_nll`, and `base_utilization` remain detached diagnostics).
+      - Normalizes pre-cut Range retrieval supervision over the full snapshot query population `N_t`
+        (`range_weight = 1.0` by default, equivalent to `(M_t / N_t) * mean_{i in I_t} l_range,i`).
+      - Optional `D4` relation ablation enables `ConvTransR` and adds `rel_weight * L_rel` (`0.2`).
     """
 
     def __init__(
         self,
         rel_weight: float = 0.0,
-        base_weight: float = 1.0,
+        base_weight: float = 0.0,
+        range_weight: float = 1.0,
         auxiliary_weights: Optional[dict[str, float]] = None,
         mask_true_answers: bool = True,
         complementary_base_loss: bool = False,
@@ -193,6 +167,7 @@ class TKGLossComposer(nn.Module):
         super().__init__()
         self.rel_weight = max(float(rel_weight), 0.0)
         self.base_weight = max(float(base_weight), 0.0)
+        self.range_weight = max(float(range_weight), 0.0)
         self.mask_true_answers = bool(mask_true_answers)
         self.complementary_base_loss = bool(complementary_base_loss)
 
@@ -208,12 +183,14 @@ class TKGLossComposer(nn.Module):
             else {}
         )
         gamma = float(
-            train_config.get("base_weight", train_config.get("comp_ent_ratio", 1.0))
+            train_config.get("base_weight", train_config.get("comp_ent_ratio", 0.0))
         )
         lambda_r = float(train_config.get("rel_weight", 0.0))
+        range_w = float(train_config.get("range_weight", 1.0))
         return cls(
             rel_weight=lambda_r,
             base_weight=gamma,
+            range_weight=range_w,
             auxiliary_weights=aux_weights,
             mask_true_answers=bool(train_config.get("mask_true_answers", True)),
             complementary_base_loss=bool(train_config.get("complementary_base_loss", False)),
@@ -451,19 +428,6 @@ class TKGLossComposer(nn.Module):
         return per_q_base_nll.mean(), ones_util
 
     @staticmethod
-    def _transition_post(per_row, positive, q_to_pair, expired_pair, expired_logp):
-        """Condition on target plus expired objects. Keep original rows without competitors."""
-        # Group logsumexp with a detached numerical shift, even for tiny probabilities.
-        groups, inverse = expired_pair.unique(sorted=True, return_inverse=True)
-        shift = expired_logp.new_full(groups.shape, -torch.inf).scatter_reduce(
-            0, inverse, expired_logp.detach(), reduce="amax")
-        mass = shift.new_zeros(groups.shape).index_add(0, inverse, (expired_logp - shift[inverse]).exp())
-        log_z = shift + mass.log()
-        rows = torch.where(torch.isin(q_to_pair, groups))[0]
-        conditional = F.softplus(log_z[torch.searchsorted(groups, q_to_pair[rows])] - positive[rows])
-        return per_row.index_copy(0, rows, conditional), rows, conditional
-
-    @staticmethod
     def _range_nll(scores, q_to_pair, targets, novel, *, trace=None):
         """Return the conditional mean Range NLL and the number of eligible rows.
 
@@ -560,28 +524,31 @@ class TKGLossComposer(nn.Module):
             and win_rep.ndim == 2 and win_rep.size(0) > 0 and torch.is_tensor(q_to_pair)
         )
         use_comp_rep = self.complementary_base_loss and has_window_pairs
+        trace = aux.get("loss_trace")
+        need_base_grad = (self.base_weight > 0.0) or (trace is not None)
         per_q_base = None
         if use_sparse_fast or use_pair_fast:
             if torch.is_tensor(comp_pair_scores):
-                lse_p0 = torch.logsumexp(comp_pair_scores, dim=-1)
-                log_p0_tgt = comp_pair_scores[q_to_pair, target_ent] - lse_p0[q_to_pair]
-                if self.mask_true_answers:
-                    mask_p, mask_o = p_ans, o_ans
-                    if use_comp_rep:
-                        mask_p = torch.cat((p_ans, win_rep[:, 0]))
-                        mask_o = torch.cat((o_ans, win_rep[:, 1]))
-                    per_q_base = self._pair_masked_nll(
-                        comp_pair_scores, q_to_pair, target_ent, mask_p, mask_o,
-                        lse_all=lse_p0, assume_unique_mask=not use_comp_rep,
-                    )
-                elif use_comp_rep:
-                    rows, idx = torch.where(q_to_pair[:, None] == win_rep[None, :, 0])
-                    ids = win_rep[idx, 1]
-                    other = ids != target_ent[rows]
-                    masked = TrueAnswerMasker.exclude(comp_pair_scores[q_to_pair], rows[other], ids[other])
-                    per_q_base = F.cross_entropy(masked, target_ent, reduction="none")
-                else:
-                    per_q_base = -log_p0_tgt
+                with torch.set_grad_enabled(torch.is_grad_enabled() and need_base_grad):
+                    lse_p0 = torch.logsumexp(comp_pair_scores, dim=-1)
+                    log_p0_tgt = comp_pair_scores[q_to_pair, target_ent] - lse_p0[q_to_pair]
+                    if self.mask_true_answers:
+                        mask_p, mask_o = p_ans, o_ans
+                        if use_comp_rep:
+                            mask_p = torch.cat((p_ans, win_rep[:, 0]))
+                            mask_o = torch.cat((o_ans, win_rep[:, 1]))
+                        per_q_base = self._pair_masked_nll(
+                            comp_pair_scores, q_to_pair, target_ent, mask_p, mask_o,
+                            lse_all=lse_p0, assume_unique_mask=not use_comp_rep,
+                        )
+                    elif use_comp_rep:
+                        rows, idx = torch.where(q_to_pair[:, None] == win_rep[None, :, 0])
+                        ids = win_rep[idx, 1]
+                        other = ids != target_ent[rows]
+                        masked = TrueAnswerMasker.exclude(comp_pair_scores[q_to_pair], rows[other], ids[other])
+                        per_q_base = F.cross_entropy(masked, target_ent, reduction="none")
+                    else:
+                        per_q_base = -log_p0_tgt
         else:
             comp_ent_score = aux.get("comp_ent_score")
             if comp_ent_score is None and torch.is_tensor(comp_pair_scores) and torch.is_tensor(q_to_pair):
@@ -608,36 +575,33 @@ class TKGLossComposer(nn.Module):
             if not decoded:
                 log_ppost_tgt = log_ppost_tgt - torch.logsumexp(ent_score, dim=1)
             if torch.is_tensor(comp_ent_score):
-                comp_masked = (TrueAnswerMasker.exclude(comp_ent_score, ent_rows, ent_cols)
-                               if filter_entities else comp_ent_score)
-                if use_comp_rep:
-                    q_idx, idx = torch.where(q_to_pair[:, None] == win_rep[None, :, 0])
-                    ids = win_rep[idx, 1]
-                    other = ids != target_ent[q_idx]
-                    comp_masked = TrueAnswerMasker.exclude(comp_masked, q_idx[other], ids[other])
-                per_q_base = F.cross_entropy(comp_masked, target_ent, reduction="none")
+                with torch.set_grad_enabled(torch.is_grad_enabled() and need_base_grad):
+                    comp_masked = (TrueAnswerMasker.exclude(comp_ent_score, ent_rows, ent_cols)
+                                   if filter_entities else comp_ent_score)
+                    if use_comp_rep:
+                        q_idx, idx = torch.where(q_to_pair[:, None] == win_rep[None, :, 0])
+                        ids = win_rep[idx, 1]
+                        other = ids != target_ent[q_idx]
+                        comp_masked = TrueAnswerMasker.exclude(comp_masked, q_idx[other], ids[other])
+                    per_q_base = F.cross_entropy(comp_masked, target_ent, reduction="none")
                 with torch.no_grad():
                     log_p0_tgt = comp_ent_score[rows, target_ent] - torch.logsumexp(comp_ent_score, dim=1)
 
         filtered_post = per_q_post.mean()
         post_nll = filtered_post
-        transition = per_q_post.new_empty(0)
-        if "expired_pair" in aux:
-            updated, transition_rows, transition = self._transition_post(
-                per_q_post, log_ppost_tgt, q_to_pair, aux["expired_pair"], aux["expired_logp"])
-            post_nll = updated.mean()
-            if aux.get("loss_trace") is not None:
-                aux["loss_trace"].update(transition_rows=transition_rows, transition=transition,
-                                         filtered_post=filtered_post)
+        if trace is not None:
+            trace.update(filtered=filtered_post, post=post_nll, base=None, range=None, range_objective=None)
 
         if per_q_base is not None:
-            # Preserve the P9.2 monitoring convention independently of the optimizer mask.
+            # Preserve the P9.2 monitoring convention independently of the optimizer objective.
             per_q_base_std = -log_p0_tgt.detach() if has_window_pairs else per_q_base.detach()
             standalone_base_nll = per_q_base_std.mean().detach()
             resp_base_nll, base_util = self._responsibility_weighted_base_nll(
                 per_q_base_std.detach(), log_p0_tgt, log_ppost_tgt, comp_log_alpha=comp_log_alpha, mix_w=mix_w
             )
             base_nll = per_q_base.mean()
+            if trace is not None:
+                trace["base"] = base_nll
             if self.base_weight == 1.0:
                 ent_nll = post_nll + base_nll
             elif self.base_weight == 0.0:
@@ -669,8 +633,11 @@ class TKGLossComposer(nn.Module):
             "eval_nll": eval_nll,
             "entity_nll": filtered_post.detach(),
             "post_objective": post_nll.detach(),
-            "transition_count": target_ent.new_tensor(transition.numel()),
-            "transition_nll": transition.detach().mean(),
+            "base_objective": (
+                (self.base_weight * base_nll).detach()
+                if (per_q_base is not None and self.base_weight > 0.0)
+                else zero
+            ),
             "base_nll": base_nll.detach(),
             "base_resp_nll": resp_base_nll,
             "standalone_base_nll": standalone_base_nll,
@@ -683,21 +650,38 @@ class TKGLossComposer(nn.Module):
             if "retrieval_novel" not in aux:
                 raise ValueError("Range supervision requires full-history retrieval_novel labels")
             novel = aux["retrieval_novel"]
-            trace = aux.get("loss_trace")
-            range_loss, count = self._range_nll(
-                aux["range_scores"], q_to_pair, target_ent, novel, trace=trace
+            n_queries = int(target_ent.size(0))
+            need_range_grad = (self.range_weight > 0.0) or (trace is not None)
+            with torch.set_grad_enabled(torch.is_grad_enabled() and need_range_grad):
+                range_loss, count = self._range_nll(
+                    aux["range_scores"], q_to_pair, target_ent, novel, trace=trace
+                )
+            pop_scale = (float(count) / float(n_queries)) if (count > 0 and n_queries > 0) else 0.0
+            eff_range_scale = self.range_weight * pop_scale
+            range_obj = (
+                (range_loss * eff_range_scale)
+                if (range_loss is not None and eff_range_scale > 0.0)
+                else None
             )
             components["range_novel_count"] = novel.sum()
             components["range_supported_count"] = novel.new_tensor(count, dtype=torch.long)
+            components["range_scale"] = total_loss.new_tensor(
+                eff_range_scale if count > 0 else float("nan")
+            )
             components["range_nll"] = (
                 range_loss.detach() if range_loss is not None else total_loss.new_full((), torch.nan)
             )
-            components["range_objective"] = range_loss.detach() if range_loss is not None else zero
+            components["range_objective"] = range_obj.detach() if range_obj is not None else zero
             if trace is not None:
-                # Only the fixed-checkpoint gradient probe retains these graph references.
-                trace.update(post=post_nll, range_objective=range_loss)
-            if range_loss is not None:
-                total_loss = total_loss + range_loss
+                # Gradient probes use native objectives from this forward.
+                trace.update(
+                    post=post_nll,
+                    range_nll=range_loss,
+                    range_objective=range_obj,
+                    range=range_obj,
+                )
+            if range_obj is not None:
+                total_loss = total_loss + range_obj
 
         for aux_key, weight in self.auxiliary_weights.items():
             term = aux.get(aux_key, zero)

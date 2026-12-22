@@ -20,6 +20,7 @@ from evaluation import (
 )
 from losses import TKGLossComposer, TrueAnswerMasker
 from profiling import EfficiencyProfiler
+from training_diagnostics import EpochDiagnostics
 
 
 class Trainer:
@@ -83,6 +84,8 @@ class Trainer:
         self.chkpt_dir = os.path.join(self.save_dir, "chkpt")
         os.makedirs(self.chkpt_dir, exist_ok=True)
 
+        self._diagnostics = None
+        self.diagnostics = []
         self.epoch_losses: list[float] = []
         self.val_losses: list[float] = []
         self.val_mrrs: list[float] = []
@@ -224,6 +227,8 @@ class Trainer:
         if sparse_loss_targets and getattr(self.model, "_supports_sparse_loss_targets", False):
             kw["_sparse_loss_targets"] = True
 
+        if self._diagnostics is not None and self.model.training:
+            kw["_capture_eta"] = True
         out = self.model(
             history_graphs=history_graphs,
             target_quads=target_quads,
@@ -269,12 +274,16 @@ class Trainer:
             batch, return_pair_only=True, sparse_loss_targets=True
         )
 
+        trace = {} if train and self._diagnostics is not None else None
         loss, components = self.loss_composer(
             ent_score=ent_score,
             rel_score=rel_score,
             target_quads=target_quads,
-            auxiliary=self._last_auxiliary,
+            auxiliary=self._last_auxiliary if trace is None else dict(self._last_auxiliary, loss_trace=trace),
         )
+        if trace is not None:
+            self._diagnostics.observe_step(self, batch, components, self._last_auxiliary.pop("_eta"), trace)
+            del trace
         self.last_loss_components = components
 
         if not _return_tensor and not torch.isfinite(loss):
@@ -288,7 +297,7 @@ class Trainer:
                 self._clip_gradients()
             self.optimizer.step()
 
-        # Keep train and validation reporting on L_post + lambda_r * L_rel.
+        # Preserve the legacy snapshot monitor independently of epoch diagnostics.
         eval_metric = components.get("eval_nll", loss)
         reported = eval_metric.detach()
         return reported if _return_tensor else reported.item()
@@ -318,7 +327,7 @@ class Trainer:
             self.logger.log(
                 "TRAIN", f"Range before truncation | supported novel {supported}/{novel} "
                 f"| outside support {novel - supported} | batches {range_batches}/{num_batches} "
-                f"| P7 snapshot mean loss | train support mean (diagnostic) {range_mean:.6f}",
+                f"| Option C population-consistent 1/N loss | train support mean (diagnostic) {range_mean:.6f}",
             )
         mean_loss = total_loss.item() / max(num_batches, 1)
         if not (mean_loss == mean_loss and abs(mean_loss) != float("inf")):
@@ -501,6 +510,9 @@ class Trainer:
                         auxiliary=self._last_auxiliary,
                         ent_answers=ent_answers,
                     )
+                    if self._diagnostics is not None:
+                        self._diagnostics.observe_eval(self, "val", batch, target_quads, components)
+                        self._diagnostics.observe_ranks(self, target_quads, ent_answers, inv_ranks)
                     total_rr = total_rr + inv_ranks.sum()
                     num_queries = num_queries + int(inv_ranks.numel())
         finally:
@@ -566,6 +578,7 @@ class Trainer:
                 "model_state_dict": self.model.state_dict(),
                 "optimizer_state_dict": self.optimizer.state_dict(),
                 "epoch_losses": self.epoch_losses,
+                "diagnostics": self.diagnostics,
                 "val_losses": self.val_losses,
                 "val_mrrs": self.val_mrrs,
             },
@@ -578,6 +591,7 @@ class Trainer:
         state = checkpoint["model_state_dict"]
         self.model.load_state_dict(state)
         self.optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+        self.diagnostics = checkpoint.get("diagnostics", [])
         self.epoch_losses = checkpoint.get("epoch_losses", [])
         self.val_losses = checkpoint.get("val_losses", [])
         self.val_mrrs = checkpoint.get("val_mrrs", [])
@@ -617,7 +631,7 @@ class Trainer:
         avg_train_time = sum(train_times) / len(train_times)
         self.logger.log(
             "INFO",
-            f"Avg Train Loss: {avg_train_loss:.6f} | Avg Train Time: {avg_train_time:.2f}s",
+            f"Avg online snapshot eval_nll: {avg_train_loss:.6f} | Avg Train Time: {avg_train_time:.2f}s",
         )
         if self.val_losses:
             avg_val_loss = sum(self.val_losses) / len(self.val_losses)
@@ -626,12 +640,12 @@ class Trainer:
                 best_val_mrr = max(self.val_mrrs)
                 self.logger.log(
                     "INFO",
-                    f"Avg Val Loss: {avg_val_loss:.6f} | Best Val MRR: {best_val_mrr:.6f} | Avg Val Time: {avg_val_time:.2f}s",
+                    f"Avg validation snapshot eval_nll: {avg_val_loss:.6f} | Best Val MRR: {best_val_mrr:.6f} | Avg Val Time: {avg_val_time:.2f}s",
                 )
             else:
                 self.logger.log(
                     "INFO",
-                    f"Avg Val Loss: {avg_val_loss:.6f} | Avg Val Time: {avg_val_time:.2f}s",
+                    f"Avg validation snapshot eval_nll: {avg_val_loss:.6f} | Avg Val Time: {avg_val_time:.2f}s",
                 )
 
     def fit(
@@ -639,7 +653,15 @@ class Trainer:
         train_loader,
         val_loader=None,
         val_ent_answers: Optional[dict] = None,
-    ) -> dict[str, list[float]]:
+        *,
+        diagnostics: bool = False,
+    ) -> dict[str, Any]:
+        try:
+            return self._fit(train_loader, val_loader, val_ent_answers, diagnostics)
+        finally:
+            self._diagnostics = None
+
+    def _fit(self, train_loader, val_loader, val_ent_answers, diagnostics):
         maximize_val = self.val_monitor == "val_mrr"
         best_val_metric = float("-inf") if maximize_val else float("inf")
         bad_epochs = 0
@@ -658,6 +680,9 @@ class Trainer:
         )
 
         for epoch in range(1, self.num_epochs + 1):
+            if diagnostics:
+                self._diagnostics = EpochDiagnostics(self, epoch, train_loader.dataset,
+                                                     val_loader.dataset if val_loader is not None else None)
             train_loss, train_time, train_vram_msg = self._run_timed_epoch(
                 train_loader,
                 desc=f"[{epoch}/{self.num_epochs}] Train",
@@ -683,6 +708,19 @@ class Trainer:
                     self.logger.log_val_epoch(epoch, val_loss, val_time)
 
                 self._log_vram_messages(train_vram_msg, val_vram_msg)
+            else:
+                self._log_vram_messages(train_vram_msg)
+
+            try:
+                self.logger.log_metrics(epoch, train_loss, val_loss, val_mrr)
+            except TypeError:
+                self.logger.log_metrics(epoch, train_loss, val_loss)
+
+            if diagnostics:
+                self._diagnostics.evaluate_train(self)
+                self.diagnostics.append(self._diagnostics.finish(self))
+                self._diagnostics = None
+            if val_loader is not None:
                 monitored_val = val_mrr if maximize_val else val_loss
                 self._step_scheduler(monitored_val)
 
@@ -708,19 +746,14 @@ class Trainer:
                         f"Elapsed Time: {elapsed_time:.2f}s",
                     )
                     break
-            else:
-                self._log_vram_messages(train_vram_msg)
-
-            try:
-                self.logger.log_metrics(epoch, train_loss, val_loss, val_mrr)
-            except TypeError:
-                self.logger.log_metrics(epoch, train_loss, val_loss)
-
         self.save_checkpoint("final.pt")
         self.logger.log_training_completed()
         self._log_training_summary(train_times, val_times)
 
-        return {"train": self.epoch_losses, "val": self.val_losses, "val_mrr": self.val_mrrs}
+        history = {"train": self.epoch_losses, "val": self.val_losses, "val_mrr": self.val_mrrs}
+        if diagnostics:
+            history["diagnostics"] = self.diagnostics
+        return history
 
     def _get_entity_filter_answers(self, quads: torch.Tensor, ent_answers: dict) -> list[set[int]]:
         return RankingEvaluator.lookup_entity_answers(quads, ent_answers)

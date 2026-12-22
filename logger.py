@@ -66,7 +66,7 @@ class Logger:
 
         self._metrics_csv_f = open(self.metrics_file, "w", newline="")
         self._metrics_writer = csv.writer(self._metrics_csv_f)
-        self._metrics_writer.writerow(["Epoch", "Train Loss", "Val Loss", "Val MRR"])
+        self._metrics_writer.writerow(["Epoch", "Online snapshot eval_nll", "Validation snapshot eval_nll", "Val MRR"])
         self._metrics_csv_f.flush()
 
     @property
@@ -182,7 +182,7 @@ class Logger:
         self.logger.log("SETUP", "============================")
 
     def log_train_epoch(self, epoch: int, loss: float, epoch_time: float) -> None:
-        self.logger.log("TRAIN", f"Epoch {epoch} | Loss = {loss:.6f} | Time = {epoch_time:.2f}s")
+        self.logger.log("TRAIN", f"Epoch {epoch} | Snapshot eval_nll = {loss:.6f} | Time = {epoch_time:.2f}s")
 
     def log_val_epoch(
         self,
@@ -194,10 +194,10 @@ class Logger:
         if mrr is not None:
             self.logger.log(
                 "VAL",
-                f"Epoch {epoch} | Loss = {loss:.6f} | MRR = {mrr:.6f} | Time = {epoch_time:.2f}s",
+                f"Epoch {epoch} | Snapshot eval_nll = {loss:.6f} | MRR = {mrr:.6f} | Time = {epoch_time:.2f}s",
             )
         else:
-            self.logger.log("VAL", f"Epoch {epoch} | Loss = {loss:.6f} | Time = {epoch_time:.2f}s")
+            self.logger.log("VAL", f"Epoch {epoch} | Snapshot eval_nll = {loss:.6f} | Time = {epoch_time:.2f}s")
 
     def log_test(self, loss: float, test_time: float) -> None:
         self.logger.log("TEST", f"Loss = {loss:.6f} | Time = {test_time:.2f}s")

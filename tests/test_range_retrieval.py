@@ -250,10 +250,12 @@ class SnapshotReuseTests(unittest.TestCase):
                 self.assertTrue(math.isfinite(step['total_grad_norm']))
                 self.assertEqual(step['p81_scale'], step['supported'] / ds.range_train_mean)
                 if step['supported']:
-                    self.assertEqual(step['range_scale'], 1.)
-                    self.assertEqual(step['range_objective'], step['range_nll'])
-                    self.assertEqual(step['p81_range_objective'], step['p81_scale'] * step['range_nll'])
-                    self.assertEqual(step['p81_range_grad_norm'], step['p81_scale'] * step['range_grad_norm'])
+                    expected_scale = step['supported'] / step['queries']
+                    self.assertAlmostEqual(step['range_scale'], expected_scale, places=12)
+                    self.assertAlmostEqual(step['range_objective'], expected_scale * step['range_nll'], places=12)
+                    self.assertAlmostEqual(step['p81_range_objective'], step['p81_scale'] * step['range_nll'], places=12)
+                    self.assertAlmostEqual(step['p81_range_grad_norm'],
+                                           (step['p81_scale'] / expected_scale) * step['range_grad_norm'], places=12)
                     self.assertTrue(math.isfinite(step['range_grad_norm']))
             self.assertTrue(torch.equal(torch.get_rng_state(), rng))
             self.assertIs(trainer._last_auxiliary, original)
@@ -281,7 +283,7 @@ class SnapshotReuseTests(unittest.TestCase):
             p5, n = trainer.loss_composer._range_nll(
                 aux['range_scores'], aux['q_to_pair'], q[:, 2], aux['retrieval_novel'])
             self.assertNotEqual(n, ds.range_train_mean)
-            p5.backward(retain_graph=True)
+            (p5 * (n / len(q))).backward(retain_graph=True)
 
             def norm(params):
                 return torch.cat([x.grad.flatten() for x in params if x.grad is not None]).norm().item()
@@ -371,7 +373,7 @@ class SnapshotReuseTests(unittest.TestCase):
         aux = dict(q_to_pair=pairs, pair_ent_score=post, comp_pair_ent_score=base,
                    window_repeat_pairs=torch.tensor([[0, 2], [0, 3], [1, 0]]))
         for filtered in (True, False):
-            loss_fn = TKGLossComposer(rel_weight=0., mask_true_answers=filtered, complementary_base_loss=True)
+            loss_fn = TKGLossComposer(rel_weight=0., base_weight=1., mask_true_answers=filtered, complementary_base_loss=True)
             loss, parts = loss_fn(None, base.new_zeros(4, 2), q, aux)
             domains = ([0, 1, 4], [0, 1, 2] if filtered else [0, 1, 2, 4], [0, 1, 4], [1, 2, 3, 4])
             ref = torch.stack([base[i, ids].logsumexp(0) - base[i, o]
@@ -387,7 +389,10 @@ class SnapshotReuseTests(unittest.TestCase):
         cfg = notebook_model()['train_config']
         for loss_fn in (TKGLossComposer(), TKGLossComposer.from_config({}), TKGLossComposer.from_config(cfg)):
             self.assertFalse(loss_fn.complementary_base_loss)
+            self.assertEqual(loss_fn.base_weight, 0.)
+            self.assertEqual(loss_fn.range_weight, 1.)
             self.assertTrue(loss_fn.mask_true_answers)
+        loss_fn = TKGLossComposer(base_weight=1.)
         # Historical {1, 2}, current {1, 3}. Keep expired 2 and count duplicate 3 twice.
         q = torch.tensor([[0, 0, 3, 5], [0, 0, 1, 5], [0, 0, 3, 5], [4, 1, 0, 5]])
         pairs = torch.tensor([0, 0, 0, 1])
@@ -428,24 +433,31 @@ class SnapshotReuseTests(unittest.TestCase):
         for name in ('standalone_base_nll', 'base_nll', 'base_resp_nll', 'base_utilization'):
             self.assertTrue(torch.isnan(parts[name]))
 
-    def test_equal_base_default_and_explicit_ablations(self):
+    def test_option_c_default_and_loss_ablations(self):
         from ablation import build_ablation_suite
         cfg = notebook_model()['train_config']
         self.assertNotIn('base_weight', cfg)
+        self.assertNotIn('range_weight', cfg)
         self.assertNotIn('comp_ent_ratio', cfg)
         variants = {v.variant_id: v.train_overrides for v in build_ablation_suite('decoder')}
-        q = torch.tensor([[0, 0, 1, 1]])
-        for variant, weight in [(None, 1.), ('D3_no_anti_starvation_base_loss', 0.),
-                                ('D3c_half_base_loss', 0.5)]:
+        q = torch.tensor([[0, 0, 1, 1], [1, 0, 1, 1]])
+        for variant, base_w, range_w in [
+            (None, 0., 1.),
+            ('D3_pure_post_loss', 0., 0.),
+            ('D3b_with_aux_base_loss', 1., 0.),
+            ('D3c_post_base_and_pop_range', 1., 1.),
+        ]:
             composer = TKGLossComposer.from_config(dict(cfg, **variants[variant]) if variant else cfg)
-            post = torch.tensor([[1., 2.]], requires_grad=True)
-            base = torch.tensor([[2., 1.]], requires_grad=True)
+            self.assertEqual(composer.base_weight, base_w)
+            self.assertEqual(composer.range_weight, range_w)
+            post = torch.tensor([[1., 2.], [2., 1.]], requires_grad=True)
+            base = torch.tensor([[2., 1.], [1., 2.]], requires_grad=True)
             loss, parts = composer(post, None, q, dict(comp_ent_score=base))
-            torch.testing.assert_close(loss, parts['post_objective'] + weight * parts['base_nll'])
+            torch.testing.assert_close(loss, parts['post_objective'] + base_w * parts['base_nll'])
             loss.backward()
-            if weight:
-                expected = base.detach().softmax(1) - torch.tensor([[0., 1.]])
-                torch.testing.assert_close(base.grad, weight * expected)
+            if base_w:
+                expected = 0.5 * (base.detach().softmax(1) - torch.tensor([[0., 1.], [0., 1.]]))
+                torch.testing.assert_close(base.grad, base_w * expected)
             else:
                 self.assertIsNone(base.grad)
 
@@ -472,7 +484,7 @@ class SnapshotReuseTests(unittest.TestCase):
                 loss, parts = trainer.loss_composer(None, rel, q, aux)
                 self.assertEqual(rel is not None, enabled)
                 self.assertEqual('relation_nll' in parts, enabled)
-                expected = parts['post_objective'] + parts['base_nll'] + parts['range_objective']
+                expected = parts['post_objective'] + parts['range_objective']
                 if enabled:
                     expected = expected + 0.2 * parts['relation_nll']
                     with self.assertRaisesRegex(ValueError, 'ConvTransR'):
@@ -552,45 +564,7 @@ class SnapshotReuseTests(unittest.TestCase):
                          ['in_L', 'in_L', 'K_only', 'outside_K', 'K_only'])
         self.assertEqual(_subject_history([0], [], []), ['outside_K'])
 
-    def test_b21_previous_snapshot_only_distinct_and_directional(self):
-        from losses import expired_pairs
-        previous = SimpleNamespace(edge_index=torch.tensor([[0, 0, 0, 0, 3, 8], [2, 3, 3, 5, 0, 1]]),
-                                   edge_attr=torch.tensor([0, 0, 0, 1, 2, 1]))
-        pairs = torch.tensor([[0, 0], [0, 1], [3, 2]])
-        p, o = expired_pairs(previous, pairs, torch.tensor([0, 0, 0, 1, 2]),
-                             torch.tensor([2, 4, 4, 5, 6]), 4, 9)
-        self.assertEqual(list(zip(p.tolist(), o.tolist())), [(0, 3), (2, 0)])
-
-    def test_b21_conditional_gradient_and_unchanged_rows(self):
-        pos = torch.tensor([-1001., -4., -999., -1001.], dtype=torch.double, requires_grad=True)
-        neg = torch.tensor([-1000., -999.], dtype=torch.double, requires_grad=True)
-        pairs = torch.tensor([0, 1, 0, 0])
-        old = -pos
-        def objective(a, b):
-            return TKGLossComposer._transition_post(-a, a, pairs, torch.tensor([0, 0]), b)[0]
-        self.assertTrue(torch.autograd.gradcheck(objective, (pos, neg)))
-        actual = objective(pos, neg)
-        expected = torch.stack([old[i] if i == 1 else torch.logsumexp(
-            torch.cat((x[None], neg)), 0) - x for i, x in enumerate(pos)])
-        torch.testing.assert_close(actual, expected)
-        gp, gn = torch.autograd.grad(actual.mean(), (pos, neg))
-        self.assertTrue((gp < 0).all() and (gn > 0).all())
-        self.assertEqual(gp[1].item(), -0.25)
-        self.assertEqual(gp[0].item(), gp[3].item())
-
-    def test_b21_no_expired_retains_filtered_post_and_gradient(self):
-        logits = torch.tensor([[0., 2., 1., -1.]], dtype=torch.double, requires_grad=True)
-        q = torch.tensor([[0, 0, 1, 20], [0, 0, 2, 20]])
-        aux = dict(pair_ent_score=logits.log_softmax(1), q_to_pair=torch.zeros(2, dtype=torch.long))
-        total, parts = TKGLossComposer()(None, logits.new_zeros(2, 1), q, aux)
-        expected = torch.stack([torch.logsumexp(logits[0, [0, i, 3]], 0) - logits[0, i]
-                                for i in (1, 2)]).mean()
-        self.assertEqual(int(parts['transition_count']), 0)
-        self.assertTrue(torch.isnan(parts['transition_nll']))
-        torch.testing.assert_close(total, expected)
-        torch.testing.assert_close(torch.autograd.grad(total, logits), torch.autograd.grad(expected, logits))
-
-    def test_b21_mixed_snapshot_matches_dense_reference_and_preserves_b1(self):
+    def test_unified_post_retains_filtered_nll_even_with_expired_competitors(self):
         (Path(self.root) / 'toy' / 'train.txt').write_text(
             '0 0 8 10\n0 0 2 20\n0 0 3 20\n0 0 5 20\n1 0 3 20\n'
             '0 0 2 40\n0 0 4 40\n0 0 4 40\n1 0 3 40\n')
@@ -609,39 +583,30 @@ class SnapshotReuseTests(unittest.TestCase):
                 ent, rel, q = trainer._forward_batch(batch, return_pair_only=pair_only,
                                                      sparse_loss_targets=sparse)
                 aux = trainer._last_auxiliary
+                self.assertNotIn('expired_pair', aux)
+                self.assertNotIn('expired_logp', aux)
                 trace = {}
                 total, metrics = trainer.loss_composer(ent, rel, q, dict(aux, loss_trace=trace))
-                old, baseline = trainer.loss_composer(ent, rel, q, {
-                    k: v for k, v in aux.items() if not k.startswith('expired_')})
-                for key in ('entity_nll', 'eval_nll', 'base_nll', 'range_objective'):
-                    torch.testing.assert_close(metrics[key], baseline[key], rtol=0, atol=0)
-                self.assertEqual(int(metrics['transition_count']), 4)  # three forward, one inverse
-                self.assertTrue(torch.isnan(baseline['transition_nll']))
-                torch.testing.assert_close(total - old, metrics['post_objective'] - metrics['entity_nll'])
+                torch.testing.assert_close(metrics['post_objective'], metrics['entity_nll'], rtol=0, atol=0)
+                torch.testing.assert_close(metrics['post_objective'], metrics['eval_nll'], rtol=0, atol=0)
+                torch.testing.assert_close(total.detach(), metrics['post_objective'] + metrics['range_objective'])
                 if pair_only and not sparse:
                     scores = aux['pair_ent_score'][aux['q_to_pair']]
                     terms = []
-                    for score, (s, r, o, _) in zip(scores, q.tolist()):
-                        if (s, r) == (0, 0):
-                            ids = [o, 3, 5]
-                        elif (s, r) == (3, 2):
-                            ids = [o, 0]
-                        else:
-                            ids = list(range(ds.num_nodes))
+                    for idx_q, (score, (s, r, o, _)) in enumerate(zip(scores, q.tolist())):
+                        same_q = (q[:, 0] == s) & (q[:, 1] == r) & (q[:, 2] != o)
+                        other_true = set(q[same_q, 2].tolist())
+                        ids = [c for c in range(ds.num_nodes) if c not in other_true]
                         terms.append(torch.logsumexp(score[ids], 0) - score[o])
                     torch.testing.assert_close(trace['post'], torch.stack(terms).mean())
                 weights = (model.ent_decoder.eta_proj.weight, model.inductive_composer.scale_gate[0].weight)
-                grad = torch.autograd.grad(trace['transition'].mean(), weights)
+                grad = torch.autograd.grad(total, weights)
                 self.assertTrue(all(g.isfinite().all() and g.norm() > 0 for g in grad))
-                results.append((total.detach(), metrics['transition_nll'], grad))
+                results.append((total.detach(), metrics['eval_nll'], metrics['range_objective'], grad))
             for result in results[1:]:
                 torch.testing.assert_close(result, results[0], rtol=1e-6, atol=1e-8)
-            model.eval()
-            with torch.no_grad():
-                trainer._forward_batch(batch, return_pair_only=True, sparse_loss_targets=True)
-                self.assertNotIn('expired_pair', trainer._last_auxiliary)
 
-    def test_b1_base_loss_and_gradients_agree_across_decoder_paths(self):
+    def test_option_c_loss_and_base_diagnostics_agree_across_decoder_paths(self):
         ns = notebook_model()
         ds = TKGDataset(**self.cfg)
         batch = ds.collate_fn([ds[1]])
@@ -663,13 +628,14 @@ class SnapshotReuseTests(unittest.TestCase):
                 self.assertNotIn('ans_same_log_prob', aux)
                 self.assertNotIn('same_facet_terms', aux)
                 loss, parts = trainer.loss_composer(ent, rel, q, aux)
-                legacy = TKGLossComposer.from_config(dict(ns['train_config'], complementary_base_loss=True))
-                old_loss, old = legacy(ent, rel, q, aux)
-                self.assertGreater(parts['base_nll'], old['base_nll'])
-                torch.testing.assert_close(loss - old_loss, legacy.base_weight * (parts['base_nll'] - old['base_nll']))
+                self.assertEqual(parts['base_objective'].item(), 0.)
+                torch.testing.assert_close(loss.detach(), parts['post_objective'] + parts['range_objective'])
+                with_base = TKGLossComposer.from_config(dict(ns['train_config'], base_weight=1.0))
+                b_loss, b_parts = with_base(ent, rel, q, aux)
+                torch.testing.assert_close(b_loss - loss, parts['base_nll'])
                 for key in ('entity_nll', 'eval_nll', 'range_objective', 'range_nll',
                             'standalone_base_nll', 'base_resp_nll', 'base_utilization'):
-                    torch.testing.assert_close(parts[key], old[key], rtol=0, atol=0, equal_nan=True)
+                    torch.testing.assert_close(parts[key], b_parts[key], rtol=0, atol=0, equal_nan=True)
                 grads = torch.autograd.grad(loss, (model.ent_decoder.eta_proj.weight,
                                                    model.inductive_composer.history_proj.weight))
                 results.append((parts['base_nll'], parts['eval_nll'], parts['standalone_base_nll'],
@@ -989,9 +955,8 @@ class RangeTests(unittest.TestCase):
         torch.testing.assert_close(ordered, expected)
         self.assertTrue(weights.requires_grad)
 
-    def test_p7_snapshot_mean_and_gradients_ignore_p81_metadata(self):
-        # 1, 3 and 0 supported rows. Duplicates and a singleton without negatives
-        # count once per row. P5 masks the simultaneous repeat.
+    def test_option_c_population_consistent_range_loss_and_gradients_ignore_p81_metadata(self):
+        # 1/1, 3/4 and 0/1 supported rows. Option C normalizes by total snapshot rows N_t.
         batches = [
             ([2], [2], [True], 1),
             ([1, 1, 1, 4], [3, 3, 2, 3], [True, True, False, True], 3),
@@ -1011,8 +976,9 @@ class RangeTests(unittest.TestCase):
             traced, _ = loss(None, rel, q, extra)
             torch.testing.assert_close(traced, total, rtol=0, atol=0)
             if count:
-                self.assertEqual(parts['range_objective'].item(), parts['range_nll'].item())
-                torch.testing.assert_close(trace['range_objective'], parts['range_nll'])
+                scale = count / len(q)
+                torch.testing.assert_close(parts['range_objective'], parts['range_nll'] * scale)
+                torch.testing.assert_close(trace['range_objective'], parts['range_nll'] * scale)
                 terms.append(total - parts['predictive'])
             else:
                 self.assertIsNone(trace['range_objective'])
@@ -1020,12 +986,11 @@ class RangeTests(unittest.TestCase):
                 self.assertEqual(parts['range_objective'].item(), 0.)
                 torch.testing.assert_close(total, parts['predictive'], rtol=0, atol=0)
         logits = self.query @ self.keys[:3].T
-        first = logits[2].logsumexp(0) - logits[2, 1]
-        second = 2 * (logits[1, [0, 2]].logsumexp(0) - logits[1, 2]) / 3
+        first = (logits[2].logsumexp(0) - logits[2, 1]) * (1 / 1)
+        second = (2 * (logits[1, [0, 2]].logsumexp(0) - logits[1, 2]) / 3) * (3 / 4)
         reference = (first + second) / len(batches)
         value = sum(terms) / len(batches)
         torch.testing.assert_close(value, reference)
-        self.assertFalse(torch.isclose(value, (first + 3 * second) / 4))
         params = (self.query, self.keys)
         torch.testing.assert_close(torch.autograd.grad(value, params), torch.autograd.grad(reference, params))
 
@@ -2009,7 +1974,7 @@ class RangeTests(unittest.TestCase):
             torch.testing.assert_close(loss.detach(), components['predictive'] + components['range_objective'])
             self.assertNotIn('range_train_mean', aux)
             self.assertNotIn('range_eligible', aux)
-            torch.testing.assert_close(components['range_objective'], components['range_nll'], rtol=0, atol=0)
+            torch.testing.assert_close(components['range_objective'], components['range_nll'] * (2 / len(q)))
             no_novel = dict(aux, retrieval_novel=torch.zeros_like(aux['retrieval_novel']))
             skipped, skipped_parts = trainer.loss_composer(None, rel, q, no_novel)
             self.assertEqual(skipped_parts['range_supported_count'].item(), 0)
