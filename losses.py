@@ -140,11 +140,29 @@ class TrueAnswerMasker:
         return cls.exclude(scores, rows, candidates)
 
 
+def expired_pairs(previous, pairs, q_to_pair, targets, num_rels, num_nodes):
+    """Distinct (pair, object) in the preceding snapshot but absent now, for loss only."""
+    keys = pairs[:, 0] * num_rels + pairs[:, 1]  # sorted by Model._cached_pair_queries
+    src, dst = previous.edge_index.to(device=keys.device, dtype=torch.long)
+    old = src * num_rels + previous.edge_attr.reshape(-1).to(device=keys.device, dtype=torch.long)
+    pos = torch.searchsorted(keys, old)
+    valid = pos < keys.numel()
+    pos, dst, old = pos[valid], dst[valid], old[valid]
+    matched = keys[pos] == old
+    past = torch.unique(pos[matched] * num_nodes + dst[matched])
+    current = q_to_pair * num_nodes + targets
+    expired = past[~torch.isin(past, current)]
+    return expired // num_nodes, expired % num_nodes
+
+
 class TKGLossComposer(nn.Module):
     """Pure Predictive NLL Objective (Zero Auxiliary Temporal KL Losses):
         `L_RELATE(theta) = L_post + gamma * L_base + lambda_r * L_rel + L_range`
     P7 adds the P5 mean over eligible Range rows in the current snapshot.
     P7.1 supervises Base on every row with a fixed 1/N denominator.
+
+    B2.1 replaces the filtered Post term only on training rows with expired
+    competitors. Evaluation always uses the original filtered Post NLL.
 
     Components & Exact Gradient Scope:
     - `L_post` : Filtered mixture NLL `-log P_post(o_i | q_i, E_i) = -log P_post(o_i | q_i) + log P_post(E_i | q_i)`
@@ -429,6 +447,19 @@ class TKGLossComposer(nn.Module):
         return per_q_base_nll.mean(), ones_util
 
     @staticmethod
+    def _transition_post(per_row, positive, q_to_pair, expired_pair, expired_logp):
+        """Condition on target plus expired objects. Keep original rows without competitors."""
+        # Group logsumexp with a detached numerical shift, even for tiny probabilities.
+        groups, inverse = expired_pair.unique(sorted=True, return_inverse=True)
+        shift = expired_logp.new_full(groups.shape, -torch.inf).scatter_reduce(
+            0, inverse, expired_logp.detach(), reduce="amax")
+        mass = shift.new_zeros(groups.shape).index_add(0, inverse, (expired_logp - shift[inverse]).exp())
+        log_z = shift + mass.log()
+        rows = torch.where(torch.isin(q_to_pair, groups))[0]
+        conditional = F.softplus(log_z[torch.searchsorted(groups, q_to_pair[rows])] - positive[rows])
+        return per_row.index_copy(0, rows, conditional), rows, conditional
+
+    @staticmethod
     def _range_nll(scores, q_to_pair, targets, novel, *, trace=None):
         """Return the conditional mean Range NLL and the number of eligible rows.
 
@@ -512,7 +543,6 @@ class TKGLossComposer(nn.Module):
                 mask_true_answers=self.mask_true_answers,
                 dense_fallback_pairs=aux.get("ans_dense_fallback_pairs", None),
             )
-            post_nll = per_q_post.mean()
         elif use_pair_fast:
             if self.mask_true_answers:
                 p_ans, o_ans, rel_rows, rel_cols = TrueAnswerMasker.cached_pair_answer_masks(
@@ -526,7 +556,6 @@ class TKGLossComposer(nn.Module):
                 p_ans = o_ans = None
                 rel_nll = self.rel_loss_fn(rel_score, target_rel)
                 per_q_post = -pair_scores[q_to_pair, target_ent]
-            post_nll = per_q_post.mean()
             log_ppost_tgt = pair_scores[q_to_pair, target_ent]
 
         win_rep = aux.get("window_repeat_pairs")
@@ -572,15 +601,18 @@ class TKGLossComposer(nn.Module):
             filter_entities = self.mask_true_answers and ent_rows.numel() > 0
             if filter_entities:
                 filtered = TrueAnswerMasker.exclude(ent_score, ent_rows, ent_cols)
-                post_nll = F.cross_entropy(filtered, target_ent)
+                per_q_post = F.cross_entropy(filtered, target_ent, reduction="none")
             elif decoded:
-                post_nll = F.nll_loss(ent_score, target_ent)
+                per_q_post = F.nll_loss(ent_score, target_ent, reduction="none")
             else:
-                post_nll = F.cross_entropy(ent_score, target_ent)
+                per_q_post = F.cross_entropy(ent_score, target_ent, reduction="none")
             rel_nll = self.rel_loss_fn(rel_masked, target_rel)
 
+            rows = torch.arange(target_ent.size(0), device=target_ent.device)
+            log_ppost_tgt = ent_score[rows, target_ent]
+            if not decoded:
+                log_ppost_tgt = log_ppost_tgt - torch.logsumexp(ent_score, dim=1)
             if torch.is_tensor(comp_ent_score):
-                rows = torch.arange(target_ent.size(0), device=target_ent.device)
                 comp_masked = (TrueAnswerMasker.exclude(comp_ent_score, ent_rows, ent_cols)
                                if filter_entities else comp_ent_score)
                 if use_comp_rep:
@@ -591,9 +623,17 @@ class TKGLossComposer(nn.Module):
                 per_q_base = F.cross_entropy(comp_masked, target_ent, reduction="none")
                 with torch.no_grad():
                     log_p0_tgt = comp_ent_score[rows, target_ent] - torch.logsumexp(comp_ent_score, dim=1)
-                    log_ppost_tgt = ent_score[rows, target_ent]
-                    if not decoded:
-                        log_ppost_tgt = log_ppost_tgt - torch.logsumexp(ent_score, dim=1)
+
+        filtered_post = per_q_post.mean()
+        post_nll = filtered_post
+        transition = per_q_post.new_empty(0)
+        if "expired_pair" in aux:
+            updated, transition_rows, transition = self._transition_post(
+                per_q_post, log_ppost_tgt, q_to_pair, aux["expired_pair"], aux["expired_logp"])
+            post_nll = updated.mean()
+            if aux.get("loss_trace") is not None:
+                aux["loss_trace"].update(transition_rows=transition_rows, transition=transition,
+                                         filtered_post=filtered_post)
 
         if per_q_base is not None:
             # Preserve the P9.2 monitoring convention independently of the optimizer mask.
@@ -609,7 +649,7 @@ class TKGLossComposer(nn.Module):
             ent_nll = post_nll
 
         rel_term = self.rel_weight * rel_nll if self.rel_weight > 0.0 else ent_nll.detach() * 0.0
-        eval_nll = (post_nll + rel_term).detach()
+        eval_nll = (filtered_post + rel_term).detach()
         predictive_loss = ent_nll + rel_term
         total_loss = predictive_loss
         zero = total_loss.new_zeros(())
@@ -617,7 +657,10 @@ class TKGLossComposer(nn.Module):
         components: dict[str, torch.Tensor] = {
             "predictive": predictive_loss.detach(),
             "eval_nll": eval_nll,
-            "entity_nll": post_nll.detach(),
+            "entity_nll": filtered_post.detach(),
+            "post_objective": post_nll.detach(),
+            "transition_count": target_ent.new_tensor(transition.numel()),
+            "transition_nll": transition.detach().mean(),
             "base_nll": base_nll.detach(),
             "base_resp_nll": resp_base_nll,
             "standalone_base_nll": standalone_base_nll,

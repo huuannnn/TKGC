@@ -491,6 +491,95 @@ class SnapshotReuseTests(unittest.TestCase):
                          ['in_L', 'in_L', 'K_only', 'outside_K', 'K_only'])
         self.assertEqual(_subject_history([0], [], []), ['outside_K'])
 
+    def test_b21_previous_snapshot_only_distinct_and_directional(self):
+        from losses import expired_pairs
+        previous = SimpleNamespace(edge_index=torch.tensor([[0, 0, 0, 0, 3, 8], [2, 3, 3, 5, 0, 1]]),
+                                   edge_attr=torch.tensor([0, 0, 0, 1, 2, 1]))
+        pairs = torch.tensor([[0, 0], [0, 1], [3, 2]])
+        p, o = expired_pairs(previous, pairs, torch.tensor([0, 0, 0, 1, 2]),
+                             torch.tensor([2, 4, 4, 5, 6]), 4, 9)
+        self.assertEqual(list(zip(p.tolist(), o.tolist())), [(0, 3), (2, 0)])
+
+    def test_b21_conditional_gradient_and_unchanged_rows(self):
+        pos = torch.tensor([-1001., -4., -999., -1001.], dtype=torch.double, requires_grad=True)
+        neg = torch.tensor([-1000., -999.], dtype=torch.double, requires_grad=True)
+        pairs = torch.tensor([0, 1, 0, 0])
+        old = -pos
+        def objective(a, b):
+            return TKGLossComposer._transition_post(-a, a, pairs, torch.tensor([0, 0]), b)[0]
+        self.assertTrue(torch.autograd.gradcheck(objective, (pos, neg)))
+        actual = objective(pos, neg)
+        expected = torch.stack([old[i] if i == 1 else torch.logsumexp(
+            torch.cat((x[None], neg)), 0) - x for i, x in enumerate(pos)])
+        torch.testing.assert_close(actual, expected)
+        gp, gn = torch.autograd.grad(actual.mean(), (pos, neg))
+        self.assertTrue((gp < 0).all() and (gn > 0).all())
+        self.assertEqual(gp[1].item(), -0.25)
+        self.assertEqual(gp[0].item(), gp[3].item())
+
+    def test_b21_no_expired_retains_filtered_post_and_gradient(self):
+        logits = torch.tensor([[0., 2., 1., -1.]], dtype=torch.double, requires_grad=True)
+        q = torch.tensor([[0, 0, 1, 20], [0, 0, 2, 20]])
+        aux = dict(pair_ent_score=logits.log_softmax(1), q_to_pair=torch.zeros(2, dtype=torch.long))
+        total, parts = TKGLossComposer()(None, logits.new_zeros(2, 1), q, aux)
+        expected = torch.stack([torch.logsumexp(logits[0, [0, i, 3]], 0) - logits[0, i]
+                                for i in (1, 2)]).mean()
+        self.assertEqual(int(parts['transition_count']), 0)
+        self.assertTrue(torch.isnan(parts['transition_nll']))
+        torch.testing.assert_close(total, expected)
+        torch.testing.assert_close(torch.autograd.grad(total, logits), torch.autograd.grad(expected, logits))
+
+    def test_b21_mixed_snapshot_matches_dense_reference_and_preserves_b1(self):
+        (Path(self.root) / 'toy' / 'train.txt').write_text(
+            '0 0 8 10\n0 0 2 20\n0 0 3 20\n0 0 5 20\n1 0 3 20\n'
+            '0 0 2 40\n0 0 4 40\n0 0 4 40\n1 0 3 40\n')
+        ns = notebook_model()
+        ds = TKGDataset(**self.cfg)
+        batch = ds.collate_fn([ds[1]])
+        cfg = ns['model_config']
+        logger = SimpleNamespace(get_log_dir=lambda: self.root, log=lambda *args: None)
+        with torch.random.fork_rng():
+            torch.manual_seed(17)
+            model = ns['Model'].from_config(cfg, self.cfg, ds.num_nodes, ds.num_rels).double()
+            trainer = Trainer(model, logger, cfg, dict(ns['train_config'], device='cpu'), self.cfg)
+            results = []
+            for pair_only, sparse in ((True, False), (False, False), (True, True)):
+                torch.manual_seed(29)
+                ent, rel, q = trainer._forward_batch(batch, return_pair_only=pair_only,
+                                                     sparse_loss_targets=sparse)
+                aux = trainer._last_auxiliary
+                trace = {}
+                total, metrics = trainer.loss_composer(ent, rel, q, dict(aux, loss_trace=trace))
+                old, baseline = trainer.loss_composer(ent, rel, q, {
+                    k: v for k, v in aux.items() if not k.startswith('expired_')})
+                for key in ('entity_nll', 'eval_nll', 'base_nll', 'range_objective', 'relation_nll'):
+                    torch.testing.assert_close(metrics[key], baseline[key], rtol=0, atol=0)
+                self.assertEqual(int(metrics['transition_count']), 4)  # three forward, one inverse
+                self.assertTrue(torch.isnan(baseline['transition_nll']))
+                torch.testing.assert_close(total - old, metrics['post_objective'] - metrics['entity_nll'])
+                if pair_only and not sparse:
+                    scores = aux['pair_ent_score'][aux['q_to_pair']]
+                    terms = []
+                    for score, (s, r, o, _) in zip(scores, q.tolist()):
+                        if (s, r) == (0, 0):
+                            ids = [o, 3, 5]
+                        elif (s, r) == (3, 2):
+                            ids = [o, 0]
+                        else:
+                            ids = list(range(ds.num_nodes))
+                        terms.append(torch.logsumexp(score[ids], 0) - score[o])
+                    torch.testing.assert_close(trace['post'], torch.stack(terms).mean())
+                weights = (model.ent_decoder.eta_proj.weight, model.inductive_composer.scale_gate[0].weight)
+                grad = torch.autograd.grad(trace['transition'].mean(), weights)
+                self.assertTrue(all(g.isfinite().all() and g.norm() > 0 for g in grad))
+                results.append((total.detach(), metrics['transition_nll'], grad))
+            for result in results[1:]:
+                torch.testing.assert_close(result, results[0], rtol=1e-6, atol=1e-8)
+            model.eval()
+            with torch.no_grad():
+                trainer._forward_batch(batch, return_pair_only=True, sparse_loss_targets=True)
+                self.assertNotIn('expired_pair', trainer._last_auxiliary)
+
     def test_b1_base_loss_and_gradients_agree_across_decoder_paths(self):
         ns = notebook_model()
         ds = TKGDataset(**self.cfg)
