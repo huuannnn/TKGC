@@ -383,10 +383,10 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
         ),
         AblationSpec(
             variant_id="C5_no_range_basis",
-            display_name="w/o Two-Tower Range Retrieval and Its Supervision (Ch.3)",
+            display_name="w/o Directional Range Retrieval and Its Supervision (Ch.3)",
             contribution_group="C3: Retrieval & Tilting",
             research_hypothesis=(
-                "Two-tower retrieval over all historical targets of r supplies candidates when neither "
+                "Directional retrieval over all historical targets of r supplies candidates when neither "
                 "1-hop history nor peer co-transitions reach o*."
             ),
             target_regimes=("unseen_pair", "new_tail"),
@@ -485,7 +485,7 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
             display_name="No Exponential Tilting (eta_tilt = 0, Historical Prior Only)",
             contribution_group="C3: Retrieval & Tilting",
             research_hypothesis=(
-                "Tests Peer tilting and two-tower Range retrieval with its conditional loss "
+                "Tests Peer tilting and directional Range retrieval with its conditional loss "
                 "against kernel-weighted historical priors."
             ),
             target_regimes=("new_tail", "unseen_pair"),
@@ -1303,7 +1303,7 @@ class AblationMechanismCollector:
                 if "query_tilting_beta" in aux:
                     tilted_beta_list.append(aux["query_tilting_beta"].detach().to(torch.float64).cpu().numpy())
 
-                # Reference Markov basis tilt only. This is not the two-tower Range distribution.
+                # Reference Markov basis tilt only. This is not the directional Range distribution.
                 if (
                     comp is not None
                     and ent_state is not None

@@ -457,11 +457,10 @@ def audit_retrieval(trainer, test_loader, ent_answers, folder="retrieval_audit")
     return report_retrieval(metrics, folder)
 
 
-def _vectors(grads, params, q_dim):
-    # Same 4d query / 3d key split as InductiveRepresentationComposer._range_scores.
-    full = [torch.zeros_like(p) if g is None else g for g, p in zip(grads, params)]
-    q, k = full[0][:, :q_dim], full[0][:, q_dim:]
-    return {"kernel": torch.cat([g.flatten() for g in full]), "Wq": q.flatten(), "Wk": k.flatten()}
+def _vectors(grads, params):
+    first, second = [torch.zeros_like(p) if g is None else g for g, p in zip(grads, params, strict=True)]
+    return {"kernel": torch.cat((first.flatten(), second.flatten())),
+            "input": first.flatten(), "output": second.flatten()}
 
 
 def _grad_norm(grads):
@@ -469,7 +468,7 @@ def _grad_norm(grads):
     return torch.linalg.vector_norm(torch.stack(norms)).item() if norms else np.nan
 
 
-def _gradient_batch(trainer, batch, t, params, q_dim):
+def _gradient_batch(trainer, batch, t, params):
     _, rel, q = trainer._forward_batch(batch, return_pair_only=True, sparse_loss_targets=True)
     aux, loss = trainer._last_auxiliary, trainer.loss_composer
     # At this fixed checkpoint use the native training objective and the same
@@ -497,12 +496,12 @@ def _gradient_batch(trainer, batch, t, params, q_dim):
                 p81_range_grad_norm=np.nan)
     trainable = tuple(x for x in trainer.model.parameters() if x.requires_grad)
     if ran is not None:
-        pg = _vectors(torch.autograd.grad(post, params, retain_graph=True, allow_unused=True), params, q_dim)
+        pg = _vectors(torch.autograd.grad(post, params, retain_graph=True, allow_unused=True), params)
         grads = torch.autograd.grad(ran, trainable, retain_graph=True, allow_unused=True)
         item["range_grad_norm"] = _grad_norm(grads)
         item["p81_range_grad_norm"] = p81_scale * item["range_grad_norm"]
         by_id = {id(x): g for x, g in zip(trainable, grads, strict=True)}
-        rg = _vectors([by_id[id(x)] for x in params], params, q_dim)
+        rg = _vectors([by_id[id(x)] for x in params], params)
         del by_id, grads
     item["total_grad_norm"] = _grad_norm(torch.autograd.grad(total, trainable, allow_unused=True))
     if not np.isfinite(item["total_grad_norm"]) or not torch.isfinite(total):
@@ -532,14 +531,12 @@ def audit_gradients(trainer, train_loader, folder="retrieval_audit"):
     batches, rows = [], []
     with _probe(trainer, True) as comp:
         params = tuple(comp.kernel_potential.parameters())
-        q_dim = 4 * int(comp.dim)
-        if (params[0] is not comp.kernel_potential[0].weight
-                or params[0].size(1) != 7 * int(comp.dim)
+        if (len(params) != 2 or any(p.shape != (comp.dim, comp.dim) for p in params)
                 or comp.detach_retrieval_weights):
-            raise ValueError("Expected the trainable shared 7d Range potential")
+            raise ValueError("Expected two trainable shared directional projections")
         for batch in tqdm(train_loader, desc="Train gradients"):
             t, _ = coverage.check(trainer, batch)
-            item, values = _gradient_batch(trainer, batch, t, params, q_dim)
+            item, values = _gradient_batch(trainer, batch, t, params)
             batches.append(item)
             rows.extend(values)
             # Release the completed sparse graph before the next snapshot.
@@ -558,7 +555,7 @@ def audit_gradients(trainer, train_loader, folder="retrieval_audit"):
           "/".join(_fmt(info[f"range_grad_p{pct}"]) for pct in (10, 50, 90)),
           "| total above clip threshold", _fmt(info["above_clip_share"]))
     print("Fixed checkpoint, train mode | batch medians | ratio = ||g_range|| / ||g_post|| | cosine excludes norms ≤ 1e-12")
-    for name in ("kernel", "Wq", "Wk"):
+    for name in ("kernel", "input", "output"):
         block = [r for r in rows if r["block"] == name]
         cos = [r["cosine"] for r in block if np.isfinite(r["cosine"])]
         norms = {key: _median([r[key] for r in block if np.isfinite(r[key])])

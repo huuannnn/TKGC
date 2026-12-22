@@ -116,17 +116,11 @@ def group_sort_perm_desc(group_ids: torch.Tensor, scores: torch.Tensor) -> torch
 
 
 class RangeScores:
-    """Packed pure two-tower + symmetric subgraph neural scores over historical (relation, object) pairs.
-
-    The scale is the square root of the encoded width. P4.2 concatenates the
-    general and role vectors, giving width 2d and one dot product per candidate.
-    Optional sparse subgraph interactions `subgraph=(rows, objects, delta)` fuse
-    pre-truncation zero-centered Peer/Cross spherical inner products directly into
-    the pre-cut logits without structural presence bias.
-    C9 uses the historical prior alone.
+    """Packed directional logits with one reusable key per historical (relation, object).
+    C9 alone uses the historical prior. Mask self and Same before selection and loss.
     """
 
-    def __init__(self, pairs, role, num_entities, query, keys, mass, local, *, subgraph=None):
+    def __init__(self, pairs, role, num_entities, query, keys, mass, local):
         self.num_entities = num_entities
         self.selection_trace = None  # Enabled only during a retrieval audit.
         self.relations = pairs[:, 1]
@@ -159,14 +153,6 @@ class RangeScores:
             q_start = q_start + nq
             rd_start = rd_start + width
         scores = torch.cat(blocks) if blocks else mass.new_empty(0)
-        if subgraph is not None and not prior_only and scores.numel():
-            sg_rows, sg_objs, sg_delta = subgraph
-            if sg_rows.numel():
-                sg_found, sg_pos = self.locate(sg_rows, sg_objs)
-                if sg_found.numel():
-                    sg_fin = torch.isfinite(scores[sg_pos])
-                    if sg_fin.any():
-                        scores = scores.index_add(0, sg_pos[sg_fin], sg_delta[sg_found[sg_fin]].to(scores.dtype))
         rows = torch.cat((torch.arange(len(pairs), device=pairs.device), local["row_s"]))
         objects = torch.cat((pairs[:, 0], local["dst_s"]))
         _, excluded = self.locate(rows, objects)
@@ -219,7 +205,7 @@ class RangeScores:
                 tail_rows.append(rows)
                 tail_values.append(fraction)
                 del full, omitted
-            # One normalization over retained scores, with gradients through both towers.
+            # One normalization over retained scores, with gradients through both query and key.
             kept = (block.gather(1, pos) - shift).masked_fill(~keep, -torch.inf).exp()
             weights = kept / kept.sum(1, keepdim=True).masked_fill(~available[:, None], 1)
             selected.append((rows[:, None].expand_as(pos), pos + first, weights, keep))
@@ -1276,7 +1262,7 @@ class WindowDiffusionIndex:
         # (B) Range is independent of the compressed Markov bridge basis.
         if use_role and role_facets > 0 and role_topo is not None:
             if range_selection is None:
-                raise ValueError("Range requires scores from the two-tower encoder")
+                raise ValueError("Range requires scores from the directional encoder")
             row_r, rd_idx_r, mass_r, role_query_tail_mass = range_selection
             dst_r = role_topo["u_dst"][rd_idx_r]
 
