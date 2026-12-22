@@ -143,8 +143,8 @@ class TrueAnswerMasker:
 class TKGLossComposer(nn.Module):
     """Pure Predictive NLL Objective (Zero Auxiliary Temporal KL Losses):
         `L_RELATE(theta) = L_post + gamma * L_base + lambda_r * L_rel + L_range`
-    P5 averages L_range over supported first-occurrence rows before truncation.
-    The base expert retains its full-batch denominator.
+    P5 normalizes L_range over the full batch size `N` across supported first-occurrence rows
+    before truncation so retrieval gradients scale consistently with `L_post` and `L_base`.
 
     Components & Exact Gradient Scope:
     - `L_post` : Filtered mixture NLL `-log P_post(o_i | q_i, E_i) = -log P_post(o_i | q_i) + log P_post(E_i | q_i)`
@@ -154,12 +154,13 @@ class TKGLossComposer(nn.Module):
                  end-to-end differentiable, `L_post` trains the temporal lag kernels directly from predictive
                  likelihood without intermediate KL regularizers. Note that when `E_i != E`, `grad_theta L_post`
                  includes the normalization gradient `grad_theta log P_post(E_i | q_i)`.
-    - `L_base` : Non-copy EM-weighted complementary base NLL `(1 / N) * sum_{i=1}^N r_{non_copy, i} * [-log P_0(o_i | q_i, E_i^{comp})]`
-                 weighted by `gamma` (`base_weight = 0.5`), where `r_{non_copy, i} = sg(1 - P_same(o_i | q_i) / P_post(o_i | q_i))`
-                 and `E_i^{comp} = E \\ ((True_t(q_i) U O_{s_i, r_i}^{win}(<t)) \\ {o_i})` when `complementary_base_loss=True`.
-                 Eliminates expert starvation when historical facets dominate repeat events (`U_0 = (1 / N) * sum_i r_{0,i} << 1`)
-                 without `1 / U_0` moving-target gradient explosion, while tracking `base_utilization` `U_0` and `base_resp_nll`
-                 in `float64` log-space (`0/0`-free `1 / N` normalization).
+    - `L_base` : Full-graph complementary base NLL `(1 / N) * sum_{i=1}^N [-log P_0(o_i | q_i, E_i^{comp})]`
+                 weighted by `gamma` (`base_weight = 0.5`), where
+                 `E_i^{comp} = E \\ ((True_t(q_i) U O_{s_i, r_i}^{win}(<t)) \\ {o_i})` when `complementary_base_loss=True`.
+                 Preserves full `(1 / N)` entity-relation semantic supervision across all graph edges without `r_{non_copy} -> 0`
+                 starvation on repeat snapshots, while masking other in-window copies `O_{s_i, r_i}^{win}(<t) \\ {o_i}` so
+                 `eta_0(q)` learns complementary target directions on novel events. Tracks `base_utilization` `U_0` and
+                 `base_resp_nll` in `float64` log-space.
     - `L_rel`  : Filtered relation prediction NLL (`ConvTransR`), weighted by `lambda_r` (`rel_weight = 0.2`).
     """
 
@@ -170,14 +171,12 @@ class TKGLossComposer(nn.Module):
         auxiliary_weights: Optional[dict[str, float]] = None,
         mask_true_answers: bool = True,
         complementary_base_loss: bool = True,
-        resp_denom_eps: float = 1e-6,
     ):
         super().__init__()
         self.rel_weight = max(float(rel_weight), 0.0)
         self.base_weight = max(float(base_weight), 0.0)
         self.mask_true_answers = bool(mask_true_answers)
         self.complementary_base_loss = bool(complementary_base_loss)
-        self.resp_denom_eps = max(float(resp_denom_eps), 1e-12)
 
         self.rel_loss_fn = nn.CrossEntropyLoss()
         self.auxiliary_weights = dict(auxiliary_weights) if auxiliary_weights is not None else {}
@@ -518,8 +517,10 @@ class TKGLossComposer(nn.Module):
 
     @staticmethod
     def _range_nll(scores, q_to_pair, targets, novel):
-        """Return the conditional mean Range NLL and the number of eligible rows.
+        """Return the `1 / N` batch-normalized Range NLL and the number of eligible rows.
 
+        Divides the sum over eligible first-occurrence rows by full batch size `N = len(targets)`
+        (matching `L_post` and `L_base` so rare novel events do not amplify retrieval gradients by `N / |I|`).
         Each eligible row counts once, even when several rows share a pair.
         Repeats still participate in filtering simultaneous true answers.
         An empty eligible set is reported as unavailable and contributes no loss.
@@ -545,7 +546,7 @@ class TKGLossComposer(nn.Module):
         log_z = negatives.new_empty(scores.order.shape).scatter(0, scores.order, torch.cat(partitions))
         positive = scores.logits[positions[eligible]]
         per_query = F.softplus(log_z[q_to_pair[selected]] - positive)
-        return per_query.mean(), selected.numel()
+        return per_query.sum() / float(targets.size(0)), selected.numel()
 
     def forward(
         self,
@@ -666,21 +667,7 @@ class TKGLossComposer(nn.Module):
                             )
                 else:
                     per_q_base = per_q_base_std
-                full_base_nll = (
-                    self._non_copy_em_weighted_base_nll(
-                        per_q_base,
-                        log_ppost_tgt,
-                        ans_same_log_prob=ans_same_log_prob,
-                        p_ans=p_ans,
-                        o_ans=o_ans,
-                        q_to_pair=q_to_pair,
-                        targets=target_ent,
-                        win_rep=win_rep,
-                        mix_w=mix_w,
-                    )
-                    if self.complementary_base_loss
-                    else per_q_base.mean()
-                )
+                full_base_nll = per_q_base.mean()
                 if self.base_weight > 0.0:
                     base_nll = full_base_nll
                     ent_nll = post_nll + self.base_weight * base_nll
@@ -760,20 +747,7 @@ class TKGLossComposer(nn.Module):
                     )
                 else:
                     per_q_base = per_q_base_std
-                full_base_nll = (
-                    self._non_copy_em_weighted_base_nll(
-                        per_q_base,
-                        log_ppost_tgt,
-                        p_ans=p_ans,
-                        o_ans=o_ans,
-                        q_to_pair=q_to_pair,
-                        targets=target_ent,
-                        win_rep=win_rep,
-                        mix_w=mix_w,
-                    )
-                    if self.complementary_base_loss
-                    else per_q_base.mean()
-                )
+                full_base_nll = per_q_base.mean()
                 if self.base_weight > 0.0:
                     base_nll = full_base_nll
                     ent_nll = post_nll + self.base_weight * base_nll
@@ -859,18 +833,7 @@ class TKGLossComposer(nn.Module):
                     per_q_base = F.cross_entropy(comp_comp_m, target_ent, reduction="none")
                 else:
                     per_q_base = per_q_base_std
-                full_base_nll = (
-                    self._non_copy_em_weighted_base_nll(
-                        per_q_base,
-                        log_ppost_all[ar, target_ent],
-                        q_to_pair=q_to_pair,
-                        targets=target_ent,
-                        win_rep=win_rep,
-                        mix_w=mix_w,
-                    )
-                    if self.complementary_base_loss
-                    else per_q_base.mean()
-                )
+                full_base_nll = per_q_base.mean()
                 if self.base_weight > 0.0:
                     base_nll = full_base_nll
                     ent_nll = post_nll + self.base_weight * base_nll
