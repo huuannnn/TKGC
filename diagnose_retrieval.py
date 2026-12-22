@@ -276,13 +276,14 @@ def audit_retrieval(trainer, test_loader, ent_answers, folder="retrieval_audit")
     return dict(coverage=info, stages=summary, paired=paired, queries=rows)
 
 
-def _vectors(grads):
-    # Same split as InductiveRepresentationComposer._range_scores.
-    q, k = grads[0].chunk(2, dim=1)
-    return {"kernel": torch.cat([g.flatten() for g in grads]), "Wq": q.flatten(), "Wk": k.flatten()}
+def _vectors(grads, params, q_dim):
+    # Same 4d query / 3d key split as InductiveRepresentationComposer._range_scores.
+    full = [torch.zeros_like(p) if g is None else g for g, p in zip(grads, params)]
+    q, k = full[0][:, :q_dim], full[0][:, q_dim:]
+    return {"kernel": torch.cat([g.flatten() for g in full]), "Wq": q.flatten(), "Wk": k.flatten()}
 
 
-def _gradient_batch(trainer, batch, t, params):
+def _gradient_batch(trainer, batch, t, params, q_dim):
     _, _, q = trainer._forward_batch(batch, return_pair_only=True, sparse_loss_targets=True)
     aux, loss = trainer._last_auxiliary, trainer.loss_composer
     p, o, novel = aux["q_to_pair"], q[:, 2], aux["retrieval_novel"]
@@ -297,8 +298,8 @@ def _gradient_batch(trainer, batch, t, params):
         aux["num_unique_pairs"], p, o, mask_true_answers=loss.mask_true_answers,
         dense_fallback_pairs=aux["ans_dense_fallback_pairs"])
     post = per_query.mean()
-    pg = _vectors(torch.autograd.grad(post, params, retain_graph=True))
-    rg = _vectors(torch.autograd.grad(ran, params))
+    pg = _vectors(torch.autograd.grad(post, params, retain_graph=True, allow_unused=True), params, q_dim)
+    rg = _vectors(torch.autograd.grad(ran, params, allow_unused=True), params, q_dim)
     if not torch.isfinite(torch.stack((post, ran))).all():
         raise FloatingPointError(f"Invalid NLL at {t}")
     result = []
@@ -321,11 +322,14 @@ def audit_gradients(trainer, train_loader, folder="retrieval_audit"):
     batches, rows = [], []
     with _probe(trainer, True) as comp:
         params = tuple(comp.kernel_potential.parameters())
-        if params[0] is not comp.kernel_potential[0].weight or comp.detach_retrieval_weights:
-            raise ValueError("Expected the trainable shared Range potential")
+        q_dim = 4 * int(comp.dim)
+        if (params[0] is not comp.kernel_potential[0].weight
+                or params[0].size(1) != 7 * int(comp.dim)
+                or comp.detach_retrieval_weights):
+            raise ValueError("Expected the trainable shared 7d Range potential")
         for batch in tqdm(train_loader, desc="Train gradients"):
             t, _ = coverage.check(trainer, batch)
-            item, values = _gradient_batch(trainer, batch, t, params)
+            item, values = _gradient_batch(trainer, batch, t, params, q_dim)
             batches.append(item)
             rows.extend(values)
             # Release the completed sparse graph before the next snapshot.

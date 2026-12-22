@@ -455,8 +455,8 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
             display_name="w/o Pair-Level Persistence Sojourn Vector in Gate & ConcHead",
             contribution_group="C3: Retrieval & Tilting",
             research_hypothesis=(
-                "Tests mu_L + tangent_shift + kernel_mean_lag in the gate and concentration head. "
-                "Range still receives the tangent shift through its transition."
+                "Tests continuous kernel-weighted Same sojourn mu_K + lag_mean in the gate and concentration head. "
+                "Range still receives lag_mean through its spherical transition."
             ),
             target_regimes=("new_tail", "repeat_in_window"),
             manipulation_check_metric="post_mrr",
@@ -647,7 +647,7 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
             variant_id="E2_global_horizon_K4",
             display_name="Global Dynamics & Retrieval Horizon K = 4 (vs. K = 16)",
             contribution_group="E: Horizon Sensitivity",
-            research_hypothesis="Short global window K = 4 restricts identifiable periods (P <= 2 -> fallback) and window recall.",
+            research_hypothesis="Short global window K = 4 restricts the fixed Fourier period basis (P = 3) and window recall.",
             target_regimes=("repeat_in_window", "new_tail", "all"),
             manipulation_check_metric="all_cand_recall",
             primary_evidence_metric="post_mrr",

@@ -152,10 +152,12 @@ class TKGLossComposer(nn.Module):
                  end-to-end differentiable, `L_post` trains the temporal lag kernels directly from predictive
                  likelihood without intermediate KL regularizers. Note that when `E_i != E`, `grad_theta L_post`
                  includes the normalization gradient `grad_theta log P_post(E_i | q_i)`.
-    - `L_base` : Full-population filtered base NLL `(1 / N) * sum_{i=1}^N [-log P_0(o_i | q_i, E_i)]`
-                 weighted by `gamma` (`base_weight = 0.5`). Eliminates expert starvation when historical facets
-                 dominate repeat events (`U_0 = (1 / N) * sum_i r_{0,i} << 1`), while tracking `base_utilization`
-                 `U_0` and `base_resp_nll` in `float64` log-space (`0/0`-free `1 / N` normalization).
+    - `L_base` : Non-copy EM-weighted complementary base NLL `(1 / N) * sum_{i=1}^N r_{non_copy, i} * [-log P_0(o_i | q_i, E_i^{comp})]`
+                 weighted by `gamma` (`base_weight = 0.5`), where `r_{non_copy, i} = sg(1 - P_same(o_i | q_i) / P_post(o_i | q_i))`
+                 and `E_i^{comp} = E \\ ((True_t(q_i) U O_{s_i, r_i}^{win}(<t)) \\ {o_i})` when `complementary_base_loss=True`.
+                 Eliminates expert starvation when historical facets dominate repeat events (`U_0 = (1 / N) * sum_i r_{0,i} << 1`)
+                 without `1 / U_0` moving-target gradient explosion, while tracking `base_utilization` `U_0` and `base_resp_nll`
+                 in `float64` log-space (`0/0`-free `1 / N` normalization).
     - `L_rel`  : Filtered relation prediction NLL (`ConvTransR`), weighted by `lambda_r` (`rel_weight = 0.2`).
     """
 
@@ -338,7 +340,7 @@ class TKGLossComposer(nn.Module):
         computes for each query `i` with `p = q_to_pair[i]` and `o_i = targets[i]`:
             `-log P_post(o_i | p, E_i) = -log P_post(o_i | p) + log(1 - sum_{o' in A_p \\ {o_i}} P_post(o' | p))`
         in `float64` precision (identically `-log P_post(o_i | p)` whenever `|A_p| == 1` or `not mask_true_answers`).
-        If any multi-answer pair approaches saturation (`sum_{o' in A_p} P_post(o' | p) > 1 - 1e-6`),
+        If any multi-answer pair approaches saturation (`sum_{o' in A_p} P_post(o' | p) > 1 - 1e-11`),
         `dense_fallback_pairs = (fb_pair_ids, fb_dense_log_probs)` supplies exact log-sum-exp over `E \\ A_p`.
         """
         n_q = targets.size(0)
