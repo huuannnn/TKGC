@@ -39,6 +39,20 @@ from losses import TrueAnswerMasker
     return namespace
 
 
+def p3_reference(comp, rel, dyn, subject):
+    """Independent row-wise exponential map for nonzero P3 velocities."""
+    layer = comp.kernel_potential[0]
+    wr, wc, wh, wz, we, wa, _ = layer.weight.split(comp.dim, dim=1)
+    result = []
+    for r, p, h in zip(rel, dyn, subject, strict=True):
+        z = (we @ h) * torch.tanh(wa @ r)
+        u = torch.nn.functional.gelu(wr @ r + wc @ p + wh @ h + wz @ z + layer.bias)
+        v = u - (u @ p) * p / comp.dim
+        theta = v.norm() / math.sqrt(comp.dim)
+        result.append(theta.cos() * p + (theta.sin() / theta) * v)
+    return torch.stack(result)
+
+
 class RangeTests(unittest.TestCase):
     def setUp(self):
         self.role = dict(u_rel=torch.tensor([0, 0, 0, 1]), u_dst=torch.tensor([1, 2, 3, 4]),
@@ -140,7 +154,7 @@ class RangeTests(unittest.TestCase):
                         rd_inv=torch.tensor([0, 2, 0, 0, 1]))
             empty = torch.empty(0, dtype=torch.long)
             ent = (torch.eye(8) * math.sqrt(8)).requires_grad_()
-            rel = torch.randn(2, 8)
+            rel = ns['spherical_project'](torch.randn(2, 8))
             weights = torch.tensor([0.25, 1., 0.75, 0.75, 0.75], requires_grad=True)
             scores = comp._range_scores(
                 torch.tensor([[0, 0], [3, 1]]), role, dict(row_s=empty, dst_s=empty),
@@ -163,7 +177,8 @@ class RangeTests(unittest.TestCase):
                 self.assertEqual(linear.in_features, 7 * comp.dim)
                 key = activation(key_input @ linear.weight[:, 4 * comp.dim:].T)
                 key = ns['spherical_project'](key)
-                query_input = torch.cat((rel, rel, ent[[0, 3]], rel), dim=1)
+                direction = p3_reference(comp, rel, rel, ent[[0, 3]])
+                query_input = torch.cat((rel, direction, ent[[0, 3]], rel), dim=1)
                 query = activation(query_input @ linear.weight[:, :4 * comp.dim].T + linear.bias)
                 rows = torch.tensor([0, 0, 1])
                 expected = (key * query[rows]).sum(1) / math.sqrt(comp.dim)
@@ -416,8 +431,9 @@ class RangeTests(unittest.TestCase):
             torch.testing.assert_close(geo['lag_mean'][3], torch.zeros_like(ent[0]))
             rel, dyn, sub = ent[:4], ent[2:6], ent[4:8]
             out = comp._range_transition(rel, dyn, sub, geo)
-            torch.testing.assert_close(out[[1, 3]], dyn[[1, 3]], rtol=0, atol=0)
-            torch.testing.assert_close(out[[0, 2]].square().sum(1), ent.new_full((2,), 8))
+            p3 = p3_reference(comp, rel, dyn, sub)
+            torch.testing.assert_close(out[[1, 3]], p3[[1, 3]])
+            torch.testing.assert_close(out.square().sum(1), ent.new_full((4,), 8))
             linear = comp.kernel_potential[0]
             we, wa, _ = linear.weight[:, 4 * comp.dim:].split(comp.dim, dim=1)
             expected = (0.25 * (we @ ent[1]) * (wa @ lag_tbl[1]).tanh()
@@ -431,9 +447,55 @@ class RangeTests(unittest.TestCase):
             torch.testing.assert_close(out[0], pole * angle.cos() + v * angle.sin() / angle)
             grad, = torch.autograd.grad(out[0, 0], kernel)
             self.assertTrue(grad.isfinite().all() and grad.norm() > 0)
-            self.assertIs(comp._range_transition(rel, dyn, sub, None), dyn)
+            torch.testing.assert_close(comp._range_transition(rel, dyn, sub, None), p3)
             comp.spherical_manifold = False
             self.assertIs(comp._range_transition(rel, dyn, sub, geo), dyn)
+            self.assertIs(comp._range_transition(rel, dyn, sub, None), dyn)
+
+    def test_p3_without_same_uses_subject_relation_and_shared_weights(self):
+        ns = notebook_model()
+        with torch.random.fork_rng():
+            torch.manual_seed(17)
+            comp = ns['InductiveRepresentationComposer'](2, 8).double().eval()
+            ent = torch.eye(8, dtype=torch.double) * math.sqrt(8)
+            rel = ent[[0, 0, 0]].requires_grad_()
+            dyn = ent[[1, 1, 1]].requires_grad_()
+            subject = ent[[2, 3, 2]].requires_grad_()
+            out = comp._range_transition(rel, dyn, subject, None)
+            torch.testing.assert_close(out, p3_reference(comp, rel, dyn, subject))
+            torch.testing.assert_close(out[0], out[2])
+            self.assertFalse(torch.allclose(out[0], out[1]))
+            torch.testing.assert_close(out.square().sum(1), ent.new_full((3,), 8))
+            weight = comp.kernel_potential[0].weight
+            gw, gs, gr, gd = torch.autograd.grad(out[0, 4], (weight, subject, rel, dyn))
+            for g in (gs, gr, gd):
+                self.assertTrue(g.isfinite().all() and g[0].norm() > 0)
+                torch.testing.assert_close(g[1:], torch.zeros_like(g[1:]))
+            self.assertTrue(gw.isfinite().all())
+            blocks = gw.split(comp.dim, dim=1)
+            self.assertTrue(all(block.norm() > 0 for block in blocks[:6]))
+            self.assertEqual(blocks[6].count_nonzero().item(), 0)
+
+    def test_mixed_transition_routes_gradients_by_same_validity(self):
+        ns = notebook_model()
+        with torch.random.fork_rng():
+            torch.manual_seed(17)
+            comp = ns['InductiveRepresentationComposer'](2, 8).double()
+            ent = torch.eye(8, dtype=torch.double) * math.sqrt(8)
+            rel, dyn, sub = ent[[0, 0]], ent[[1, 1]], ent[[2, 2]]
+            # Independent context leaves isolate the P3 path from P2's own W_e, W_a.
+            z = ent[[4, 5]].requires_grad_()
+            geo = dict(valid=torch.tensor([True, False]), pole=ent[[3, 6]], transition_context=z)
+            out = comp._range_transition(rel, dyn, sub, geo)
+            weight = comp.kernel_potential[0].weight
+            p2_w, p2_z = torch.autograd.grad(out[0, 7], (weight, z), retain_graph=True)
+            p3_w, p3_z = torch.autograd.grad(out[1, 7], (weight, z))
+            self.assertGreater(p2_z[0].norm().item(), 0)
+            self.assertEqual(p2_z[1].count_nonzero().item(), 0)
+            self.assertEqual(p2_w[:, 4 * comp.dim:].count_nonzero().item(), 0)
+            self.assertEqual(p3_z.count_nonzero().item(), 0)
+            self.assertGreater(p3_w[:, 4 * comp.dim:6 * comp.dim].norm().item(), 0)
+            torch.testing.assert_close(out[1], comp._range_transition(rel, dyn, sub, None)[1])
 
     def test_transition_distinguishes_swapped_destinations_with_equal_marginals(self):
         ns = notebook_model()
@@ -488,7 +550,7 @@ class RangeTests(unittest.TestCase):
             torch.testing.assert_close(shuffled['transition_context'], geo['transition_context'])
             dyn = ent[2:4]
             out = comp._range_transition(ent[:2], dyn, ent[4:6], geo)
-            torch.testing.assert_close(out[1], dyn[1], rtol=0, atol=0)
+            torch.testing.assert_close(out[1], p3_reference(comp, ent[:2], dyn, ent[4:6])[1])
             self.assertIsNone(comp._same_geometry({k: v[:0] for k, v in local.items()}, kernel, ent, 2))
 
     def test_transition_zero_velocity_and_range_loss_path(self):
@@ -506,15 +568,21 @@ class RangeTests(unittest.TestCase):
             predict = comp._range_transition
             def capture(r, dyn, subject, geo):
                 out = predict(r, dyn, subject, geo)
-                transitions.append((out, geo))
+                transitions.append((out, geo, r, dyn, subject))
                 return out
             log_kernel = torch.zeros(2, 2, requires_grad=True).log_softmax(1)
             with patch.object(comp, '_range_transition', new=capture):
                 _, _, _, diag = comp(ent, rel, rel, log_kernel,
                                      hist[-1:], hist, pairs)
-            (direction, geo), = transitions
+            (direction, geo, r, dyn, subject), = transitions
             torch.testing.assert_close(geo['mean'][0], 0.5 * (ent[1] + ent[2]))
-            torch.testing.assert_close(direction[1], rel[0])
+            torch.testing.assert_close(direction[1], p3_reference(comp, r, dyn, subject)[1])
+            p3_loss, p3_count = TKGLossComposer._range_nll(
+                diag['range_scores'], torch.tensor([1]), torch.tensor([3]), torch.tensor([True]))
+            self.assertEqual(p3_count, 1)
+            p3_grad, = torch.autograd.grad(p3_loss, direction, retain_graph=True)
+            self.assertTrue(p3_grad.isfinite().all() and p3_grad[1].norm() > 0)
+            torch.testing.assert_close(p3_grad[0], torch.zeros_like(p3_grad[0]))
             loss, count = TKGLossComposer._range_nll(
                 diag['range_scores'], torch.tensor([0]), torch.tensor([3]), torch.tensor([True]))
             self.assertEqual(count, 1)
@@ -531,6 +599,9 @@ class RangeTests(unittest.TestCase):
                 comp.kernel_potential[0].bias.zero_()
             zero = predict(rel, rel, ent[:2], {k: v.detach() for k, v in geo.items()})
             torch.testing.assert_close(zero[0], geo['pole'][0])
+            torch.testing.assert_close(zero[1], rel[1])
+            p3_bias, = torch.autograd.grad(zero[1, 0], comp.kernel_potential[0].bias, retain_graph=True)
+            self.assertTrue(p3_bias.isfinite().all() and p3_bias.norm() > 0)
             grad, = torch.autograd.grad(zero[0, 0], comp.kernel_potential[0].bias)
             self.assertTrue(grad.isfinite().all() and grad.norm() > 0)
 
