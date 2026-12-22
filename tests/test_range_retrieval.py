@@ -1276,14 +1276,83 @@ class RangeTests(unittest.TestCase):
             rel = ent[:2]
             # Pair (0, 0) previously reached entity 1. Projection removes only its axis.
             eta = torch.tensor([[1., 2., 0., 0., 0., 0., 0., 0.]])
-            projected = torch.tensor([[1., 0., 0., 0., 0., 0., 0., 0.]])
             with patch.object(comp, '_range_scores', wraps=comp._range_scores) as score, \
                  patch.object(comp, '_compose_facets', wraps=comp._compose_facets) as compose:
-                comp(ent, rel, rel, torch.zeros(2, 1), [snapshot],
-                     torch.tensor([[0, 0]]), lambda sub, relation: eta)
-            torch.testing.assert_close(score.call_args.args[-1], eta)
+                sub, _, bundle, _ = comp(ent, rel, rel, torch.zeros(2, 1), [snapshot],
+                                         torch.tensor([[0, 0]]), lambda sub, relation: eta)
+            wr, _, wh, _, we, _, _ = comp.kernel_potential[0].weight.split(8, dim=1)
+            expected = eta + ((sub @ wh.T) * (rel[:1] @ wr.T).tanh()) @ we
+            projected = expected - expected[:, 1:2] * torch.eye(8)[1:2]
+            torch.testing.assert_close(score.call_args.args[-1], expected)
+            self.assertIs(score.call_args.args[-1], bundle['precomputed_eta_comp'])
             torch.testing.assert_close(compose.call_args.kwargs['eta_perp'], projected)
-            torch.testing.assert_close(compose.call_args.kwargs['eta_tilt'], projected / math.sqrt(2))
+            torch.testing.assert_close(compose.call_args.kwargs['eta_tilt'],
+                                       projected / (1 + projected.square().sum(-1, keepdim=True)).sqrt())
+
+    def test_p92_full_base_logits_and_gradients_without_history(self):
+        ns = notebook_model()
+        with torch.random.fork_rng():
+            torch.manual_seed(29)
+            comp = ns['InductiveRepresentationComposer'](2, 8).double().eval()
+            decoder = ns['ConvTransE'](embedding_dim=8).double().eval()
+            ent = ns['spherical_project'](torch.randn(7, 8, dtype=torch.double))
+            rel = ns['spherical_project'](torch.randn(2, 8, dtype=torch.double))
+            pairs = torch.tensor([[0, 0], [0, 1], [3, 1]])
+            sub, relation, bundle, diag = comp(ent, rel, rel, rel.new_empty(2, 0), [], pairs,
+                                                decoder.encode_pair_representations)
+            self.assertIs(diag['entity_state'], ent)
+            post, base = decoder.forward_facets(sub, relation, ent, bundle)
+            layer = comp.kernel_potential[0]
+            wr, _, wh, _, we, _, _ = layer.weight.split(8, dim=1)
+            # Independent candidate-side formula for all entities, including absent targets.
+            role = (sub @ wh.T) * (relation @ wr.T).tanh()
+            conv = decoder.encode_pair_representations(sub, relation)
+            ref = (conv @ ent.T + role @ (ent @ we.T).T) / math.sqrt(8)
+            torch.testing.assert_close(base, ref, rtol=1e-10, atol=1e-12)
+            torch.testing.assert_close(post, ref.log_softmax(-1))
+            targets = torch.tensor([6, 5, 4])
+            params = (layer.weight, decoder.eta_proj.weight)
+            actual = torch.autograd.grad(torch.nn.functional.cross_entropy(base, targets), params)
+            expected = torch.autograd.grad(torch.nn.functional.cross_entropy(ref, targets), params)
+            torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-12)
+            self.assertEqual([i for i, g in enumerate(actual[0].split(8, dim=1)) if g.count_nonzero()],
+                             [0, 2, 4])  # W_r, W_h and W_e only
+            self.assertGreater(actual[1].norm().item(), 0.)
+
+    def test_p92_range_reuses_role_and_receives_base_gradient_path(self):
+        ns = notebook_model()
+        with torch.random.fork_rng():
+            torch.manual_seed(41)
+            comp = ns['InductiveRepresentationComposer'](2, 8, role_facets=4).double().train()
+            decoder = ns['ConvTransE'](embedding_dim=8).double().eval()
+            ent = ns['spherical_project'](torch.randn(7, 8, dtype=torch.double))
+            rel = ns['spherical_project'](torch.randn(2, 8, dtype=torch.double))
+            # Subject 0 has no local edges. Only objects 1, 2 and 3 are in Range.
+            history = [SimpleNamespace(edge_index=torch.tensor([[4, 4, 5], [1, 2, 3]]),
+                                       edge_attr=torch.zeros(3, dtype=torch.long))]
+            linear = comp.kernel_potential[0]
+            with patch.object(linear, 'role_query', wraps=linear.role_query) as role, \
+                 patch.object(comp, '_range_scores', wraps=comp._range_scores) as retrieve, \
+                 patch.object(ns['history_ops'], 'RangeScores', wraps=RangeScores) as pack:
+                sub, relation, bundle, diag = comp(ent, rel, rel, rel.new_zeros(2, 1), history,
+                                                   torch.tensor([[0, 0]]), decoder.encode_pair_representations)
+            role.assert_called_once()
+            eta = bundle['precomputed_eta_comp']
+            shared = retrieve.call_args.kwargs['role_query']
+            self.assertIs(eta, retrieve.call_args.args[-1])
+            torch.testing.assert_close(pack.call_args.args[3][:, 8:], shared)
+            torch.testing.assert_close(eta, decoder.encode_pair_representations(sub, relation)
+                                       + shared @ linear.weight[:, 32:40])
+            scores = diag['range_scores']
+            self.assertEqual(scores.rd_keys.tolist(), [1, 2, 3])
+            loss, count = TKGLossComposer._range_nll(scores, torch.tensor([0]), torch.tensor([2]),
+                                                      torch.tensor([True]))
+            self.assertEqual(count, 1)
+            grad, = torch.autograd.grad(loss, eta, retain_graph=True)
+            # Isolate the Range -> eta -> W_e path from direct key and role gradients.
+            via_eta, = torch.autograd.grad(eta, linear.weight, grad)
+            torch.testing.assert_close(via_eta[:, 32:40], shared.T @ grad)
+            self.assertGreater(via_eta[:, 32:40].norm().item(), 0.)
 
     def test_transition_geometry_and_exponential_map(self):
         ns = notebook_model()
