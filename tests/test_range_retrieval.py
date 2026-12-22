@@ -11,6 +11,7 @@ from unittest.mock import patch
 import torch
 
 from dataset import TKGDataset
+from evaluation import HistoricalRegimeEvaluator, build_filter_answers_from_quads
 from history_ops import RangeScores
 from losses import TKGLossComposer, TrueAnswerMasker
 from trainer import Trainer
@@ -185,6 +186,96 @@ class FunctionalModelTests(unittest.TestCase):
                 torch.testing.assert_close(total, torch.ones_like(total))
 
 
+class SharedRankingTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name) / 'toy'
+        path.mkdir()
+        (path / 'stat.txt').write_text('5 2 4\n')
+        (path / 'train.txt').write_text('0 0 1 0\n0 0 2 1\n')
+        (path / 'test.txt').write_text('0 0 2 2\n0 0 3 2\n0 0 3 2\n0 0 1 3\n')
+        self.ds = TKGDataset(dataset='toy', data_root=folder.name, mode='test',
+                             add_inverse=False, max_global_len=1, history_len=1)
+        self.batches = [self.ds.collate_fn([self.ds[i]]) for i in (1, 0)]
+        self.answers = build_filter_answers_from_quads(self.ds.test_quads)
+        self.messages = []
+        logger = SimpleNamespace(get_log_dir=lambda: folder.name, log=lambda tag, msg: self.messages.append(msg))
+
+        class FixedModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.scores = torch.nn.Parameter(torch.tensor([0., 1., 2., 3., 2.]))
+                self.dropout = torch.nn.Dropout()
+                self.times = []
+
+            def forward(self, target_quads, target_time, **kwargs):
+                if self.training or torch.is_grad_enabled():
+                    raise RuntimeError('Expected no-grad evaluation')
+                self.times.append(target_time)
+                n = len(target_quads)
+                return self.scores.expand(n, -1), self.scores[:2].expand(n, -1)
+
+        self.model = FixedModel()
+        self.model.dropout.eval()
+        self.trainer = Trainer(self.model, logger, {}, dict(notebook_model()['train_config'], device='cpu'), {})
+
+    def run_reports(self, batches):
+        return self.trainer.test(iter(batches), *self.answers, regime_dataset=self.ds)
+
+    def test_one_forward_per_snapshot_same_filtered_ranks_and_query_order(self):
+        metrics = self.run_reports(self.batches)
+        report = metrics['regime_report']
+        self.assertEqual(self.model.times, [3, 2])
+        self.assertTrue(self.model.training)
+        self.assertFalse(self.model.dropout.training)
+        self.assertTrue(report['coverage']['full'])
+        self.assertEqual(report['coverage']['evaluated'], 4)
+        self.assertEqual(report['coverage']['batches_skipped'], 0)
+        # At t=2, answer 3 is filtered for 2. The tie with 4 favors 2.
+        self.assertEqual([(x['t'], x['o'], x['rank'], x['regime']) for x in report['records']], [
+            (3, 1, 4, 'repeat_out_window'), (2, 2, 1, 'repeat_in_window'),
+            (2, 3, 1, 'new_tail'), (2, 3, 1, 'new_tail')])
+        self.assertNotEqual(metrics['entity']['raw']['mrr'], metrics['entity']['filter']['mrr'])
+        for key, value in metrics['entity']['filter'].items():
+            self.assertEqual(report['groups']['all'][key], value)
+        self.assertEqual(metrics['entity']['filter']['mrr'], 0.8125)
+        self.assertAlmostEqual(metrics['entity']['filter']['mrr_se'], 0.1875)
+        self.assertEqual(report['macro_mrr'], 0.75)
+        self.assertTrue(math.isnan(report['by_regime']['unseen_pair']['mrr']))
+        self.assertTrue(math.isnan(report['by_regime']['repeat_out_window']['mrr_se']))
+        self.assertIn('0.812500', next(line for line in self.messages if line.startswith('all ')))
+        self.assertIn('0.812500', next(line for line in self.messages if line.startswith('Entity Filter')))
+        self.assertEqual(metrics['relation']['filter']['count'], 4)
+
+    def test_partial_and_empty_loaders_report_coverage(self):
+        report = self.run_reports(self.batches[:1])['regime_report']
+        self.assertFalse(report['coverage']['full'])
+        self.assertEqual(report['coverage']['skipped'], 3)
+        self.assertEqual(report['coverage']['batches_skipped'], 1)
+        self.assertIn('Partial Test Evaluation', HistoricalRegimeEvaluator.format_report(report))
+        empty = self.run_reports([])
+        self.assertTrue(math.isnan(empty['regime_report']['macro_mrr']))
+        self.assertTrue(math.isnan(empty['entity']['filter']['mrr']))
+        self.assertEqual(empty['regime_report']['coverage']['evaluated'], 0)
+
+    def test_noncausal_and_duplicate_snapshots_fail_and_restore_mode(self):
+        batch = self.batches[0]
+        with self.assertRaisesRegex(ValueError, 'Non-causal'):
+            self.run_reports([(*batch[:-1], [[batch[5][0]]])])
+        self.assertEqual(self.model.times, [])
+        with self.assertRaisesRegex(ValueError, 'Duplicate'):
+            self.run_reports([batch, batch])
+        self.assertTrue(self.model.training)
+        self.assertFalse(self.model.dropout.training)
+
+    def test_standalone_calls_remain_available(self):
+        metrics = self.trainer.test(self.batches, *self.answers)
+        self.assertNotIn('regime_report', metrics)
+        report = self.trainer.test_by_regime(self.batches, self.ds, self.answers[0], log_report=False)
+        self.assertEqual(metrics['entity']['filter']['mrr'], report['groups']['all']['mrr'])
+
+
 class RangeTests(unittest.TestCase):
     def setUp(self):
         self.role = dict(u_rel=torch.tensor([0, 0, 0, 1]), u_dst=torch.tensor([1, 2, 3, 4]),
@@ -217,7 +308,7 @@ class RangeTests(unittest.TestCase):
         novel = torch.tensor([True, False, True, True])
         loss, count = TKGLossComposer._range_nll(self.scores, q, o, novel)
         self.assertEqual(count, 1)
-        expected = math.log1p(math.exp(-5)) / q.numel()
+        expected = math.log1p(math.exp(-5))
         self.assertAlmostEqual(loss.item(), expected, places=6)
         loss.backward()
         self.assertEqual(self.keys.grad[1].item(), 0)
@@ -228,7 +319,7 @@ class RangeTests(unittest.TestCase):
         empty = torch.zeros_like(novel)
         self.assertEqual(TKGLossComposer._range_nll(self.scores, q, o, empty), (None, 0))
 
-    def test_batch_denominator_scales_value_and_gradients(self):
+    def test_p5_ineligible_rows_do_not_dilute_value_or_gradients(self):
         # Same two eligible answers sharing one pair. Add a repeat in another
         # pair and an unsupported novel answer, leaving the filtered logits intact.
         q = torch.tensor([1, 1, 2, 3])
@@ -237,12 +328,26 @@ class RangeTests(unittest.TestCase):
         short, n_short = TKGLossComposer._range_nll(self.scores, q[:2], o[:2], novel[:2])
         full, n_full = TKGLossComposer._range_nll(self.scores, q, o, novel)
         self.assertEqual((n_short, n_full), (2, 2))
-        torch.testing.assert_close(full, short / 2)
+        expected = (math.log1p(math.exp(-10)) + math.log1p(math.exp(-5))) / 2
+        self.assertAlmostEqual(full.item(), expected, places=6)
+        torch.testing.assert_close(full, short)
         params = (self.query, self.keys)
         grad_short = torch.autograd.grad(short, params, retain_graph=True)
         grad_full = torch.autograd.grad(full, params)
         for a, b in zip(grad_short, grad_full):
-            torch.testing.assert_close(b, a / 2)
+            torch.testing.assert_close(b, a)
+
+    def test_p5_counts_duplicate_rows_and_rows_without_negatives(self):
+        # Pair 1 has two copies of object 3 and a simultaneous repeat of 2.
+        # Pair 4 has no negatives. Its zero NLL still contributes to the count.
+        q = torch.tensor([1, 1, 1, 4, 3])
+        o = torch.tensor([3, 3, 2, 3, 5])
+        novel = torch.tensor([True, True, False, True, True])
+        loss, count = TKGLossComposer._range_nll(self.scores, q, o, novel)
+        self.assertEqual(count, 3)
+        self.assertAlmostEqual(loss.item(), 2 * math.log1p(math.exp(-5)) / 3, places=6)
+        self.assertEqual(TKGLossComposer._range_nll(self.scores, q[-1:], o[-1:], novel[-1:]), (None, 0))
+        self.assertEqual(TKGLossComposer._range_nll(self.scores, q[:0], o[:0], novel[:0]), (None, 0))
 
     def test_no_negatives(self):
         loss, count = TKGLossComposer._range_nll(
@@ -988,6 +1093,12 @@ class RangeTests(unittest.TestCase):
             self.assertEqual(components['range_novel_count'].item(), 6)
             self.assertEqual(components['range_supported_count'].item(), 2)
             torch.testing.assert_close(loss.detach(), components['predictive'] + components['range_nll'])
+            no_novel = dict(aux, retrieval_novel=torch.zeros_like(aux['retrieval_novel']))
+            skipped, skipped_parts = trainer.loss_composer(None, rel, q, no_novel)
+            self.assertEqual(skipped_parts['range_supported_count'].item(), 0)
+            self.assertTrue(skipped_parts['range_nll'].isnan())
+            torch.testing.assert_close(skipped.detach(), components['predictive'])
+            torch.testing.assert_close(skipped_parts['eval_nll'], components['eval_nll'])
             retrieval, _ = TKGLossComposer._range_nll(scores, aux['q_to_pair'], q[:,2], aux['retrieval_novel'])
             weight = model.inductive_composer.kernel_potential[0].weight
             grad, = torch.autograd.grad(retrieval, weight, retain_graph=True)

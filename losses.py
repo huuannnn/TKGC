@@ -143,8 +143,8 @@ class TrueAnswerMasker:
 class TKGLossComposer(nn.Module):
     """Pure Predictive NLL Objective (Zero Auxiliary Temporal KL Losses):
         `L_RELATE(theta) = L_post + gamma * L_base + lambda_r * L_rel + L_range`
-    L_range sums filtered NLLs of supported first occurrences and divides by
-    the full training query count, including repeats and unsupported targets.
+    P5 averages L_range over supported first-occurrence rows before truncation.
+    The base expert retains its full-batch denominator.
 
     Components & Exact Gradient Scope:
     - `L_post` : Filtered mixture NLL `-log P_post(o_i | q_i, E_i) = -log P_post(o_i | q_i) + log P_post(E_i | q_i)`
@@ -518,9 +518,10 @@ class TKGLossComposer(nn.Module):
 
     @staticmethod
     def _range_nll(scores, q_to_pair, targets, novel):
-        """Return the batch-normalized Range term and its eligible query count.
+        """Return the conditional mean Range NLL and the number of eligible rows.
 
-        Each target row counts once in N, even when several rows share a pair.
+        Each eligible row counts once, even when several rows share a pair.
+        Repeats still participate in filtering simultaneous true answers.
         An empty eligible set is reported as unavailable and contributes no loss.
         """
         if novel.dtype != torch.bool or novel.shape != targets.shape:
@@ -544,7 +545,7 @@ class TKGLossComposer(nn.Module):
         log_z = negatives.new_empty(scores.order.shape).scatter(0, scores.order, torch.cat(partitions))
         positive = scores.logits[positions[eligible]]
         per_query = F.softplus(log_z[q_to_pair[selected]] - positive)
-        return per_query.sum() / targets.numel(), selected.numel()
+        return per_query.mean(), selected.numel()
 
     def forward(
         self,

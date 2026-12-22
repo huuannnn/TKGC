@@ -747,39 +747,54 @@ class Trainer:
             f"Hits@10: {metrics['hits@10']:.6f}",
         )
 
+    @torch.no_grad()
     def test(
         self,
         test_loader,
         ent_answers: Optional[dict] = None,
         rel_answers: Optional[dict] = None,
         ks: tuple[int, ...] = (1, 3, 10),
+        *,
+        regime_dataset=None,
     ) -> dict:
+        """Optionally report historical regimes from the same filtered entity ranks."""
         self._reset_peak_vram()
-        self.model.eval()
-        evaluator = (
-            self.evaluator
-            if tuple(self.evaluator.ks) == tuple(ks)
-            else RankingEvaluator(ks=ks)
-        )
-
-        start_time = time.time()
-        ranks = evaluator.collect_ranks(
-            loader=test_loader,
-            forward_batch_fn=self._forward_batch,
-            ent_answers=ent_answers,
-            rel_answers=rel_answers,
-        )
-        test_time = time.time() - start_time
+        evaluator = self.evaluator if tuple(self.evaluator.ks) == tuple(ks) else RankingEvaluator(ks=ks)
+        regimes = HistoricalRegimeEvaluator(regime_dataset, ks) if regime_dataset is not None else None
+        modes = [(m, m.training) for m in self.model.modules()]
+        try:
+            self.model.eval()
+            start_time = time.time()
+            if regimes is None:
+                ranks = evaluator.collect_ranks(
+                    loader=test_loader, forward_batch_fn=self._forward_batch,
+                    ent_answers=ent_answers, rel_answers=rel_answers,
+                )
+            else:
+                ranks, snapshots, coverage = regimes.collect_ranks(
+                    self, test_loader, evaluator, ent_answers, rel_answers
+                )
+            test_time = time.time() - start_time
+        finally:
+            for module, mode in modes:
+                module.training = mode
 
         metrics = evaluator.summarize_ranks(ranks)
         metrics["test_time"] = test_time
-
         self.logger.log("TEST", f"Ranking test completed in {test_time:.2f}s")
         self._log_filter_metrics("Entity", metrics["entity"]["filter"])
         self._log_filter_metrics("Relation", metrics["relation"]["filter"])
         self._log_vram("Test")
 
+        if regimes is not None:
+            report = regimes.summarize_filtered(ranks["ent_filter"], snapshots, coverage)
+            metrics["regime_report"] = report
+            self._log_regime_report(report)
         return metrics
+
+    def _log_regime_report(self, report):
+        for line in HistoricalRegimeEvaluator.format_report(report).splitlines():
+            self.logger.log("TEST", line)
 
     def test_by_regime(
         self,
@@ -797,8 +812,7 @@ class Trainer:
             ent_answers=ent_answers,
         )
         if log_report and self.logger is not None:
-            for line in HistoricalRegimeEvaluator.format_report(report).splitlines():
-                self.logger.log("TEST", line)
+            self._log_regime_report(report)
         return report
 
     @property

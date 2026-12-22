@@ -7,7 +7,7 @@ from unittest.mock import patch
 import numpy as np
 import torch
 from tqdm.auto import tqdm
-from evaluation import HistoricalRegimeEvaluator, RankingEvaluator, compute_filtered_ranks
+from evaluation import HistoricalRegimeEvaluator, RankingEvaluator, SnapshotCoverage, compute_filtered_ranks
 
 
 def _save(folder, name, rows):
@@ -48,50 +48,18 @@ def _probe(trainer, training):
                 trainer._last_auxiliary, model.last_auxiliary = old
 
 
-class _Coverage:
+class _Coverage(SnapshotCoverage):
     def __init__(self, loader, split):
-        ds = self.ds = loader.dataset
-        if ds.mode != split:
-            raise ValueError(f"Expected {split}_loader, got {ds.mode}")
-        self.index = {int(t): i for i, t in enumerate(ds.joint_times)}
-        self.expected = {int(ds.joint_times[i]): ds.msg_graph.get_snapshot(i).edge_attr.numel()
-                         for i in ds.target_indices}
-        self.seen = set()
-        self.n = 0
-
-    def check(self, trainer, batch):
-        local, q, _, lt, t, glob, gt = trainer._prepare_batch(batch)
-        t = int(t)
-        if t in self.seen or t not in self.expected:
-            raise ValueError(f"Duplicate or unexpected snapshot {t}")
-        graph = self.ds.msg_graph
-        if not torch.equal(q.cpu(), graph.get_quadruples_at(self.index[t]).cpu()):
-            raise ValueError(f"Snapshot mismatch at {t}")
-        for graphs, times in ((local, lt), (glob, gt)):
-            if graphs is None or times is None or len(graphs) != len(times):
-                raise ValueError(f"Missing history timestamps at {t}")
-            for g, stamp in zip(graphs, times):
-                stamp = int(stamp)
-                if stamp >= t:
-                    raise ValueError(f"Non-causal history {stamp} at {t}")
-                ref = graph.get_snapshot(self.index[stamp])
-                if g is not ref and not (torch.equal(g.edge_index.cpu(), ref.edge_index.cpu())
-                                         and torch.equal(g.edge_attr.cpu(), ref.edge_attr.cpu())):
-                    raise ValueError(f"History mismatch at {stamp}")
-        self.seen.add(t)
-        self.n = self.n + len(q)
-        return t, int(min(gt or lt or [t]))
+        super().__init__(loader.dataset, split)
 
     def report(self, n_eval, batches_eval):
-        n, b = sum(self.expected.values()), len(self.expected)
-        full = n == self.n == n_eval and b == len(self.seen) == batches_eval and n > 0
-        split = self.ds.mode
+        info = super().report(n_eval, batches_eval)
+        n, b = info["expected"], info["batches_expected"]
+        full, split = info["full"], info["split"]
         label = ("Full Test Split" if full else "Partial Test Evaluation") if split == "test" else "Train gradients"
         print(f"{label} | expected/seen/evaluated/skipped | queries {n}/{self.n}/{n_eval}/{n-n_eval}"
               f" | batches {b}/{len(self.seen)}/{batches_eval}/{b-batches_eval} | history < t verified")
-        return dict(split=split, expected=n, seen=self.n, evaluated=n_eval, skipped=n-n_eval,
-                    batches_expected=b, batches_seen=len(self.seen), batches_evaluated=batches_eval,
-                    batches_skipped=b-batches_eval, full=full)
+        return info
 
 
 @contextmanager

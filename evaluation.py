@@ -169,18 +169,20 @@ def compute_filtered_ranks(
 
 def compute_mrr(ranks: torch.Tensor) -> float:
     if ranks.numel() == 0:
-        return 0.0
-    return torch.mean(1.0 / ranks.float()).item()
+        return float("nan")
+    return ranks.double().reciprocal().mean().item()
 
 
 def compute_hits_at_k(ranks: torch.Tensor, k: int) -> float:
     if ranks.numel() == 0:
-        return 0.0
-    return torch.mean((ranks <= k).float()).item()
+        return float("nan")
+    return (ranks <= k).double().mean().item()
 
 
 def compute_ranking_metrics(ranks: torch.Tensor, ks: tuple[int, ...] = (1, 3, 10)) -> dict[str, float]:
-    metrics = {"mrr": compute_mrr(ranks)}
+    n = ranks.numel()
+    se = ranks.double().reciprocal().std().item() / n**0.5 if n > 1 else float("nan")
+    metrics = {"count": n, "mrr": compute_mrr(ranks), "mrr_se": se}
     for k in ks:
         metrics[f"hits@{k}"] = compute_hits_at_k(ranks, k)
     return metrics
@@ -293,6 +295,54 @@ class RankingEvaluator:
         }
 
 
+class SnapshotCoverage:
+    """Verify snapshot identities, chronological histories and evaluation coverage."""
+
+    def __init__(self, dataset, split):
+        ds = self.ds = dataset
+        if ds.mode != split:
+            raise ValueError(f"Expected {split}_loader, got {ds.mode}")
+        self.index = {int(t): i for i, t in enumerate(ds.joint_times)}
+        self.expected = {int(ds.joint_times[i]): ds.msg_graph.get_snapshot(i).edge_attr.numel()
+                         for i in ds.target_indices}
+        self.seen = set()
+        self.n = 0
+
+    def check(self, trainer, batch):
+        local, q, _, lt, t, glob, gt = trainer._prepare_batch(batch)
+        t = int(t)
+        if t in self.seen or t not in self.expected:
+            raise ValueError(f"Duplicate or unexpected snapshot {t}")
+        graph = self.ds.msg_graph
+        if not torch.equal(q.cpu(), graph.get_quadruples_at(self.index[t]).cpu()):
+            raise ValueError(f"Snapshot mismatch at {t}")
+        histories = [(local, lt)]
+        if len(batch) == 8:
+            histories.append((glob, gt))
+        for graphs, times in histories:
+            if graphs is None or times is None or len(graphs) != len(times):
+                raise ValueError(f"Missing history timestamps at {t}")
+            for g, stamp in zip(graphs, times):
+                stamp = int(stamp)
+                if stamp >= t:
+                    raise ValueError(f"Non-causal history {stamp} at {t}")
+                ref = graph.get_snapshot(self.index[stamp])
+                if g is not ref and not (torch.equal(g.edge_index.cpu(), ref.edge_index.cpu())
+                                         and torch.equal(g.edge_attr.cpu(), ref.edge_attr.cpu())):
+                    raise ValueError(f"History mismatch at {stamp}")
+        self.seen.add(t)
+        self.n = self.n + len(q)
+        return t, int(min(gt or lt or [t]))
+
+    def report(self, n_eval, batches_eval):
+        n, b = sum(self.expected.values()), len(self.expected)
+        full = n == self.n == n_eval and b == len(self.seen) == batches_eval and n > 0
+        split = self.ds.mode
+        return dict(split=split, expected=n, seen=self.n, evaluated=n_eval, skipped=n-n_eval,
+                    batches_expected=b, batches_seen=len(self.seen), batches_evaluated=batches_eval,
+                    batches_skipped=b-batches_eval, full=full)
+
+
 class HistoricalRegimeEvaluator:
     """Evaluate entity prediction broken down by causal historical regimes (< t).
 
@@ -382,6 +432,39 @@ class HistoricalRegimeEvaluator:
             "object_in_rel_range": idx["ro_first"].get((r, o), inf) < t,
         }
 
+    def collect_ranks(self, trainer, loader, evaluator, ent_answers, rel_answers, show_progress=True):
+        """Keep the exact query order and history boundary of each ranked snapshot."""
+        coverage = SnapshotCoverage(self.dataset, "test")
+        snapshots = []
+
+        def forward(batch):
+            t, start = coverage.check(trainer, batch)
+            ent, rel, quads = trainer._forward_batch(batch)
+            rows = quads.detach().cpu()
+            if not torch.equal(rows, batch[2][0].cpu()):
+                raise ValueError(f"Forward changed query order at {t}")
+            snapshots.append((rows, start))
+            return ent, rel, quads
+
+        ranks = evaluator.collect_ranks(
+            loader=loader, forward_batch_fn=forward, ent_answers=ent_answers,
+            rel_answers=rel_answers, show_progress=show_progress,
+        )
+        counts = coverage.report(ranks["ent_filter"].numel(), len(snapshots))
+        if counts["evaluated"] != counts["seen"]:
+            raise ValueError("Filtered ranks and observed queries have different lengths")
+        return ranks, snapshots, counts
+
+    def summarize_filtered(self, filtered_ranks, snapshots, coverage):
+        """Classify the rows used for entity filtering, without a second model pass."""
+        records = []
+        chunks = filtered_ranks.split([len(rows) for rows, _ in snapshots])
+        for (rows, start), ranks in zip(snapshots, chunks, strict=True):
+            for (s, r, o, t), rank in zip(rows.tolist(), ranks.tolist(), strict=True):
+                info = self.classify_query(s, r, o, t, start)
+                records.append(dict(info, rank=float(rank), relation_id=r, s=s, o=o, t=t, window_start=start))
+        return dict(self._summarize_records(records), coverage=coverage)
+
     @torch.no_grad()
     def evaluate(
         self,
@@ -390,63 +473,21 @@ class HistoricalRegimeEvaluator:
         ent_answers: Optional[dict] = None,
         show_progress: bool = False,
     ) -> dict[str, Any]:
-        trainer.model.eval()
-        records: list[dict[str, Any]] = []
-        iterator = (
-            tqdm(loader, desc="Regime Evaluation", leave=False, file=sys.stdout)
-            if show_progress
-            else loader
-        )
-
-        for batch in iterator:
-            (
-                history_graphs,
-                target_quads,
-                _history_triples,
-                history_times,
-                _target_time,
-                global_history,
-                global_history_times,
-            ) = trainer._prepare_batch(batch)
-            ent_score, _rel_score, target_quads = trainer._forward_batch(batch)
-
-            targets = target_quads[:, 2]
-            ent_filter = (
-                RankingEvaluator.lookup_entity_answers(target_quads, ent_answers)
-                if ent_answers is not None
-                else None
+        """Standalone evaluation. Use Trainer.test with regime_dataset for both reports."""
+        modes = [(m, m.training) for m in trainer.model.modules()]
+        try:
+            trainer.model.eval()
+            ranks, snapshots, coverage = self.collect_ranks(
+                trainer, loader, RankingEvaluator(self.ks), ent_answers, None, show_progress
             )
-            ranks = compute_filtered_ranks(ent_score, targets, ent_filter).detach().cpu().numpy()
-
-            times_ref = global_history_times if global_history_times else history_times
-            t_val = int(target_quads[0, 3].item())
-            window_start = int(min(times_ref)) if times_ref else t_val
-
-            for (s, r, o, t), rk in zip(target_quads.detach().cpu().tolist(), ranks.tolist()):
-                info = self.classify_query(int(s), int(r), int(o), int(t), window_start)
-                info["rank"] = float(rk)
-                info["relation_id"] = int(r)
-                records.append(info)
-
-        return self._summarize_records(records)
+            return self.summarize_filtered(ranks["ent_filter"], snapshots, coverage)
+        finally:
+            for module, mode in modes:
+                module.training = mode
 
     def _metrics_for_subset(self, subset: list[dict[str, Any]], total: int) -> dict[str, float]:
-        n = len(subset)
-        if n == 0:
-            base = {"count": 0, "share": 0.0, "mrr": 0.0}
-            for k in self.ks:
-                base[f"hits@{k}"] = 0.0
-            return base
-
-        arr = np.asarray([row["rank"] for row in subset], dtype=np.float64)
-        out: dict[str, float] = {
-            "count": n,
-            "share": n / max(total, 1),
-            "mrr": float(np.mean(1.0 / arr)),
-        }
-        for k in self.ks:
-            out[f"hits@{k}"] = float(np.mean(arr <= k))
-        return out
+        ranks = torch.tensor([row["rank"] for row in subset], dtype=torch.float64, device="cpu")
+        return dict(compute_ranking_metrics(ranks, self.ks), share=len(subset) / total if total else float("nan"))
 
     def _summarize_records(self, records: list[dict[str, Any]]) -> dict[str, Any]:
         total = len(records)
@@ -468,29 +509,41 @@ class HistoricalRegimeEvaluator:
             "unseen_pair (cold_subject)": self._metrics_for_subset(unseen_subj, total),
         }
 
+        present = [m for m in by_regime.values() if m["count"]]
+        n = len(present)
+        macro_mrr = sum(m["mrr"] for m in present) / n if n else float("nan")
+        macro_se = sum(m["mrr_se"] ** 2 for m in present)**0.5 / n if n else float("nan")
         return {
             "by_regime": by_regime,
             "groups": macro_groups,
             "records": records,
+            "macro_mrr": macro_mrr,
+            "macro_mrr_se": macro_se,
+            "nonempty_regimes": n,
         }
 
     @staticmethod
     def format_report(report: dict[str, Any]) -> str:
-        lines = [
-            f"{'Regime / Group':<28} | {'Count':>7} | {'Share':>7} | {'MRR':>8} | {'H@1':>8} | {'H@3':>8} | {'H@10':>8}",
-            "-" * 90,
-        ]
-        for reg, m in report["by_regime"].items():
+        lines = []
+        coverage = report.get("coverage")
+        if coverage:
+            label = "Full Test Split" if coverage["full"] else "Partial Test Evaluation"
             lines.append(
-                f"{reg:<28} | {int(m['count']):>7d} | {m['share']*100:>6.2f}% | "
-                f"{m['mrr']:>8.4f} | {m.get('hits@1', 0.0):>8.4f} | "
-                f"{m.get('hits@3', 0.0):>8.4f} | {m.get('hits@10', 0.0):>8.4f}"
+                f"{label} | expected/seen/evaluated/skipped | "
+                f"queries {coverage['expected']}/{coverage['seen']}/{coverage['evaluated']}/{coverage['skipped']} | "
+                f"batches {coverage['batches_expected']}/{coverage['batches_seen']}/"
+                f"{coverage['batches_evaluated']}/{coverage['batches_skipped']}"
             )
-        lines.append("-" * 90)
-        for grp, m in report["groups"].items():
-            lines.append(
-                f"{grp:<28} | {int(m['count']):>7d} | {m['share']*100:>6.2f}% | "
-                f"{m['mrr']:>8.4f} | {m.get('hits@1', 0.0):>8.4f} | "
-                f"{m.get('hits@3', 0.0):>8.4f} | {m.get('hits@10', 0.0):>8.4f}"
-            )
+        header = (f"{'Regime / Group':<29} | {'Count':>7} | {'Share':>7} | {'MRR':>8} | "
+                  f"{'MRR SE':>8} | {'H@1':>8} | {'H@3':>8} | {'H@10':>8}")
+        lines.append(header)
+        for groups in (report["by_regime"], report["groups"]):
+            lines.append("-" * len(header))
+            for name, m in groups.items():
+                flag = "*" if 0 < m["count"] < 50 else ""
+                values = " | ".join(f"{m.get(k, float('nan')):8.6f}"
+                                    for k in ("mrr", "mrr_se", "hits@1", "hits@3", "hits@10"))
+                lines.append(f"{name:<29} | {m['count']:7d} | {m['share']*100:6.2f}% | {values} {flag}".rstrip())
+        lines.append(f"Macro-MRR {report['macro_mrr']:.6f} | SE {report['macro_mrr_se']:.6f} | "
+                     f"{report['nonempty_regimes']} nonempty regimes | query-level SE | * n < 50")
         return "\n".join(lines)
