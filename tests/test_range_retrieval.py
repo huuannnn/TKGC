@@ -363,7 +363,9 @@ class SnapshotReuseTests(unittest.TestCase):
             self.assertEqual(test[0][7], [20, 40, 70])
 
     def test_p71_every_row_supervises_base_with_its_own_target_restored(self):
-        # Same object 2, novel object 4 (duplicated), and a separate pair.
+        # Orthogonal Persistence-Innovation Base supervision:
+        # In-window repeat object 2 is masked out of P_0^ind and contributes zero Base gradient.
+        # Simultaneous novel object 4 (duplicated) and pair 1's novel object 1 supervise P_0^ind over E \ O_{s,r}^{win}.
         q = torch.tensor([[0, 0, 4, 1], [0, 0, 2, 1], [0, 0, 4, 1], [1, 0, 1, 1]])
         pairs = torch.tensor([0, 0, 0, 1])
         base = torch.tensor([[1., 2., 3., 4., 5.], [4., 3., 2., 1., 0.]],
@@ -374,14 +376,16 @@ class SnapshotReuseTests(unittest.TestCase):
         for filtered in (True, False):
             loss_fn = TKGLossComposer(rel_weight=0., mask_true_answers=filtered)
             loss, parts = loss_fn(None, base.new_zeros(4, 2), q, aux)
-            domains = ([0, 1, 4], [0, 1, 2] if filtered else [0, 1, 2, 4], [0, 1, 4], [1, 2, 3, 4])
-            ref = torch.stack([base[i, ids].logsumexp(0) - base[i, o]
-                               for i, o, ids in zip(pairs, q[:, 2], domains, strict=True)]).mean()
+            domains = ([0, 1, 4], None, [0, 1, 4], [1, 2, 3, 4])
+            ref = torch.stack([
+                base.new_zeros(()) if ids is None else (base[i, ids].logsumexp(0) - base[i, o])
+                for i, o, ids in zip(pairs, q[:, 2], domains, strict=True)
+            ]).mean()
             torch.testing.assert_close(parts['base_nll'], ref)
             actual, = torch.autograd.grad(loss, base)
             expected, = torch.autograd.grad(loss_fn.base_weight * ref, base)
             torch.testing.assert_close(actual, expected)
-            self.assertLess(actual[0, 2].item(), 0)
+            torch.testing.assert_close(actual[0, 2], base.new_zeros(()))
             torch.testing.assert_close(actual[0, 3], base.new_zeros(()))
 
     def test_missing_base_is_not_reported_as_post(self):
@@ -1713,6 +1717,75 @@ class RangeTests(unittest.TestCase):
                 model.train()
             trainer._run_epoch([batch], 'toy', train=True)
             self.assertIn('supported novel 2/6', messages[-1])
+
+    def test_orthogonal_persistence_innovation_decoder_and_unified_subgraph_range(self):
+        ns = notebook_model()
+        with torch.random.fork_rng():
+            torch.manual_seed(17)
+            comp = ns['InductiveRepresentationComposer'](
+                num_rels=2, dim=8, role_facets=4, peer_facets=4, cross_facets=4,
+                kernel_mass_eps=0., uncompressed_facets=True, dropout=0.,
+            ).double().train()
+            decoder = ns['ConvTransE'](embedding_dim=8).double().eval()
+            # Query (0, 0):
+            #  - Same repeat target: 1 (0 -> 1 via r=0)
+            #  - Cross edge to candidate 2 (0 -> 2 via r=1), and candidate 2 is also a r=0 target (4 -> 2 via r=0)
+            #  - 3-hop Peer walk to candidate 3: (0 -> 1 via r=0) <- (5 -> 1 via r=0) => (5 -> 3 via r=0)
+            #  - Range-only candidate 4: (6 -> 4 via r=0)
+            snap = SimpleNamespace(
+                edge_index=torch.tensor([[0, 0, 4, 5, 5, 6], [1, 2, 2, 1, 3, 4]]),
+                edge_attr=torch.tensor([0, 1, 0, 0, 0, 0]),
+            )
+            ent = ns['spherical_project'](torch.randn(7, 8, dtype=torch.double))
+            rel = ns['spherical_project'](torch.randn(2, 8, dtype=torch.double))
+            pairs = torch.tensor([[0, 0]])
+            log_k = torch.zeros(2, 1, dtype=torch.double)
+
+            q_sub, q_rel, bundle, diag = comp(
+                ent, rel, rel, log_k, [snap], pairs, decoder.encode_pair_representations
+            )
+            # 1. Verify exact parameter invariance (zero new parameters added)
+            comp_yago = ns['Model'](
+                num_nodes=10623, num_rels=20, embedding_dim=32, L=2, max_global_len=16,
+                inductive_kwargs=ns['model_config']['inductive_kwargs'],
+            )
+            self.assertEqual(sum(p.numel() for p in comp_yago.parameters() if p.requires_grad), 557002)
+
+            # 2. Verify Unified Subgraph Range fuses pre-truncation Cross (entity 2) and Peer (entity 3) into Range logits
+            scores = diag['range_scores']
+            found, pos = scores.locate(torch.tensor([0, 0, 0]), torch.tensor([2, 3, 4]))
+            self.assertEqual(found.tolist(), [0, 1, 2])
+            range_loss, cnt = TKGLossComposer._range_nll(
+                scores, torch.tensor([0]), torch.tensor([3]), torch.tensor([True])
+            )
+            self.assertEqual(cnt, 1)
+            head_grad, = torch.autograd.grad(range_loss, comp.kernel_potential[-1].weight, retain_graph=True)
+            # Cross (row 1) and Peer (row 2) heads both participate directly in pre-cut Range logits!
+            self.assertGreater(head_grad[1].norm().item(), 0.)
+            self.assertGreater(head_grad[2].norm().item(), 0.)
+            torch.testing.assert_close(head_grad[0], torch.zeros_like(head_grad[0]))
+
+            # 3. Verify Orthogonal Persistence-Innovation support in ConvTransE (dense == sparse)
+            dense_post, comp_logits = decoder.forward_facets(q_sub, q_rel, ent, bundle)
+            p_ans = torch.zeros(7, dtype=torch.long)
+            o_ans = torch.arange(7, dtype=torch.long)
+            sparse_post, _, _ = decoder.forward_facets_sparse_targets(
+                q_sub, q_rel, ent, p_ans, o_ans, facet_bundle=bundle
+            )
+            torch.testing.assert_close(sparse_post, dense_post[0])
+            torch.testing.assert_close(dense_post[0].exp().sum(), ent.new_tensor(1.0))
+
+            # Repeat target 1 receives ZERO probability mass from Base P_0^ind (strictly Persistence-only):
+            # When facet contributions are zeroed (comp_log_alpha = 0, no facets), P_0^ind(o=1) == 0 (-inf log-prob)
+            base_only_bundle = {
+                'active_pairs': torch.empty(0, dtype=torch.long),
+                'eff_list': [],
+                'precomputed_eta_comp': bundle['precomputed_eta_comp'],
+                'window_repeat_pairs': bundle['window_repeat_pairs'],
+            }
+            innov_only_logp, _ = decoder.forward_facets(q_sub, q_rel, ent, base_only_bundle)
+            self.assertTrue(torch.isneginf(innov_only_logp[0, 1]))
+            torch.testing.assert_close(innov_only_logp[0, [0, 2, 3, 4, 5, 6]].exp().sum(), ent.new_tensor(1.0))
 
 
 if __name__ == '__main__':

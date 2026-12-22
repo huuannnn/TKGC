@@ -116,14 +116,16 @@ def group_sort_perm_desc(group_ids: torch.Tensor, scores: torch.Tensor) -> torch
 
 
 class RangeScores:
-    """Packed pure two-tower neural scores over all distinct historical (relation, object) pairs.
+    """Packed pure two-tower + unified relational subgraph neural scores over historical (relation, object) pairs.
 
     The scale is the square root of the encoded width. P4.2 concatenates the
     general and role vectors, giving width 2d and one dot product per candidate.
+    Optional sparse subgraph interactions `subgraph=(rows, objects, delta)` fuse
+    pre-truncation Cross and Peer neural evidence directly into the pre-cut logits.
     C9 uses the historical prior alone.
     """
 
-    def __init__(self, pairs, role, num_entities, query, keys, mass, local):
+    def __init__(self, pairs, role, num_entities, query, keys, mass, local, *, subgraph=None):
         self.num_entities = num_entities
         self.selection_trace = None  # Enabled only during a retrieval audit.
         self.relations = pairs[:, 1]
@@ -156,6 +158,14 @@ class RangeScores:
             q_start = q_start + nq
             rd_start = rd_start + width
         scores = torch.cat(blocks) if blocks else mass.new_empty(0)
+        if subgraph is not None and not prior_only and scores.numel():
+            sg_rows, sg_objs, sg_delta = subgraph
+            if sg_rows.numel():
+                sg_found, sg_pos = self.locate(sg_rows, sg_objs)
+                if sg_found.numel():
+                    sg_fin = torch.isfinite(scores[sg_pos])
+                    if sg_fin.any():
+                        scores = scores.index_add(0, sg_pos[sg_fin], sg_delta[sg_found[sg_fin]].to(scores.dtype))
         rows = torch.cat((torch.arange(len(pairs), device=pairs.device), local["row_s"]))
         objects = torch.cat((pairs[:, 0], local["dst_s"]))
         _, excluded = self.locate(rows, objects)
@@ -911,7 +921,7 @@ class WindowDiffusionIndex:
         row_b = dst_b = rd_idx_b = empty_l
         mass_b = prior_b = empty_f
         peer_walk_ps_pair = peer_walk_ps_s = peer_walk_ps_idx = empty_l
-        peer_walk_po_idx = peer_walk_po_key = peer_walk_po_pair = empty_l
+        peer_walk_po_idx = peer_walk_po_key = peer_walk_po_pair = peer_walk_po_obj = empty_l
         peer_walk_anc_w = empty_f
         peer_walk_num_po = 0
         row_r = dst_r = rd_idx_r = empty_l
@@ -1087,6 +1097,7 @@ class WindowDiffusionIndex:
                                             peer_walk_po_idx = po_p_inv
                                             peer_walk_po_key = po_p_key
                                             peer_walk_po_pair = pop_pair
+                                            peer_walk_po_obj = pop_obj
                                             peer_walk_anc_w = c_anc_w
                                             peer_walk_num_po = int(n_pop)
 
@@ -1312,6 +1323,7 @@ class WindowDiffusionIndex:
             "peer_walk_po_idx": peer_walk_po_idx,
             "peer_walk_po_key": peer_walk_po_key,
             "peer_walk_po_pair": peer_walk_po_pair,
+            "peer_walk_po_obj": peer_walk_po_obj,
             "peer_walk_anc_w": peer_walk_anc_w,
             "peer_walk_num_po": peer_walk_num_po,
             "row_r": row_r,
