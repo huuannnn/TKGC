@@ -419,7 +419,12 @@ class RangeTests(unittest.TestCase):
             torch.testing.assert_close(out[[1, 3]], dyn[[1, 3]], rtol=0, atol=0)
             torch.testing.assert_close(out[[0, 2]].square().sum(1), ent.new_full((2,), 8))
             linear = comp.kernel_potential[0]
-            x = torch.cat((rel[0], dyn[0], sub[0], geo['lag_mean'][0]))
+            we, wa, _ = linear.weight[:, 4 * comp.dim:].split(comp.dim, dim=1)
+            expected = (0.25 * (we @ ent[1]) * (wa @ lag_tbl[1]).tanh()
+                        + 0.75 * (we @ ent[2]) * (wa @ lag_tbl[0]).tanh())
+            torch.testing.assert_close(geo['transition_context'][0], expected)
+            torch.testing.assert_close(geo['transition_context'][3], torch.zeros_like(expected))
+            x = torch.cat((rel[0], dyn[0], sub[0], expected))
             raw = torch.nn.functional.gelu(linear.weight[:, :32] @ x + linear.bias)
             v = raw - (raw @ pole) * pole / 8
             angle = v.norm() / math.sqrt(8)
@@ -429,6 +434,62 @@ class RangeTests(unittest.TestCase):
             self.assertIs(comp._range_transition(rel, dyn, sub, None), dyn)
             comp.spherical_manifold = False
             self.assertIs(comp._range_transition(rel, dyn, sub, geo), dyn)
+
+    def test_transition_distinguishes_swapped_destinations_with_equal_marginals(self):
+        ns = notebook_model()
+        with torch.random.fork_rng():
+            torch.manual_seed(17)
+            comp = ns['InductiveRepresentationComposer'](2, 8).double().eval()
+            ent = (torch.eye(8, dtype=torch.double) * math.sqrt(8)).requires_grad_()
+            # Identical entity and lag marginals. Only the pairing of entity and lag differs.
+            local = dict(row_s=torch.tensor([0, 0, 1, 1]), dst_s=torch.tensor([1, 2, 2, 1]),
+                         rq_s=torch.zeros(4, dtype=torch.long), te_s=torch.tensor([0, 1, 0, 1]),
+                         lag_s=torch.tensor([1, 0, 1, 0]))
+            kernel = ent.new_tensor([[0.5, 0.5]], requires_grad=True)
+            geo = comp._same_geometry(local, kernel, ent, 2)
+            for key in ('mean', 'lag_mean', 'sojourn', 'pole'):
+                torch.testing.assert_close(geo[key][0], geo[key][1])
+            z = geo['transition_context']
+            self.assertFalse(torch.allclose(z[0], z[1]))
+            rel, dyn, sub = (ent[i].expand(2, -1) for i in (3, 4, 5))
+            direction = comp._range_transition(rel, dyn, sub, geo)
+            self.assertFalse(torch.allclose(direction[0], direction[1]))
+
+            # Differentiate the joint context alone to isolate the tied key blocks.
+            weight = comp.kernel_potential[0].weight
+            gw, ga, ge, gk = torch.autograd.grad(z[0].sum(), (weight, comp.lag_emb.weight, ent, kernel))
+            self.assertTrue(all(g.isfinite().all() for g in (gw, ga, ge, gk)))
+            blocks = gw.split(comp.dim, dim=1)
+            self.assertTrue(all(blocks[i].norm() > 0 for i in (4, 5)))
+            self.assertTrue(all(blocks[i].count_nonzero() == 0 for i in (0, 1, 2, 3, 6)))
+            self.assertTrue((ga[:2].norm(dim=1) > 0).all())
+            self.assertTrue((ge[1:3].norm(dim=1) > 0).all())
+            self.assertGreater(gk.norm().item(), 0)
+
+    def test_transition_weights_each_event_and_handles_zero_support(self):
+        ns = notebook_model()
+        with torch.random.fork_rng():
+            torch.manual_seed(17)
+            comp = ns['InductiveRepresentationComposer'](2, 8).double().eval()
+            ent = torch.eye(8, dtype=torch.double) * math.sqrt(8)
+            local = dict(row_s=torch.tensor([0, 0, 0, 1]), dst_s=torch.tensor([1, 2, 1, 3]),
+                         rq_s=torch.tensor([0, 0, 0, 1]), te_s=torch.tensor([0, 1, 0, 0]),
+                         lag_s=torch.tensor([1, 0, 1, 1]))
+            kernel = ent.new_tensor([[0.25, 0.75], [0., 1.]])
+            geo = comp._same_geometry(local, kernel, ent, 2)
+            we, wa, _ = comp.kernel_potential[0].weight[:, 4 * comp.dim:].split(comp.dim, dim=1)
+            a = comp.lag_emb.weight
+            expected = (0.50 * (we @ ent[1]) * (wa @ a[1]).tanh()
+                        + 0.75 * (we @ ent[2]) * (wa @ a[0]).tanh()) / 1.25
+            torch.testing.assert_close(geo['transition_context'][0], expected)
+            torch.testing.assert_close(geo['transition_context'][1], torch.zeros_like(expected))
+            perm = torch.tensor([3, 2, 0, 1])
+            shuffled = comp._same_geometry({k: v[perm] for k, v in local.items()}, kernel, ent, 2)
+            torch.testing.assert_close(shuffled['transition_context'], geo['transition_context'])
+            dyn = ent[2:4]
+            out = comp._range_transition(ent[:2], dyn, ent[4:6], geo)
+            torch.testing.assert_close(out[1], dyn[1], rtol=0, atol=0)
+            self.assertIsNone(comp._same_geometry({k: v[:0] for k, v in local.items()}, kernel, ent, 2))
 
     def test_transition_zero_velocity_and_range_loss_path(self):
         ns = notebook_model()
@@ -457,8 +518,12 @@ class RangeTests(unittest.TestCase):
             loss, count = TKGLossComposer._range_nll(
                 diag['range_scores'], torch.tensor([0]), torch.tensor([3]), torch.tensor([True]))
             self.assertEqual(count, 1)
-            grad_dir, grad_lag = torch.autograd.grad(loss, (direction, geo['lag_mean']))
-            for grad in (grad_dir, grad_lag):
+            grad_dir, grad_joint, grad_lag = torch.autograd.grad(
+                loss, (direction, geo['transition_context'], geo['lag_mean']), allow_unused=True)
+            # Only P0 retains the marginal lag mean. Range consumes P2 directly.
+            self.assertIsNone(grad_lag)
+            for grad in (grad_dir, grad_joint):
+                self.assertIsNotNone(grad)
                 self.assertTrue(grad.isfinite().all() and grad[0].norm() > 0)
                 torch.testing.assert_close(grad[1], torch.zeros_like(grad[1]))
             with torch.no_grad():
