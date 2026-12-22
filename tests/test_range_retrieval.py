@@ -231,7 +231,7 @@ class SnapshotReuseTests(unittest.TestCase):
                 self.assertEqual(ds.range_train_count, sum(expected))
                 self.assertEqual(ds.range_train_mean, sum(expected) / 2)
 
-    def test_p81_fixed_gradient_probe_preserves_state_and_uses_train_denominator(self):
+    def test_p81_probe_preserves_state_and_separates_p7_from_counterfactual(self):
         ns = notebook_model()
         ds = TKGDataset(**self.cfg)
         logger = SimpleNamespace(get_log_dir=lambda: self.root, log=lambda *args: None)
@@ -249,9 +249,12 @@ class SnapshotReuseTests(unittest.TestCase):
             self.assertEqual(len(report['gradients']), 3 * report['coverage']['range_batches'])
             for step in report['batches']:
                 self.assertTrue(math.isfinite(step['total_grad_norm']))
-                self.assertEqual(step['range_scale'], step['supported'] / ds.range_train_mean)
+                self.assertEqual(step['p81_scale'], step['supported'] / ds.range_train_mean)
                 if step['supported']:
-                    self.assertAlmostEqual(step['range_objective'], step['range_scale'] * step['range_nll'], places=5)
+                    self.assertEqual(step['range_scale'], 1.)
+                    self.assertEqual(step['range_objective'], step['range_nll'])
+                    self.assertEqual(step['p81_range_objective'], step['p81_scale'] * step['range_nll'])
+                    self.assertEqual(step['p81_range_grad_norm'], step['p81_scale'] * step['range_grad_norm'])
                     self.assertTrue(math.isfinite(step['range_grad_norm']))
             self.assertTrue(torch.equal(torch.get_rng_state(), rng))
             self.assertIs(trainer._last_auxiliary, original)
@@ -278,7 +281,8 @@ class SnapshotReuseTests(unittest.TestCase):
             total, parts = trainer.loss_composer(None, rel, q, aux)
             p5, n = trainer.loss_composer._range_nll(
                 aux['range_scores'], aux['q_to_pair'], q[:, 2], aux['retrieval_novel'])
-            (p5 * (n / ds.range_train_mean)).backward(retain_graph=True)
+            self.assertNotEqual(n, ds.range_train_mean)
+            p5.backward(retain_graph=True)
 
             def norm(params):
                 return torch.cat([x.grad.flatten() for x in params if x.grad is not None]).norm().item()
@@ -288,8 +292,50 @@ class SnapshotReuseTests(unittest.TestCase):
                                    norm(kernel), places=10)
             self.assertEqual(observed['range_objective'], parts['range_objective'].item())
             model.zero_grad(set_to_none=True)
+            (p5 * (n / ds.range_train_mean)).backward(retain_graph=True)
+            self.assertAlmostEqual(observed['p81_range_grad_norm'], norm(model.parameters()), places=10)
+            self.assertAlmostEqual(next(x['p81_range_norm'] for x in blocks if x['block'] == 'kernel'),
+                                   norm(kernel), places=10)
+            model.zero_grad(set_to_none=True)
             total.backward()
             self.assertAlmostEqual(observed['total_grad_norm'], norm(model.parameters()), places=10)
+
+    def test_p81_support_validation_is_confined_to_audit(self):
+        ns = notebook_model()
+        ds = TKGDataset(**self.cfg)
+        snap = ds[1][1]
+        logger = SimpleNamespace(get_log_dir=lambda: self.root, log=lambda *args: None)
+        with torch.random.fork_rng(), redirect_stdout(io.StringIO()):
+            model = ns['Model'].from_config(ns['model_config'], self.cfg, ds.num_nodes, ds.num_rels).eval()
+            trainer = Trainer(model, logger, ns['model_config'], dict(ns['train_config'], device='cpu'), self.cfg)
+            shifted = snap.range_eligible.roll(1)
+            self.assertFalse(torch.equal(shifted, snap.range_eligible))
+            with patch.object(snap, 'range_eligible', shifted), self.assertRaisesRegex(ValueError, 'support differs'):
+                audit_gradients(trainer, ds.get_loader(), folder=None)
+            with patch.object(snap, 'range_train_mean', 0.), self.assertRaisesRegex(ValueError, 'Invalid P8.1'):
+                audit_gradients(trainer, ds.get_loader(), folder=None)
+            self.assertFalse(model.training)
+            self.assertTrue(all(p.grad is None for p in model.parameters()))
+
+    def test_p81_audit_all_empty_support(self):
+        (Path(self.root) / 'toy' / 'train.txt').write_text(
+            '0 0 2 10\n1 0 3 10\n0 0 2 20\n1 0 3 20\n0 0 2 40\n1 0 3 40\n')
+        ns = notebook_model()
+        ds = TKGDataset(**self.cfg)
+        logger = SimpleNamespace(get_log_dir=lambda: self.root, log=lambda *args: None)
+        with torch.random.fork_rng(), redirect_stdout(io.StringIO()):
+            model = ns['Model'].from_config(ns['model_config'], self.cfg, ds.num_nodes, ds.num_rels)
+            trainer = Trainer(model, logger, ns['model_config'], dict(ns['train_config'], device='cpu'), self.cfg)
+            report = audit_gradients(trainer, ds.get_loader(), folder=None)
+        self.assertEqual(report['gradients'], [])
+        self.assertTrue(report['coverage']['full'])
+        self.assertTrue(math.isnan(report['coverage']['range_grad_p50']))
+        for step in report['batches']:
+            self.assertEqual(step['range_objective'], 0.)
+            self.assertEqual(step['p81_range_objective'], 0.)
+            self.assertTrue(math.isfinite(step['total_grad_norm']))
+            for key in ('range_nll', 'range_scale', 'p81_scale', 'range_grad_norm', 'p81_range_grad_norm'):
+                self.assertTrue(math.isnan(step[key]))
 
     def test_single_graph_per_split_and_stable_chronological_views(self):
         for inverse in (False, True):
@@ -658,45 +704,45 @@ class RangeTests(unittest.TestCase):
         torch.testing.assert_close(ordered, expected)
         self.assertTrue(weights.requires_grad)
 
-    def test_p81_average_matches_query_objective_and_gradient_with_empty_step(self):
-        # Three train snapshots with 1, 3 and 0 supported rows. Duplicates and a
-        # singleton without negatives still count. P5 masks the simultaneous repeat.
+    def test_p7_snapshot_mean_and_gradients_ignore_p81_metadata(self):
+        # 1, 3 and 0 supported rows. Duplicates and a singleton without negatives
+        # count once per row. P5 masks the simultaneous repeat.
         batches = [
-            ([2], [2], [True], [True]),
-            ([1, 1, 1, 4], [3, 3, 2, 3], [True, True, False, True], [True, True, False, True]),
-            ([0], [4], [True], [False]),
+            ([2], [2], [True], 1),
+            ([1, 1, 1, 4], [3, 3, 2, 3], [True, True, False, True], 3),
+            ([0], [4], [True], 0),
         ]
+        loss = TKGLossComposer()
         terms = []
-        for pairs, targets, novel, eligible in batches:
-            aux = dict(range_scores=self.scores, q_to_pair=torch.tensor(pairs), retrieval_novel=torch.tensor(novel),
-                       range_eligible=torch.tensor(eligible), range_train_mean=4 / 3)
-            term, conditional, n = TKGLossComposer.range_objective(aux, torch.tensor(targets))
-            self.assertEqual(n, sum(eligible))
-            if n:
-                torch.testing.assert_close(term, conditional * (n / (4 / 3)))
-                terms.append(term)
+        for pairs, targets, novel, count in batches:
+            q = torch.tensor([[p, 0, o, 1] for p, o in zip(pairs, targets)])
+            rel = torch.zeros(len(q), 3)
+            aux = dict(range_scores=self.scores, q_to_pair=torch.tensor(pairs),
+                       retrieval_novel=torch.tensor(novel), pair_ent_score=torch.zeros(5, 6).log_softmax(-1))
+            total, parts = loss(None, rel, q, aux)
+            self.assertEqual(parts['range_supported_count'].item(), count)
+            trace = {}
+            extra = dict(aux, range_train_mean=0., range_eligible=~aux['retrieval_novel'], loss_trace=trace)
+            traced, _ = loss(None, rel, q, extra)
+            torch.testing.assert_close(traced, total, rtol=0, atol=0)
+            if count:
+                self.assertEqual(parts['range_objective'].item(), parts['range_nll'].item())
+                torch.testing.assert_close(trace['range_objective'], parts['range_nll'])
+                terms.append(total - parts['predictive'])
             else:
-                self.assertIsNone(term)
-                self.assertIsNone(conditional)
-        value = sum(terms) / len(batches)
+                self.assertIsNone(trace['range_objective'])
+                self.assertTrue(parts['range_nll'].isnan())
+                self.assertEqual(parts['range_objective'].item(), 0.)
+                torch.testing.assert_close(total, parts['predictive'], rtol=0, atol=0)
         logits = self.query @ self.keys[:3].T
-        reference = ((logits[2].logsumexp(0) - logits[2, 1])
-                     + 2 * (logits[1, [0, 2]].logsumexp(0) - logits[1, 2])) / 4
+        first = logits[2].logsumexp(0) - logits[2, 1]
+        second = 2 * (logits[1, [0, 2]].logsumexp(0) - logits[1, 2]) / 3
+        reference = (first + second) / len(batches)
+        value = sum(terms) / len(batches)
         torch.testing.assert_close(value, reference)
+        self.assertFalse(torch.isclose(value, (first + 3 * second) / 4))
         params = (self.query, self.keys)
         torch.testing.assert_close(torch.autograd.grad(value, params), torch.autograd.grad(reference, params))
-
-    def test_p81_checks_native_support_by_row_and_all_empty_training(self):
-        aux = dict(range_scores=self.scores, q_to_pair=torch.tensor([1, 0]),
-                   retrieval_novel=torch.tensor([True, True]), range_train_mean=1.,
-                   range_eligible=torch.tensor([False, True]))
-        with self.assertRaisesRegex(ValueError, 'support differs'):
-            TKGLossComposer.range_objective(aux, torch.tensor([2, 4]))
-        empty = dict(aux, range_eligible=torch.tensor([False, False]), range_train_mean=0.)
-        self.assertEqual(TKGLossComposer.range_objective(empty, torch.tensor([5, 4])), (None, None, 0))
-        with self.assertRaisesRegex(ValueError, 'Invalid P8.1'):
-            TKGLossComposer.range_objective(dict(empty, range_eligible=torch.tensor([True, False])),
-                                           torch.tensor([2, 4]))
 
     def test_range_audit_distinguishes_raw_rank_cap_and_prefix_without_rescoring(self):
         self.scores.selection_trace = []
@@ -1633,9 +1679,10 @@ class RangeTests(unittest.TestCase):
             self.assertEqual(components['range_novel_count'].item(), 6)
             self.assertEqual(components['range_supported_count'].item(), 2)
             torch.testing.assert_close(loss.detach(), components['predictive'] + components['range_objective'])
-            torch.testing.assert_close(components['range_objective'], components['range_nll'] * (2 / ds.range_train_mean))
-            no_novel = dict(aux, retrieval_novel=torch.zeros_like(aux['retrieval_novel']),
-                            range_eligible=torch.zeros_like(aux['range_eligible']))
+            self.assertNotIn('range_train_mean', aux)
+            self.assertNotIn('range_eligible', aux)
+            torch.testing.assert_close(components['range_objective'], components['range_nll'], rtol=0, atol=0)
+            no_novel = dict(aux, retrieval_novel=torch.zeros_like(aux['retrieval_novel']))
             skipped, skipped_parts = trainer.loss_composer(None, rel, q, no_novel)
             self.assertEqual(skipped_parts['range_supported_count'].item(), 0)
             self.assertTrue(skipped_parts['range_nll'].isnan())

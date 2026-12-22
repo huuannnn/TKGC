@@ -149,7 +149,7 @@ class TKGDataset(Dataset):
             self._index_training_novelty()
 
     def _index_training_novelty(self) -> None:
-        """Index P5 first occurrences and the train-only P8.1 denominator."""
+        """Index P5 first occurrences and train-only support for the P8.1 audit."""
         graph = self.msg_graph
         s, r, o, t = graph.quadruples.numpy().T  # sorted chronologically
         keys = (s * self.num_rels + r) * self.num_nodes + o

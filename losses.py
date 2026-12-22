@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-import math
 from typing import Optional
 import weakref
 import torch
@@ -144,7 +143,7 @@ class TrueAnswerMasker:
 class TKGLossComposer(nn.Module):
     """Pure Predictive NLL Objective (Zero Auxiliary Temporal KL Losses):
         `L_RELATE(theta) = L_post + gamma * L_base + lambda_r * L_rel + L_range`
-    P8.1 weights the P5 conditional Range NLL by eligible count / train mean count.
+    P7 adds the P5 mean over eligible Range rows in the current snapshot.
     P7.1 supervises Base on every row with a fixed 1/N denominator.
 
     Components & Exact Gradient Scope:
@@ -430,7 +429,7 @@ class TKGLossComposer(nn.Module):
         return per_q_base_nll.mean(), ones_util
 
     @staticmethod
-    def _range_nll(scores, q_to_pair, targets, novel, *, expected=None):
+    def _range_nll(scores, q_to_pair, targets, novel, *, trace=None):
         """Return the conditional mean Range NLL and the number of eligible rows.
 
         Each eligible row counts once, even when several rows share a pair.
@@ -442,10 +441,8 @@ class TKGLossComposer(nn.Module):
         found, positions = scores.locate(q_to_pair, targets)
         eligible = novel[found] & torch.isfinite(scores.logits[positions])
         selected = found[eligible]
-        if expected is not None:
-            actual = torch.zeros_like(novel).index_fill(0, selected, True)
-            if expected.dtype != torch.bool or not torch.equal(actual, expected):
-                raise ValueError("P8.1 train support differs from finite Range logits before selection")
+        if trace is not None:
+            trace["range_indices"] = selected
         if selected.numel() == 0:
             return None, 0
         # Mask every simultaneous true answer, including out-of-window repeats.
@@ -463,20 +460,6 @@ class TKGLossComposer(nn.Module):
         positive = scores.logits[positions[eligible]]
         per_query = F.softplus(log_z[q_to_pair[selected]] - positive)
         return per_query.mean(), selected.numel()
-
-    @classmethod
-    def range_objective(cls, aux, targets):
-        """Return the optimizer term, conditional P5 mean and actual support count."""
-        mean = aux["range_train_mean"]
-        conditional, count = cls._range_nll(
-            aux["range_scores"], aux["q_to_pair"], targets, aux["retrieval_novel"],
-            expected=aux["range_eligible"],
-        )
-        if not math.isfinite(mean) or mean < 0 or (count and mean == 0):
-            raise ValueError("Invalid P8.1 train mean for the observed Range support")
-        if not count:
-            return None, None, 0
-        return conditional * (count / mean), conditional, count
 
     def forward(
         self,
@@ -660,16 +643,19 @@ class TKGLossComposer(nn.Module):
             if "retrieval_novel" not in aux:
                 raise ValueError("Range supervision requires full-history retrieval_novel labels")
             novel = aux["retrieval_novel"]
-            range_loss, conditional, count = self.range_objective(aux, target_ent)
+            trace = aux.get("loss_trace")
+            range_loss, count = self._range_nll(
+                aux["range_scores"], q_to_pair, target_ent, novel, trace=trace
+            )
             components["range_novel_count"] = novel.sum()
             components["range_supported_count"] = novel.new_tensor(count, dtype=torch.long)
             components["range_nll"] = (
-                conditional.detach() if conditional is not None else total_loss.new_full((), torch.nan)
+                range_loss.detach() if range_loss is not None else total_loss.new_full((), torch.nan)
             )
             components["range_objective"] = range_loss.detach() if range_loss is not None else zero
-            if "loss_trace" in aux:
+            if trace is not None:
                 # Only the fixed-checkpoint gradient probe retains these graph references.
-                aux["loss_trace"].update(post=post_nll, range_objective=range_loss)
+                trace.update(post=post_nll, range_objective=range_loss)
             if range_loss is not None:
                 total_loss = total_loss + range_loss
 

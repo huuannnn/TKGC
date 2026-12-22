@@ -247,8 +247,6 @@ class Trainer:
             labels = getattr(batch[1][0], "retrieval_novel", None)
             if labels is not None:
                 self._last_auxiliary["retrieval_novel"] = labels.to(target_quads.device)
-                self._last_auxiliary["range_eligible"] = batch[1][0].range_eligible.to(target_quads.device)
-                self._last_auxiliary["range_train_mean"] = batch[1][0].range_train_mean
         return ent_score, rel_score, target_quads
 
     @torch.no_grad()
@@ -300,7 +298,6 @@ class Trainer:
         total_loss = torch.zeros((), device=self.device, dtype=torch.float64)
         range_counts = torch.zeros(2, device=self.device, dtype=torch.long)
         range_batches = 0
-        range_mean = None
         num_batches = 0
         iterator = tqdm(loader, desc=desc, leave=False, file=sys.stdout) if train else loader
         grad_context = torch.enable_grad() if train else torch.no_grad()
@@ -310,7 +307,6 @@ class Trainer:
                 total_loss = total_loss + batch_loss
                 parts = self._loss_component_values
                 if train and "range_supported_count" in parts:
-                    range_mean = self._last_auxiliary["range_train_mean"]
                     range_counts = range_counts + torch.stack((
                         parts["range_supported_count"], parts["range_novel_count"]
                     ))
@@ -318,10 +314,11 @@ class Trainer:
                 num_batches = num_batches + 1
         if range_batches and self.logger is not None:
             supported, novel = range_counts.tolist()
+            range_mean = getattr(getattr(loader, "dataset", None), "range_train_mean", float("nan"))
             self.logger.log(
                 "TRAIN", f"Range before truncation | supported novel {supported}/{novel} "
                 f"| outside support {novel - supported} | batches {range_batches}/{num_batches} "
-                f"| P8.1 train mean {range_mean:.6f}",
+                f"| P7 snapshot mean loss | train support mean (diagnostic) {range_mean:.6f}",
             )
         mean_loss = total_loss.item() / max(num_batches, 1)
         if not (mean_loss == mean_loss and abs(mean_loss) != float("inf")):

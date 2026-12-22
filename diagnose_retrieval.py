@@ -422,16 +422,29 @@ def _gradient_batch(trainer, batch, t, params, q_dim):
     total, parts = loss(None, rel, q, dict(aux, loss_trace=trace))
     ran, post = trace["range_objective"], trace["post"]
     count = int(parts["range_supported_count"])
-    mean = aux["range_train_mean"]
+    snapshot = batch[1][0]
+    expected = snapshot.range_eligible.to(q.device)
+    actual = torch.zeros_like(aux["retrieval_novel"]).index_fill(0, trace["range_indices"], True)
+    if expected.dtype != torch.bool or not torch.equal(actual, expected):
+        raise ValueError(f"P8.1 train support differs from finite Range logits before selection at {t}")
+    mean = snapshot.range_train_mean
+    if not np.isfinite(mean) or mean < 0 or (count and mean == 0):
+        raise ValueError("Invalid P8.1 train mean for the observed Range support")
+    # Counterfactual P8.1 values use detached scalars from the same forward.
+    p81_scale = count / mean if mean else np.nan
+    objective = parts["range_objective"].item()
     item = dict(t=t, queries=len(q), novel=int(parts["range_novel_count"]), supported=count,
-                train_mean=mean, range_scale=count / mean if mean else np.nan,
-                range_nll=parts["range_nll"].item(), range_objective=parts["range_objective"].item(),
-                range_grad_norm=np.nan)
+                train_mean=mean, range_scale=1.0 if count else np.nan,
+                range_nll=parts["range_nll"].item(), range_objective=objective,
+                range_grad_norm=np.nan, p81_scale=p81_scale,
+                p81_range_objective=p81_scale * objective if count else 0.0,
+                p81_range_grad_norm=np.nan)
     trainable = tuple(x for x in trainer.model.parameters() if x.requires_grad)
     if ran is not None:
         pg = _vectors(torch.autograd.grad(post, params, retain_graph=True, allow_unused=True), params, q_dim)
         grads = torch.autograd.grad(ran, trainable, retain_graph=True, allow_unused=True)
         item["range_grad_norm"] = _grad_norm(grads)
+        item["p81_range_grad_norm"] = p81_scale * item["range_grad_norm"]
         by_id = {id(x): g for x, g in zip(trainable, grads, strict=True)}
         rg = _vectors([by_id[id(x)] for x in params], params, q_dim)
         del by_id, grads
@@ -451,7 +464,7 @@ def _gradient_batch(trainer, batch, t, params, q_dim):
             raise FloatingPointError(f"Invalid gradient at {t} in {name}")
         eps = 1e-12
         result.append(dict(**item, block=name, post_nll=post.item(),
-                           range_norm=nr, post_norm=npst,
+                           range_norm=nr, p81_range_norm=p81_scale * nr, post_norm=npst,
                            ratio=nr/npst if npst > eps else np.nan,
                            cosine=dot/(nr*npst) if min(nr, npst) > eps else np.nan))
     return item, result
@@ -485,7 +498,7 @@ def audit_gradients(trainer, train_loader, folder="retrieval_audit"):
                 clip_threshold=trainer.grad_norm, above_clip_share=_mean(above))
     for pct in (10, 50, 90):
         info[f"range_grad_p{pct}"] = float(np.percentile(magnitudes, pct)) if magnitudes else np.nan
-    print("Pre-clip, all trainable parameters | Range norm P10/P50/P90",
+    print("P7 pre-clip, all trainable parameters | Range norm P10/P50/P90",
           "/".join(_fmt(info[f"range_grad_p{pct}"]) for pct in (10, 50, 90)),
           "| total above clip threshold", _fmt(info["above_clip_share"]))
     print("Fixed checkpoint, train mode | batch medians | ratio = ||g_range|| / ||g_post|| | cosine excludes norms ≤ 1e-12")
