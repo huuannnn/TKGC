@@ -72,182 +72,78 @@ class PredictionCaseAnalyzer:
         if rank_mode not in {"filter", "raw"}:
             raise ValueError(f"Unsupported rank_mode: {rank_mode}")
 
-        self.trainer.model.eval()
         id2ent, id2rel = build_readable_maps(self.dataset)
-
-        batch_quads_list, batch_idx_list = [], []
-        ent_ranks_list, rel_ranks_list = [], []
-        true_ent_scores_list, true_rel_scores_list = [], []
-        ent_top_ids_list, ent_top_scores_list = [], []
-        rel_top_ids_list, rel_top_scores_list = [], []
-
-        iterator = tqdm(data_loader, desc="Collect error cases", leave=False, file=sys.stdout)
-        for batch_idx, batch in enumerate(iterator):
-            if max_batches is not None and batch_idx >= max_batches:
-                break
-
-            ent_score, rel_score, target_quads = self.trainer._forward_batch(batch)
-            ent_targets = target_quads[:, 2].long()
-            rel_targets = target_quads[:, 1].long()
-
-            ent_filter = (
-                self.trainer._get_entity_filter_answers(target_quads, ent_answers)
-                if ent_answers is not None
-                else None
-            )
-            rel_filter = (
-                self.trainer._get_relation_filter_answers(target_quads, rel_answers)
-                if rel_answers is not None
-                else None
-            )
-
-            ent_eval = (
-                mask_filtered_scores(ent_score, ent_targets, ent_filter, strict=False)
-                if rank_mode == "filter"
-                else ent_score
-            )
-            rel_eval = (
-                mask_filtered_scores(rel_score, rel_targets, rel_filter, strict=False)
-                if rank_mode == "filter"
-                else rel_score
-            )
-
-            true_ent_s = ent_eval.gather(1, ent_targets.unsqueeze(1)).squeeze(1)
-            true_rel_s = rel_eval.gather(1, rel_targets.unsqueeze(1)).squeeze(1)
-
-            ent_ranks = compute_raw_ranks(ent_eval, ent_targets).float()
-            rel_ranks = compute_raw_ranks(rel_eval, rel_targets).float()
-
-            k_ent = min(top_k, ent_eval.size(1))
-            k_rel = min(top_k, rel_eval.size(1))
-            ent_top_s, ent_top_i = torch.topk(ent_eval, k=k_ent, dim=1)
-            rel_top_s, rel_top_i = torch.topk(rel_eval, k=k_rel, dim=1)
-
-            bsz = target_quads.size(0)
-            batch_quads_list.append(target_quads[:, :4].detach().cpu().numpy().astype(np.int64))
-            batch_idx_list.append(np.full(bsz, batch_idx, dtype=np.int64))
-            ent_ranks_list.append(ent_ranks.detach().cpu().numpy())
-            rel_ranks_list.append(rel_ranks.detach().cpu().numpy())
-            true_ent_scores_list.append(true_ent_s.detach().cpu().numpy().astype(np.float64))
-            true_rel_scores_list.append(true_rel_s.detach().cpu().numpy().astype(np.float64))
-            ent_top_ids_list.append(ent_top_i.detach().cpu().numpy().astype(np.int64))
-            ent_top_scores_list.append(ent_top_s.detach().cpu().numpy().astype(np.float64))
-            rel_top_ids_list.append(rel_top_i.detach().cpu().numpy().astype(np.int64))
-            rel_top_scores_list.append(rel_top_s.detach().cpu().numpy().astype(np.float64))
-
-        if not batch_quads_list:
+        batches, indices = [], []
+        results = {}
+        modes = [(m, m.training) for m in self.trainer.model.modules()]
+        try:
+            self.trainer.model.eval()
+            iterator = data_loader if max_batches is None else islice(data_loader, max_batches)
+            for idx, batch in enumerate(tqdm(iterator, desc="Collect error cases", leave=False, file=sys.stdout)):
+                ent, rel, quads = self.trainer._forward_batch(batch)
+                batches.append(quads[:, :4].cpu().numpy())
+                indices.append(np.full(len(quads), idx, dtype=np.int64))
+                tasks = {"entity": (ent, 2, ent_answers, RankingEvaluator.lookup_entity_answers)}
+                if rel is not None:
+                    tasks["relation"] = (rel, 1, rel_answers, RankingEvaluator.lookup_relation_answers)
+                if results and results.keys() != tasks.keys():
+                    raise ValueError("Prediction tasks changed between batches")
+                for task, (scores, col, answers, lookup) in tasks.items():
+                    targets = quads[:, col].long()
+                    if rank_mode == "filter" and answers is not None:
+                        scores = mask_filtered_scores(scores, targets, lookup(quads, answers), strict=False)
+                    ranks = compute_raw_ranks(scores, targets)
+                    true_scores = scores.gather(1, targets[:, None]).squeeze(1)
+                    values, ids = scores.topk(min(top_k, scores.size(1)), dim=1)
+                    results.setdefault(task, []).append((
+                        ranks.cpu().numpy(), _to_numpy(true_scores), ids.cpu().numpy(), _to_numpy(values)
+                    ))
+        finally:
+            for module, training in modes:
+                module.training = training
+        if not batches:
             return pd.DataFrame(), pd.DataFrame()
 
-        all_quads = np.concatenate(batch_quads_list, axis=0)
-        all_batch_idx = np.concatenate(batch_idx_list, axis=0)
-        all_ent_ranks = np.concatenate(ent_ranks_list, axis=0)
-        all_rel_ranks = np.concatenate(rel_ranks_list, axis=0)
-        all_true_ent_s = np.concatenate(true_ent_scores_list, axis=0)
-        all_true_rel_s = np.concatenate(true_rel_scores_list, axis=0)
-        all_ent_top_ids = np.concatenate(ent_top_ids_list, axis=0)
-        all_ent_top_s = np.concatenate(ent_top_scores_list, axis=0)
-        all_rel_top_ids = np.concatenate(rel_top_ids_list, axis=0)
-        all_rel_top_s = np.concatenate(rel_top_scores_list, axis=0)
-
-        total_cases = all_quads.shape[0]
-        case_ids = np.arange(total_cases, dtype=np.int64)
-        subj_ids, rel_ids, obj_ids, times = (
-            all_quads[:, 0],
-            all_quads[:, 1],
-            all_quads[:, 2],
-            all_quads[:, 3],
-        )
-
-        ent_top1_ids = all_ent_top_ids[:, 0]
-        rel_top1_ids = all_rel_top_ids[:, 0]
-        pred_ent_s = all_ent_top_s[:, 0]
-        pred_rel_s = all_rel_top_s[:, 0]
-
-        cases_df = pd.DataFrame(
-            {
-                "case_id": case_ids,
-                "batch_idx": all_batch_idx,
-                "time": times,
-                "subject_id": subj_ids,
-                "relation_id": rel_ids,
-                "object_id": obj_ids,
-                "subject": _map_ids_to_names(subj_ids, id2ent, "ent"),
-                "relation": _map_ids_to_names(rel_ids, id2rel, "rel"),
-                "object": _map_ids_to_names(obj_ids, id2ent, "ent"),
-                "entity_rank": all_ent_ranks,
-                "relation_rank": all_rel_ranks,
-                "entity_top1_id": ent_top1_ids,
-                "entity_top1": _map_ids_to_names(ent_top1_ids, id2ent, "ent"),
-                "relation_top1_id": rel_top1_ids,
-                "relation_top1": _map_ids_to_names(rel_top1_ids, id2rel, "rel"),
-                "entity_top1_correct": ent_top1_ids == obj_ids,
-                "relation_top1_correct": rel_top1_ids == rel_ids,
-                "entity_hit1": all_ent_ranks <= 1,
-                "entity_hit3": all_ent_ranks <= 3,
-                "entity_hit10": all_ent_ranks <= 10,
-                "relation_hit1": all_rel_ranks <= 1,
-                "relation_hit3": all_rel_ranks <= 3,
-                "relation_hit10": all_rel_ranks <= 10,
-                "true_entity_score": all_true_ent_s,
-                "pred_entity_score": pred_ent_s,
-                "entity_margin_top1_minus_true": pred_ent_s - all_true_ent_s,
-                "true_relation_score": all_true_rel_s,
-                "pred_relation_score": pred_rel_s,
-                "relation_margin_top1_minus_true": pred_rel_s - all_true_rel_s,
-            }
-        )
-
-        k_ent = all_ent_top_ids.shape[1]
-        k_rel = all_rel_top_ids.shape[1]
-        ent_cand_flat = all_ent_top_ids.reshape(-1)
-        rel_cand_flat = all_rel_top_ids.reshape(-1)
-
-        ent_topk_df = pd.DataFrame(
-            {
-                "case_id": np.repeat(case_ids, k_ent),
-                "task": "entity",
-                "rank_pos": np.tile(np.arange(1, k_ent + 1), total_cases),
-                "candidate_id": ent_cand_flat,
-                "candidate": _map_ids_to_names(ent_cand_flat, id2ent, "ent"),
-                "score": all_ent_top_s.reshape(-1),
-                "is_true": ent_cand_flat == np.repeat(obj_ids, k_ent),
-            }
-        )
-        rel_topk_df = pd.DataFrame(
-            {
-                "case_id": np.repeat(case_ids, k_rel),
-                "task": "relation",
-                "rank_pos": np.tile(np.arange(1, k_rel + 1), total_cases),
-                "candidate_id": rel_cand_flat,
-                "candidate": _map_ids_to_names(rel_cand_flat, id2rel, "rel"),
-                "score": all_rel_top_s.reshape(-1),
-                "is_true": rel_cand_flat == np.repeat(rel_ids, k_rel),
-            }
-        )
-        topk_df = pd.concat([ent_topk_df, rel_topk_df], ignore_index=True)
-        return cases_df, topk_df
+        subj, rel_ids, obj, times = np.concatenate(batches).T
+        case_ids = np.arange(len(subj))
+        cases = dict(case_id=case_ids, batch_idx=np.concatenate(indices), time=times,
+                     subject_id=subj, relation_id=rel_ids, object_id=obj,
+                     subject=_map_ids_to_names(subj, id2ent, "ent"),
+                     relation=_map_ids_to_names(rel_ids, id2rel, "rel"),
+                     object=_map_ids_to_names(obj, id2ent, "ent"))
+        top = []
+        for task, rows in results.items():
+            ranks, true_scores, ids, scores = (np.concatenate(col) for col in zip(*rows))
+            targets, names, prefix = (obj, id2ent, "ent") if task == "entity" else (rel_ids, id2rel, "rel")
+            cases[f"{task}_rank"] = ranks
+            cases[f"{task}_top1_id"] = ids[:, 0]
+            cases[f"{task}_top1"] = _map_ids_to_names(ids[:, 0], names, prefix)
+            cases[f"{task}_top1_correct"] = ids[:, 0] == targets
+            for k in (1, 3, 10):
+                cases[f"{task}_hit{k}"] = ranks <= k
+            cases[f"true_{task}_score"] = true_scores
+            cases[f"pred_{task}_score"] = scores[:, 0]
+            cases[f"{task}_margin_top1_minus_true"] = scores[:, 0] - true_scores
+            k = ids.shape[1]
+            top.append(pd.DataFrame(dict(
+                case_id=np.repeat(case_ids, k), task=task,
+                rank_pos=np.tile(np.arange(1, k + 1), len(subj)),
+                candidate_id=ids.ravel(), candidate=_map_ids_to_names(ids.ravel(), names, prefix),
+                score=scores.ravel(), is_true=ids.ravel() == np.repeat(targets, k),
+            )))
+        return pd.DataFrame(cases), pd.concat(top, ignore_index=True)
 
     @staticmethod
     def summarize_errors(cases_df):
         import pandas as pd
 
-        total = len(cases_df)
-        summary = pd.DataFrame(
-            [
-                {
-                    "task": "entity",
-                    "top1_wrong": int((~cases_df["entity_top1_correct"]).sum()),
-                    "total": total,
-                },
-                {
-                    "task": "relation",
-                    "top1_wrong": int((~cases_df["relation_top1_correct"]).sum()),
-                    "total": total,
-                },
-            ]
-        )
-        summary["wrong_rate"] = summary["top1_wrong"] / summary["total"].clip(lower=1)
-        return summary
+        rows = []
+        for task in ("entity", "relation"):
+            if f"{task}_top1_correct" in cases_df:
+                wrong = ~cases_df[f"{task}_top1_correct"]
+                rows.append(dict(task=task, top1_wrong=int(wrong.sum()), total=len(wrong),
+                                 wrong_rate=wrong.mean()))
+        return pd.DataFrame(rows)
 
     @staticmethod
     def summarize_hits_wide(cases_df):
@@ -257,6 +153,8 @@ class PredictionCaseAnalyzer:
         denom = max(total, 1)
         rows = []
         for task in ("entity", "relation"):
+            if f"{task}_hit1" not in cases_df:
+                continue
             hit1 = int(cases_df[f"{task}_hit1"].sum()) if total else 0
             hit3 = int(cases_df[f"{task}_hit3"].sum()) if total else 0
             hit10 = int(cases_df[f"{task}_hit10"].sum()) if total else 0
@@ -275,7 +173,7 @@ class PredictionCaseAnalyzer:
         return pd.DataFrame(rows)
 
     @classmethod
-    def plot_overview(cls, cases_df, max_rank_clip: int = 100):
+    def plot_overview(cls, cases_df):
         summary = cls.summarize_errors(cases_df)
         ax = summary.plot(kind="bar", x="task", y="wrong_rate", legend=False, figsize=(6, 4))
         ax.set_title("Top-1 wrong rate")
@@ -292,27 +190,22 @@ class PredictionCaseAnalyzer:
         plt.tight_layout()
         plt.show()
 
-        _, axes = plt.subplots(1, 2, figsize=(12, 4))
-        cases_df["entity_rank"].clip(upper=max_rank_clip).hist(ax=axes[0], bins=30)
-        axes[0].set_title(f"Entity rank distribution (clipped at {max_rank_clip})")
-        axes[0].set_xlabel("Rank")
-        axes[0].set_ylabel("Count")
-
-        cases_df["relation_rank"].clip(upper=max_rank_clip).hist(ax=axes[1], bins=30)
-        axes[1].set_title(f"Relation rank distribution (clipped at {max_rank_clip})")
-        axes[1].set_xlabel("Rank")
-        axes[1].set_ylabel("Count")
+        tasks = summary["task"].tolist()
+        _, axes = plt.subplots(1, len(tasks), figsize=(6 * len(tasks), 4), squeeze=False)
+        rates = {}
+        for task, ax in zip(tasks, axes[0]):
+            cases_df[f"{task}_rank"].hist(ax=ax, bins=30)
+            ax.set_title(f"{task.title()} rank distribution")
+            ax.set_xlabel("Rank")
+            ax.set_ylabel("Count")
+            rates[f"{task}_wrong_rate"] = (f"{task}_top1_correct", lambda x: 1.0 - x.mean())
         plt.tight_layout()
         plt.show()
 
-        by_time = cases_df.groupby("time", as_index=False).agg(
-            entity_wrong_rate=("entity_top1_correct", lambda x: 1.0 - x.mean()),
-            relation_wrong_rate=("relation_top1_correct", lambda x: 1.0 - x.mean()),
-            n=("case_id", "count"),
-        )
+        by_time = cases_df.groupby("time", as_index=False).agg(**rates, n=("case_id", "count"))
         ax = by_time.plot(
             x="time",
-            y=["entity_wrong_rate", "relation_wrong_rate"],
+            y=list(rates),
             figsize=(10, 4),
             marker="o",
         )
@@ -326,6 +219,8 @@ class PredictionCaseAnalyzer:
 
     @staticmethod
     def show_wrong_cases(cases_df, task: str = "entity", n: int = 20, sort_by: str = "rank"):
+        if task != "entity" and "relation_rank" not in cases_df:
+            raise ValueError("Relation predictions are unavailable for this run")
         if task == "entity":
             df = cases_df[~cases_df["entity_top1_correct"]]
             rank_col = "entity_rank"
@@ -1080,7 +975,6 @@ class RelationDynamicsVisualizer:
         router_sum = np.zeros((0, 4), dtype=np.float64)
         allocation_sum = np.zeros((0, 4), dtype=np.float64)
         active_count = np.zeros(0, dtype=np.float64)
-        decay_gap_list: list[float] = []
         kernel_pw_tv_list: list[float] = []
         num_batches = 0
         batches = loader if max_batches is None else islice(loader, max_batches)
@@ -1146,11 +1040,6 @@ class RelationDynamicsVisualizer:
                 allocation_sum = allocation_sum + allocation * active[:, None]
                 active_count = active_count + active
 
-                if "short_decay" in aux and "long_decay" in aux:
-                    sd = _to_numpy(aux["short_decay"])[: router.shape[0]]
-                    ld = _to_numpy(aux["long_decay"])[: router.shape[0]]
-                    if active.any():
-                        decay_gap_list.append(float(np.mean(sd[active] - ld[active])))
                 if "kernel_pairwise_tv_mean" in aux and active.any():
                     kernel_pw_tv_list.append(float(np.asarray(_to_numpy(aux["kernel_pairwise_tv_mean"])).item()))
                 num_batches = num_batches + 1
@@ -1174,7 +1063,6 @@ class RelationDynamicsVisualizer:
             "active_relation_fraction": active_count / max(num_batches, 1),
             "num_active_batches": active_count.astype(np.int64),
             "num_batches": num_batches,
-            "mean_short_minus_long_decay": float(np.mean(decay_gap_list)) if decay_gap_list else 0.0,
             "mean_kernel_pairwise_tv": float(np.mean(kernel_pw_tv_list)) if kernel_pw_tv_list else 0.0,
         }
 
@@ -1307,8 +1195,7 @@ class RelationDynamicsVisualizer:
             soft_load = values[eligible].mean(axis=0)
             print(
                 f"Batches={stats['num_batches']} | active_rels={eligible.size}/{values.shape[0]} | "
-                f"mean_norm_entropy={stats['normalized_entropy'][eligible].mean():.4f} | "
-                f"mean(short_decay - long_decay)={stats['mean_short_minus_long_decay']:.4f}"
+                f"mean_norm_entropy={stats['normalized_entropy'][eligible].mean():.4f}"
             )
             print(
                 "Dominant-expert share: "

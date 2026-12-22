@@ -6,23 +6,31 @@ import weakref
 import torch
 
 
+def _snapshot_signature(g):
+    """Both endpoints and relation IDs determine the graph. Inference tensors have no version."""
+    if torch.is_inference(g.edge_attr) or torch.is_inference(g.edge_index):
+        return None
+    return (id(g.edge_attr), g.edge_attr._version, id(g.edge_index), g.edge_index._version)
+
+
 class SnapshotEventCache:
     """Device-aware LRU cache for snapshot and window edge tensors."""
 
     def __init__(self, max_snapshots: int = 4096):
         self.max_snapshots = max(1, int(max_snapshots))
         self._snapshot_events: OrderedDict = OrderedDict()
-        self._last_window: dict = {"key": None, "refs": None, "value": None, "graphs": None}
+        self._last_window: dict = {"key": None, "refs": None, "value": None}
 
     def clear(self) -> None:
         self._snapshot_events.clear()
-        self._last_window = {"key": None, "refs": None, "value": None, "graphs": None}
+        self._last_window = {"key": None, "refs": None, "value": None}
 
     def get_snapshot_events(self, snapshot, device) -> torch.Tensor:
         attrs = snapshot.edge_attr
-        key = (id(attrs), str(device))
+        signature = _snapshot_signature(snapshot)
+        key = (signature, str(device))
         hit = self._snapshot_events.get(key)
-        if hit is not None and hit[0]() is attrs and hit[1] == attrs._version:
+        if hit is not None and hit[0]() is attrs and hit[1]() is snapshot.edge_index:
             self._snapshot_events.move_to_end(key)
             return hit[2]
 
@@ -34,8 +42,8 @@ class SnapshotEventCache:
             if torch.is_inference(ev):
                 ev = ev.clone()
 
-        if not torch.is_inference(attrs):
-            self._snapshot_events[key] = (weakref.ref(attrs), attrs._version, ev)
+        if signature is not None:
+            self._snapshot_events[key] = (weakref.ref(attrs), weakref.ref(snapshot.edge_index), ev)
             while len(self._snapshot_events) > self.max_snapshots:
                 self._snapshot_events.popitem(last=False)
         return ev
@@ -43,9 +51,10 @@ class SnapshotEventCache:
     def collect_window_events(self, history_graphs, device):
         """Flatten all edges in `history_graphs` into `(src, rel, dst, tau)` with `tau in 0..T-1`."""
         graphs = list(history_graphs)
-        key = (tuple((id(g.edge_attr), g.edge_attr._version) for g in graphs), str(device))
-        refs = [id(g.edge_attr) for g in graphs]
-        if self._last_window["key"] == key and self._last_window["refs"] == refs:
+        signatures = tuple(_snapshot_signature(g) for g in graphs)
+        key = (signatures, str(device))
+        cacheable = None not in signatures and not torch.is_inference_mode_enabled()
+        if cacheable and self._last_window["key"] == key:
             return self._last_window["value"]
 
         parts, taus = [], []
@@ -61,7 +70,9 @@ class SnapshotEventCache:
             src, rel, dst = torch.cat(parts, dim=1)
             value = (src, rel, dst, torch.cat(taus))
 
-        self._last_window = {"key": key, "refs": refs, "value": value, "graphs": graphs}
+        if cacheable:
+            refs = [(g.edge_attr, g.edge_index) for g in graphs]
+            self._last_window = {"key": key, "refs": refs, "value": value}
         return value
 
 
@@ -227,7 +238,7 @@ class WindowDiffusionIndex:
        `Z_{r'}(t) = sum_{o in E} M_{r'}(o | t)`. Defining `R_avail(t) = {r' : Z_{r'}(t) > 0}`,
        the empirical target distribution is defined strictly for `r' in R_avail(t)`:
            `P_{r'}(o | t) = M_{r'}(o | t) / Z_{r'}(t)`.
-    The following basis compression and tilt apply to the Markov bridge.
+    The following basis compression and tilt apply to the relation bridge.
     RangeScores uses the complete rd_struct before any basis pruning.
     2. **Conditional `(1 - epsilon)`-Mass Truncation (`_truncate_by_mass`)**:
        For `r' in R_avail(t)`, retains the minimal positive-mass prefix `B_{r'}` reaching `1 - epsilon`
@@ -236,7 +247,7 @@ class WindowDiffusionIndex:
        with exact conditional total-variation error:
            `||P_{r'} - P_tilde_{r'}||_TV = 1 - P_{r'}(B_{r'}) = eps_tilde_{r'}`.
     3. **Repeat-Pole Orthogonal Unit-Ball Exponential Tilting with Non-Vacuous TV Bound**:
-       Using `T_avail(r, r' | t)` renormalized strictly over `r' in R_avail(t)` (when non-empty) and
+       Using neural edge strengths restricted to retained historical bridge relations and
        unit-ball repeat-orthogonal tilting parameter `eta_tilt(q) = eta_perp(q) / sqrt(1 + ||eta_perp(q)||_2^2)`
        (`beta_tilt(q) = ||eta_tilt(q)||_2 in [0, 1)`), candidates in `B_{r^*}` are reweighted via
        `w_q(o) = exp(<eta_tilt(q), e_hat_o(t)> / sqrt(d))`, matching `ConvTransE`'s `1 / sqrt(d)` scaling and satisfying:
@@ -354,12 +365,9 @@ class WindowDiffusionIndex:
         use_basis: bool = True,
         use_local: bool = True,
     ) -> dict | None:
-        """Build O(|E_K|) window topology and kernel-weighted Relation-Temporal Target Basis."""
-        cacheable = (
-            not torch.is_inference_mode_enabled()
-            and all(not torch.is_inference(g.edge_attr) for g in snapshots)
-        )
-        hist_sig = tuple((id(g.edge_attr), g.edge_attr._version) for g in snapshots)
+        """Build historical event indices, binary relation connectivity and the target basis."""
+        hist_sig = tuple(_snapshot_signature(g) for g in snapshots)
+        cacheable = None not in hist_sig and not torch.is_inference_mode_enabled()
         sig = (
             hist_sig,
             str(device),
@@ -368,13 +376,15 @@ class WindowDiffusionIndex:
             num_rels,
             window,
             max_lag,
-            use_role or use_basis,
+            use_role, use_basis,
             use_local,
         )
         topo = None
         if cacheable:
             hit = self._win_cache.get(sig)
-            if hit is not None and all(r() is g.edge_attr for r, g in zip(hit[0], snapshots)):
+            if hit is not None and all(
+                a() is g.edge_attr and e() is g.edge_index for (a, e), g in zip(hit[0], snapshots)
+            ):
                 self._win_cache.move_to_end(sig)
                 topo = hit[1]
 
@@ -447,7 +457,18 @@ class WindowDiffusionIndex:
                     "n_sr_grp": int(u_sr_grp.max().item()) + 1 if n_sro > 0 else 0,
                 }
 
+            # A relation is adjacent to itself and to relations sharing either
+            # endpoint in this historical window. Only the Boolean mask is cached.
+            neighbors = None
+            if use_role:
+                nodes, idx = torch.unique(torch.cat((src, dst)), return_inverse=True)
+                incidence = torch.zeros(num_rels * nodes.numel(), device=device, dtype=torch.float32)
+                incidence = incidence.index_fill(0, rel.repeat(2) * nodes.numel() + idx, 1)
+                incidence = incidence.view(num_rels, nodes.numel())
+                neighbors = (incidence @ incidence.T) > 0
+
             topo = {
+                "relation_neighbors": neighbors,
                 "events": events,
                 "has_any_rel": bool(rel.numel() > 0),
                 "avail_rel_mask_static": avail_rel_mask_static,
@@ -469,7 +490,7 @@ class WindowDiffusionIndex:
                     _, old_val = self._win_cache.popitem(last=False)
                     self._win_cache_bytes = max(0, self._win_cache_bytes - old_val[2])
                 self._win_cache[sig] = (
-                    tuple(weakref.ref(g.edge_attr) for g in snapshots),
+                    tuple((weakref.ref(g.edge_attr), weakref.ref(g.edge_index)) for g in snapshots),
                     topo,
                     t_bytes,
                 )
@@ -760,8 +781,7 @@ class WindowDiffusionIndex:
         dtype: torch.dtype,
         *,
         kernel: torch.Tensor | None = None,
-        rel_coupling: torch.Tensor | None = None,
-        rel_transition_avail: torch.Tensor | None = None,
+        relation_strength: torch.Tensor,
         query_eta: torch.Tensor | None = None,
         query_sub_tilt: torch.Tensor | None = None,
         ent_norm: torch.Tensor | None = None,
@@ -780,11 +800,11 @@ class WindowDiffusionIndex:
         Channels:
           - Channel 0 (`same`): Direct 1-hop same-relation events `(s, r, o, tau)` weighted by `K_r(tau | t)`.
           - Channel 1 (`cross`): Direct 1-hop cross-relation events `(s, r', o, tau)` (`r' != r`) weighted by
-            `sqrt(K_r(tau | t) * K_{r'}(tau | t)) * T(r, r')`.
+            `sqrt(K_r(tau | t) * K_{r'}(tau | t)) * strength(r, r')`.
           - Channel 2 (`bridge` / `peer`): Kernel-weighted Bipartite Peer Co-Transition Bridge
             `(s, r') --[anchor x]--> (r', x) --[peer s' != s]--> (s', r) --[novel o]--> o`
             with exact anti-hub degree normalization, canonical `1/sqrt(d)` exponential tilting, and fallback
-            to the Available-Support Relation Markov Bridge for queries without active 3-hop peer paths.
+            to the available neural relation bridge for queries without active 3-hop peer paths.
           - Channel 3 (`range`): Subject-conditioned retrieval over all historical targets of r.
         """
         q_subject, q_relation = pair_queries[:, 0], pair_queries[:, 1]
@@ -801,10 +821,9 @@ class WindowDiffusionIndex:
             pos_grid = ((torch.arange(window, device=device, dtype=dtype) + 1.0) * inv_win)
             k_mat = (pos_grid / pos_grid.sum().clamp_min(eps_f))[None, :].expand(num_rels, -1)
 
-        if rel_coupling is not None:
-            t_mat = _as_dtype(rel_coupling, dtype)
-        else:
-            t_mat = torch.eye(num_rels, device=device, dtype=dtype)
+        if relation_strength.shape != (num_rels, num_rels):
+            raise ValueError("Expected a directed neural strength for each relation pair")
+        strength = _as_dtype(relation_strength, dtype)
 
         empty_l = torch.empty(0, device=device, dtype=torch.long)
         empty_f = torch.empty(0, device=device, dtype=dtype)
@@ -848,7 +867,7 @@ class WindowDiffusionIndex:
                         row[cm], rq[cm], re[cm], te[cm], de[cm], le[cm]
                     )
                     if row_c.numel() > 0:
-                        mass_c = torch.sqrt(k_mat[rq_c, te_c] * k_mat[re_c, te_c]) * t_mat[rq_c, re_c]
+                        mass_c = torch.sqrt(k_mat[rq_c, te_c] * k_mat[re_c, te_c]) * strength[rq_c, re_c]
 
         # Per-channel (1 - mass_eps) truncation on Cross-Relation candidate facets (`row_c -> row_cf`)
         cross_tail_mass = empty_f.new_zeros(num_pairs)
@@ -902,7 +921,7 @@ class WindowDiffusionIndex:
             row_cf = dst_cf = te_cf = rq_cf = re_cf = lag_cf = empty_l
             mass_cf = empty_f
 
-        # 2. Markov Relation Bridge & Exponentially Tilted Basis Retrieval over B_{r^*}
+        # 2. Neural Relation Bridge & Exponentially Tilted Basis Retrieval over B_{r^*}
         role_topo = win_topo["role_topo"]
         srd_key = win_topo["srd_key"]
         row_b = dst_b = rd_idx_b = empty_l
@@ -926,7 +945,7 @@ class WindowDiffusionIndex:
             top_idx = role_topo["top_idx"]
             top_prob = role_topo["top_prob"]
 
-            # Strictly require R_avail(t) != empty before invoking basis or Markov bridge channels
+            # Strictly require R_avail(t) != empty before invoking basis or relation bridge channels
             if n_avail_rels > 0 and top_rel.numel() > 0:
                 rk_r = role_topo["rk_top"]
                 use_spherical_align = (
@@ -935,15 +954,6 @@ class WindowDiffusionIndex:
                 use_peer_sub_align = (
                     query_sub_tilt is not None and ent_norm is not None
                 )
-                # Ensure transition into R_avail(t) is strictly masked and row-renormalized
-                if rel_transition_avail is not None:
-                    t_avail = _as_dtype(rel_transition_avail, dtype)
-                else:
-                    t_masked = t_mat.masked_fill(~avail_rel_mask[None, :], 0.0)
-                    t_row_sum = t_masked.sum(dim=-1, keepdim=True)
-                    unif_avail = avail_rel_mask.to(dtype)[None, :] / float(n_avail_rels)
-                    t_avail = torch.where(t_row_sum > 0, t_masked / t_row_sum.clamp_min(eps_f), unif_avail)
-
                 # (A) Kernel-Weighted Bipartite Peer Co-Transition Bridge + Available-Support Relation Fallback (Channel 2)
                 has_any_local = (row_s.numel() > 0) or (row_c.numel() > 0)
                 if use_basis and basis_facets > 0 and has_any_local:
@@ -958,7 +968,7 @@ class WindowDiffusionIndex:
 
                     # (A.1) 3-Hop Bipartite Peer Co-Transition: (s, r') -> x <- (s', r') => (s', r) -> novel o
                     #       Prioritizes exact same-relation co-action `(s, r) -> x <- (s', r)` and blends
-                    #       cross-relation anchors `(s, r') -> x` weighted once by `T(r, r')` (already in `mass_cf`).
+                    #       cross-relation anchors `(s, r') -> x` weighted once by `strength(r, r')` (already in `mass_cf`).
                     if peer_topo is not None and (row_s.numel() > 0 or row_cf.numel() > 0):
                         anc_row_l, anc_rel_l, anc_obj_l, anc_w_l = [], [], [], []
                         if row_s.numel() > 0:
@@ -1119,7 +1129,7 @@ class WindowDiffusionIndex:
                                             cand_mass_parts.append(pop_final_mass)
                                             cand_prior_parts.append(pop_prior_mass)
 
-                    # (A.2) Fallback to Available-Support Relation Markov Bridge ONLY for local queries without 3-hop peer paths
+                    # (A.2) Fallback to available neural relation bridge ONLY for local queries without 3-hop peer paths
                     has_same = torch.zeros_like(has_peer_cands).index_fill(0, row_s, True)
                     has_local = has_same.index_fill(0, row_c, True)
                     fallback_mask = has_local & (~has_peer_cands)
@@ -1145,12 +1155,11 @@ class WindowDiffusionIndex:
                         pos_loc = foot_sum > 0
                         local_pairs = local_pairs[pos_loc]
                         if local_pairs.numel() > 0:
-                            foot_norm = foot_mat[pos_loc] / foot_sum[pos_loc, None]
                             n_loc_pos = local_pairs.numel()
 
-                            # Transition strictly into R_avail(t): entries outside R_avail(t) are identically 0.0
+                            # Normalize once on the retained bridge sources. The common footprint scale cancels.
                             qr_loc = q_relation[local_pairs]
-                            coupled_affinity = (foot_norm @ t_avail) * t_avail[qr_loc]
+                            coupled_affinity = (foot_mat[pos_loc] @ strength) * strength[qr_loc]
                             coupled_affinity = coupled_affinity.masked_fill(~avail_rel_mask[None, :], 0.0)
 
                             m_rel = max(1, min(int(diffused_rel_topk), n_avail_rels))
@@ -1259,7 +1268,7 @@ class WindowDiffusionIndex:
                             agg_prior,
                         )
 
-        # (B) Range is independent of the compressed Markov bridge basis.
+        # (B) Range is independent of the compressed relation bridge basis.
         if use_role and role_facets > 0 and role_topo is not None:
             if range_selection is None:
                 raise ValueError("Range requires scores from the directional encoder")

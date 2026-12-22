@@ -378,7 +378,7 @@ class SnapshotReuseTests(unittest.TestCase):
                                for i, o, ids in zip(pairs, q[:, 2], domains, strict=True)]).mean()
             torch.testing.assert_close(parts['base_nll'], ref)
             actual, = torch.autograd.grad(loss, base)
-            expected, = torch.autograd.grad(loss_fn.base_weight * ref, base)
+            expected, = torch.autograd.grad(ref, base)
             torch.testing.assert_close(actual, expected)
             self.assertLess(actual[0, 2].item(), 0)
             torch.testing.assert_close(actual[0, 3], base.new_zeros(()))
@@ -413,7 +413,7 @@ class SnapshotReuseTests(unittest.TestCase):
                                for i, target, ids in zip(pairs, q[:, 2], domains, strict=True)]).mean()
             torch.testing.assert_close(parts['base_nll'], ref, rtol=1e-12, atol=1e-12)
             grad, = torch.autograd.grad(total, base)
-            expected, = torch.autograd.grad(loss_fn.base_weight * ref, base)
+            expected, = torch.autograd.grad(ref, base)
             torch.testing.assert_close(grad, expected, rtol=1e-12, atol=1e-12)
             self.assertGreater(grad[0, 2].item(), 0.)
             # Changing only the historical mask cannot change B1.
@@ -428,6 +428,68 @@ class SnapshotReuseTests(unittest.TestCase):
         for name in ('standalone_base_nll', 'base_nll', 'base_resp_nll', 'base_utilization'):
             self.assertTrue(torch.isnan(parts[name]))
 
+    def test_equal_base_default_and_explicit_ablations(self):
+        from ablation import build_ablation_suite
+        cfg = notebook_model()['train_config']
+        self.assertNotIn('base_weight', cfg)
+        self.assertNotIn('comp_ent_ratio', cfg)
+        variants = {v.variant_id: v.train_overrides for v in build_ablation_suite('decoder')}
+        q = torch.tensor([[0, 0, 1, 1]])
+        for variant, weight in [(None, 1.), ('D3_no_anti_starvation_base_loss', 0.),
+                                ('D3c_half_base_loss', 0.5)]:
+            composer = TKGLossComposer.from_config(dict(cfg, **variants[variant]) if variant else cfg)
+            post = torch.tensor([[1., 2.]], requires_grad=True)
+            base = torch.tensor([[2., 1.]], requires_grad=True)
+            loss, parts = composer(post, None, q, dict(comp_ent_score=base))
+            torch.testing.assert_close(loss, parts['post_objective'] + weight * parts['base_nll'])
+            loss.backward()
+            if weight:
+                expected = base.detach().softmax(1) - torch.tensor([[0., 1.]])
+                torch.testing.assert_close(base.grad, weight * expected)
+            else:
+                self.assertIsNone(base.grad)
+
+    def test_entity_only_default_and_d4_relation_supervision(self):
+        from ablation import build_ablation_suite
+        d4 = next(v for v in build_ablation_suite("decoder") if v.variant_id == "D4_with_rel_aux_loss")
+        ns = notebook_model()
+        ds = TKGDataset(**self.cfg)
+        batch = ds.collate_fn([ds[1]])
+        logger = SimpleNamespace(get_log_dir=lambda: self.root, log=lambda *args: None)
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled), torch.random.fork_rng():
+                torch.manual_seed(17)
+                cfg = dict(ns['model_config'])
+                train = dict(ns['train_config'], device='cpu')
+                if enabled:
+                    cfg.update(d4.model_overrides)
+                    train.update(d4.train_overrides)
+                model = ns['Model'].from_config(cfg, self.cfg, ds.num_nodes, ds.num_rels)
+                trainer = Trainer(model, logger, cfg, train, self.cfg)
+                self.assertEqual(any(k.startswith('rel_decoder.') for k in model.state_dict()), enabled)
+                _, rel, q = trainer._forward_batch(batch, return_pair_only=True, sparse_loss_targets=True)
+                aux = trainer._last_auxiliary
+                loss, parts = trainer.loss_composer(None, rel, q, aux)
+                self.assertEqual(rel is not None, enabled)
+                self.assertEqual('relation_nll' in parts, enabled)
+                expected = parts['post_objective'] + parts['base_nll'] + parts['range_objective']
+                if enabled:
+                    expected = expected + 0.2 * parts['relation_nll']
+                    with self.assertRaisesRegex(ValueError, 'ConvTransR'):
+                        trainer.loss_composer(None, None, q, aux)
+                torch.testing.assert_close(loss.detach(), expected)
+                loss.backward()
+                if enabled:
+                    self.assertTrue(any(p.grad is not None and p.grad.norm() > 0
+                                        for p in model.rel_decoder.parameters()))
+                model.eval()
+                with torch.no_grad():
+                    ranks = trainer.evaluator.rank_batch(*trainer._forward_batch(batch))
+                keys = {'ent_raw', 'ent_filter'}
+                if enabled:
+                    keys.update({'rel_raw', 'rel_filter'})
+                self.assertEqual(set(ranks), keys)
+
     def test_p91_shared_table_for_range_facets_and_both_decoders(self):
         ns = notebook_model()
         ds = TKGDataset(**self.cfg)
@@ -435,9 +497,9 @@ class SnapshotReuseTests(unittest.TestCase):
         logger = SimpleNamespace(get_log_dir=lambda: self.root, log=lambda *args: None)
         with torch.random.fork_rng():
             torch.manual_seed(17)
-            cfg = ns['model_config']
+            cfg = dict(ns['model_config'], predict_relations=True)
             model = ns['Model'].from_config(cfg, self.cfg, ds.num_nodes, ds.num_rels).double().train()
-            trainer = Trainer(model, logger, cfg, dict(ns['train_config'], device='cpu'), self.cfg)
+            trainer = Trainer(model, logger, cfg, dict(ns['train_config'], device='cpu', rel_weight=0.2), self.cfg)
             comp = model.inductive_composer
             for sparse in (False, True):
                 decoder = 'forward_facets_sparse_targets' if sparse else 'forward_facets'
@@ -551,7 +613,7 @@ class SnapshotReuseTests(unittest.TestCase):
                 total, metrics = trainer.loss_composer(ent, rel, q, dict(aux, loss_trace=trace))
                 old, baseline = trainer.loss_composer(ent, rel, q, {
                     k: v for k, v in aux.items() if not k.startswith('expired_')})
-                for key in ('entity_nll', 'eval_nll', 'base_nll', 'range_objective', 'relation_nll'):
+                for key in ('entity_nll', 'eval_nll', 'base_nll', 'range_objective'):
                     torch.testing.assert_close(metrics[key], baseline[key], rtol=0, atol=0)
                 self.assertEqual(int(metrics['transition_count']), 4)  # three forward, one inverse
                 self.assertTrue(torch.isnan(baseline['transition_nll']))
@@ -605,7 +667,7 @@ class SnapshotReuseTests(unittest.TestCase):
                 old_loss, old = legacy(ent, rel, q, aux)
                 self.assertGreater(parts['base_nll'], old['base_nll'])
                 torch.testing.assert_close(loss - old_loss, legacy.base_weight * (parts['base_nll'] - old['base_nll']))
-                for key in ('entity_nll', 'relation_nll', 'eval_nll', 'range_objective', 'range_nll',
+                for key in ('entity_nll', 'eval_nll', 'range_objective', 'range_nll',
                             'standalone_base_nll', 'base_resp_nll', 'base_utilization'):
                     torch.testing.assert_close(parts[key], old[key], rtol=0, atol=0, equal_nan=True)
                 grads = torch.autograd.grad(loss, (model.ent_decoder.eta_proj.weight,

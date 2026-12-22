@@ -47,6 +47,7 @@ class FilterAnswerBuilder:
     @staticmethod
     def from_quads(
         *quad_sources,
+        include_relations: bool = True,
         raw_num_rels: int | None = None,
         add_inverse: bool = False,
     ) -> tuple[dict[tuple[int, int, int], set[int]], dict[tuple[int, int, int], set[int]]]:
@@ -56,13 +57,15 @@ class FilterAnswerBuilder:
         for quadruples in quad_sources:
             for s, r, o, t in as_quad_tuples(quadruples):
                 ent_answers[(s, r, t)].add(o)
-                rel_answers[(s, o, t)].add(r)
+                if include_relations:
+                    rel_answers[(s, o, t)].add(r)
                 if add_inverse:
                     if raw_num_rels is None:
                         raise ValueError("raw_num_rels is required when add_inverse=True")
                     inv_r = int(r) + int(raw_num_rels)
                     ent_answers[(o, inv_r, t)].add(s)
-                    rel_answers[(o, s, t)].add(inv_r)
+                    if include_relations:
+                        rel_answers[(o, s, t)].add(inv_r)
 
         return ent_answers, rel_answers
 
@@ -89,9 +92,10 @@ class FilterAnswerBuilder:
         return ent_answers, rel_answers
 
 
-def build_filter_answers_from_quads(*quad_sources, raw_num_rels: int | None = None, add_inverse: bool = False):
+def build_filter_answers_from_quads(*quad_sources, raw_num_rels: int | None = None, add_inverse: bool = False,
+                                    include_relations: bool = True):
     return FilterAnswerBuilder.from_quads(
-        *quad_sources, raw_num_rels=raw_num_rels, add_inverse=add_inverse
+        *quad_sources, raw_num_rels=raw_num_rels, add_inverse=add_inverse, include_relations=include_relations
     )
 
 
@@ -208,7 +212,7 @@ class RankingEvaluator:
     def rank_batch(
         self,
         ent_score: torch.Tensor,
-        rel_score: torch.Tensor,
+        rel_score: Optional[torch.Tensor],
         target_quads: torch.Tensor,
         ent_answers: Optional[dict] = None,
         rel_answers: Optional[dict] = None,
@@ -223,7 +227,7 @@ class RankingEvaluator:
         )
         rel_filter = (
             self.lookup_relation_answers(target_quads, rel_answers)
-            if rel_answers is not None
+            if rel_score is not None and rel_answers is not None
             else None
         )
 
@@ -234,6 +238,9 @@ class RankingEvaluator:
             else ent_raw
         )
 
+        ranks = {"ent_raw": ent_raw.detach().cpu(), "ent_filter": ent_flt.detach().cpu()}
+        if rel_score is None:
+            return ranks
         rel_raw = compute_raw_ranks(rel_score, rel_targets)
         rel_flt = (
             compute_filtered_ranks(rel_score, rel_targets, rel_filter, strict=self.strict_filter)
@@ -241,12 +248,8 @@ class RankingEvaluator:
             else rel_raw
         )
 
-        return {
-            "ent_raw": ent_raw.detach().cpu(),
-            "ent_filter": ent_flt.detach().cpu(),
-            "rel_raw": rel_raw.detach().cpu(),
-            "rel_filter": rel_flt.detach().cpu(),
-        }
+        ranks.update(rel_raw=rel_raw.detach().cpu(), rel_filter=rel_flt.detach().cpu())
+        return ranks
 
     def collect_ranks(
         self,
@@ -259,8 +262,6 @@ class RankingEvaluator:
         buffers: dict[str, list[torch.Tensor]] = {
             "ent_raw": [],
             "ent_filter": [],
-            "rel_raw": [],
-            "rel_filter": [],
         }
         iterator = (
             tqdm(loader, desc="Test Ranking", leave=False, file=sys.stdout)
@@ -277,22 +278,21 @@ class RankingEvaluator:
                     ent_answers=ent_answers,
                     rel_answers=rel_answers,
                 )
+                if not buffers["ent_raw"] and "rel_raw" in ranks:
+                    buffers.update(rel_raw=[], rel_filter=[])
+                if buffers.keys() != ranks.keys():
+                    raise ValueError("Prediction tasks changed between batches")
                 for key in buffers:
                     buffers[key].append(ranks[key])
 
         return {key: torch.cat(values) if values else torch.empty(0) for key, values in buffers.items()}
 
     def summarize_ranks(self, ranks: dict[str, torch.Tensor]) -> dict[str, dict[str, dict[str, float]]]:
-        return {
-            "entity": {
-                "raw": compute_ranking_metrics(ranks["ent_raw"], self.ks),
-                "filter": compute_ranking_metrics(ranks["ent_filter"], self.ks),
-            },
-            "relation": {
-                "raw": compute_ranking_metrics(ranks["rel_raw"], self.ks),
-                "filter": compute_ranking_metrics(ranks["rel_filter"], self.ks),
-            },
-        }
+        tasks = {"entity": "ent"}
+        if "rel_raw" in ranks:
+            tasks["relation"] = "rel"
+        return {task: {mode: compute_ranking_metrics(ranks[f"{prefix}_{mode}"], self.ks)
+                       for mode in ("raw", "filter")} for task, prefix in tasks.items()}
 
 
 class SnapshotCoverage:

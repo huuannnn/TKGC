@@ -19,8 +19,15 @@ class TrueAnswerMasker:
         cls._MASK_CACHE.clear()
 
     @classmethod
+    def relation_mask(cls, quads, enabled):
+        if not enabled:
+            empty = quads.new_empty(0)
+            return empty, empty
+        return cls.grouped_true_mask_indices(quads, query_columns=(0, 2, 3), answer_column=1)
+
+    @classmethod
     def cached_pair_answer_masks(
-        cls, quads: torch.Tensor, q_to_pair: torch.Tensor
+        cls, quads: torch.Tensor, q_to_pair: torch.Tensor, *, include_relations: bool = True
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         batch_size = quads.size(0)
         if batch_size == 0:
@@ -33,16 +40,14 @@ class TrueAnswerMasker:
         )
         key = None
         if cacheable:
-            key = ("pair", id(quads), quads._version, str(quads.device), batch_size)
+            key = ("pair", id(quads), quads._version, str(quads.device), batch_size, include_relations)
             hit = cls._MASK_CACHE.get(key)
             if hit is not None and hit[0]() is quads:
                 cls._MASK_CACHE.move_to_end(key)
                 return hit[1]
 
         po = torch.unique(torch.stack((q_to_pair, quads[:, 2]), dim=1), dim=0)
-        rel_rows, rel_cols = cls.grouped_true_mask_indices(
-            quads, query_columns=(0, 2, 3), answer_column=1
-        )
+        rel_rows, rel_cols = cls.relation_mask(quads, include_relations)
         res = (po[:, 0].contiguous(), po[:, 1].contiguous(), rel_rows, rel_cols)
         if cacheable and key is not None:
             cls._MASK_CACHE[key] = (weakref.ref(quads), res)
@@ -52,7 +57,7 @@ class TrueAnswerMasker:
 
     @classmethod
     def cached_snapshot_masks(
-        cls, quads: torch.Tensor
+        cls, quads: torch.Tensor, *, include_relations: bool = True
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         batch_size = quads.size(0)
         if batch_size == 0:
@@ -65,7 +70,7 @@ class TrueAnswerMasker:
         )
         key = None
         if cacheable:
-            key = (id(quads), quads._version, str(quads.device), batch_size)
+            key = (id(quads), quads._version, str(quads.device), batch_size, include_relations)
             hit = cls._MASK_CACHE.get(key)
             if hit is not None and hit[0]() is quads:
                 cls._MASK_CACHE.move_to_end(key)
@@ -74,9 +79,7 @@ class TrueAnswerMasker:
         ent_rows, ent_cols = cls.grouped_true_mask_indices(
             quads, query_columns=(0, 1, 3), answer_column=2
         )
-        rel_rows, rel_cols = cls.grouped_true_mask_indices(
-            quads, query_columns=(0, 2, 3), answer_column=1
-        )
+        rel_rows, rel_cols = cls.relation_mask(quads, include_relations)
         res = (ent_rows, ent_cols, rel_rows, rel_cols)
         if cacheable and key is not None:
             cls._MASK_CACHE[key] = (weakref.ref(quads), res)
@@ -157,7 +160,8 @@ def expired_pairs(previous, pairs, q_to_pair, targets, num_rels, num_nodes):
 
 class TKGLossComposer(nn.Module):
     """Pure Predictive NLL Objective (Zero Auxiliary Temporal KL Losses):
-        `L_RELATE(theta) = L_post + gamma * L_base + lambda_r * L_rel + L_range`
+        `L_RELATE(theta) = L_post + L_base + L_range`
+    D4 additionally enables ConvTransR and adds 0.2 * L_rel.
     P7 adds the P5 mean over eligible Range rows in the current snapshot.
     P7.1 supervises Base on every row with a fixed 1/N denominator.
 
@@ -175,13 +179,13 @@ class TKGLossComposer(nn.Module):
     - `L_base` : B1 keeps historical objects in competition unless they are other true answers
                  at the current snapshot. Explicit complementary mode retains the P7.1 mask.
                  Base utilization and base_resp_nll are separate diagnostics.
-    - `L_rel`  : Filtered relation prediction NLL (`ConvTransR`), weighted by `lambda_r` (`rel_weight = 0.2`).
+    - `L_rel`  : Filtered relation prediction NLL (`ConvTransR`), weighted by `lambda_r` (D4 only, `rel_weight = 0.2`).
     """
 
     def __init__(
         self,
-        rel_weight: float = 0.2,
-        base_weight: float = 0.5,
+        rel_weight: float = 0.0,
+        base_weight: float = 1.0,
         auxiliary_weights: Optional[dict[str, float]] = None,
         mask_true_answers: bool = True,
         complementary_base_loss: bool = False,
@@ -204,9 +208,9 @@ class TKGLossComposer(nn.Module):
             else {}
         )
         gamma = float(
-            train_config.get("base_weight", train_config.get("comp_ent_ratio", 0.5))
+            train_config.get("base_weight", train_config.get("comp_ent_ratio", 1.0))
         )
-        lambda_r = float(train_config.get("rel_weight", 0.2))
+        lambda_r = float(train_config.get("rel_weight", 0.0))
         return cls(
             rel_weight=lambda_r,
             base_weight=gamma,
@@ -495,7 +499,7 @@ class TKGLossComposer(nn.Module):
     def forward(
         self,
         ent_score: Optional[torch.Tensor],
-        rel_score: torch.Tensor,
+        rel_score: Optional[torch.Tensor],
         target_quads: torch.Tensor,
         auxiliary: Optional[dict] = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
@@ -508,7 +512,10 @@ class TKGLossComposer(nn.Module):
         comp_log_alpha = aux.get("comp_log_alpha", None)
 
         target_ent = target_quads[:, 2]
-        target_rel = target_quads[:, 1]
+        predict_relations = self.rel_weight > 0
+        if predict_relations and rel_score is None:
+            raise ValueError("Positive rel_weight requires ConvTransR scores. Enable predict_relations.")
+        rel_rows = rel_cols = None
 
         use_sparse_fast = (
             torch.is_tensor(ans_post_log_prob)
@@ -524,15 +531,6 @@ class TKGLossComposer(nn.Module):
             rel_rows = aux.get("ans_rel_rows", None)
             rel_cols = aux.get("ans_rel_cols", None)
             num_pairs_sp = int(aux.get("num_unique_pairs", int(q_to_pair.max().item()) + 1 if q_to_pair.numel() > 0 else 0))
-            if self.mask_true_answers:
-                if rel_rows is None or rel_cols is None:
-                    _, _, rel_rows, rel_cols = TrueAnswerMasker.cached_pair_answer_masks(
-                        target_quads, q_to_pair
-                    )
-                rel_nll = self._masked_row_cross_entropy(rel_score, target_rel, rel_rows, rel_cols)
-            else:
-                rel_nll = self.rel_loss_fn(rel_score, target_rel)
-
             per_q_post, log_ppost_tgt = self._sparse_ans_masked_nll(
                 ans_post_log_prob,
                 p_ans,
@@ -546,15 +544,13 @@ class TKGLossComposer(nn.Module):
         elif use_pair_fast:
             if self.mask_true_answers:
                 p_ans, o_ans, rel_rows, rel_cols = TrueAnswerMasker.cached_pair_answer_masks(
-                    target_quads, q_to_pair
+                    target_quads, q_to_pair, include_relations=predict_relations
                 )
-                rel_nll = self._masked_row_cross_entropy(rel_score, target_rel, rel_rows, rel_cols)
                 per_q_post = self._pair_masked_nll(
                     pair_scores, q_to_pair, target_ent, p_ans, o_ans, assume_unique_mask=True
                 )
             else:
                 p_ans = o_ans = None
-                rel_nll = self.rel_loss_fn(rel_score, target_rel)
                 per_q_post = -pair_scores[q_to_pair, target_ent]
             log_ppost_tgt = pair_scores[q_to_pair, target_ent]
 
@@ -594,10 +590,10 @@ class TKGLossComposer(nn.Module):
             # ConvTransE emits normalized log probabilities. Only condition again
             # when the set of competing answers changes.
             decoded = aux.get("entity_scores_are_log_probs", False)
-            rel_masked = rel_score
             if self.mask_true_answers:
-                ent_rows, ent_cols, rel_rows, rel_cols = TrueAnswerMasker.cached_snapshot_masks(target_quads)
-                rel_masked = TrueAnswerMasker.exclude(rel_score, rel_rows, rel_cols)
+                ent_rows, ent_cols, rel_rows, rel_cols = TrueAnswerMasker.cached_snapshot_masks(
+                    target_quads, include_relations=predict_relations
+                )
             filter_entities = self.mask_true_answers and ent_rows.numel() > 0
             if filter_entities:
                 filtered = TrueAnswerMasker.exclude(ent_score, ent_rows, ent_cols)
@@ -606,7 +602,6 @@ class TKGLossComposer(nn.Module):
                 per_q_post = F.nll_loss(ent_score, target_ent, reduction="none")
             else:
                 per_q_post = F.cross_entropy(ent_score, target_ent, reduction="none")
-            rel_nll = self.rel_loss_fn(rel_masked, target_rel)
 
             rows = torch.arange(target_ent.size(0), device=target_ent.device)
             log_ppost_tgt = ent_score[rows, target_ent]
@@ -643,14 +638,29 @@ class TKGLossComposer(nn.Module):
                 per_q_base_std.detach(), log_p0_tgt, log_ppost_tgt, comp_log_alpha=comp_log_alpha, mix_w=mix_w
             )
             base_nll = per_q_base.mean()
-            ent_nll = post_nll + self.base_weight * base_nll if self.base_weight > 0.0 else post_nll
+            if self.base_weight == 1.0:
+                ent_nll = post_nll + base_nll
+            elif self.base_weight == 0.0:
+                ent_nll = post_nll
+            else:
+                ent_nll = post_nll + self.base_weight * base_nll
         else:
             base_nll = base_util = standalone_base_nll = resp_base_nll = post_nll.new_full((), torch.nan)
             ent_nll = post_nll
 
-        rel_term = self.rel_weight * rel_nll if self.rel_weight > 0.0 else ent_nll.detach() * 0.0
-        eval_nll = (filtered_post + rel_term).detach()
-        predictive_loss = ent_nll + rel_term
+        predictive_loss = ent_nll
+        eval_nll = filtered_post.detach()
+        if predict_relations:
+            target_rel = target_quads[:, 1]
+            if self.mask_true_answers:
+                if rel_rows is None or rel_cols is None:
+                    rel_rows, rel_cols = TrueAnswerMasker.relation_mask(target_quads, True)
+                rel_nll = self._masked_row_cross_entropy(rel_score, target_rel, rel_rows, rel_cols)
+            else:
+                rel_nll = self.rel_loss_fn(rel_score, target_rel)
+            rel_term = self.rel_weight * rel_nll
+            predictive_loss = predictive_loss + rel_term
+            eval_nll = eval_nll + rel_term.detach()
         total_loss = predictive_loss
         zero = total_loss.new_zeros(())
 
@@ -665,8 +675,9 @@ class TKGLossComposer(nn.Module):
             "base_resp_nll": resp_base_nll,
             "standalone_base_nll": standalone_base_nll,
             "base_utilization": base_util,
-            "relation_nll": rel_nll.detach(),
         }
+        if predict_relations:
+            components["relation_nll"] = rel_nll.detach()
 
         if "range_scores" in aux:
             if "retrieval_novel" not in aux:

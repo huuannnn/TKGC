@@ -75,7 +75,8 @@ class ValidationDiagnostics(unittest.TestCase):
         self.assertEqual(by_group["mixed_new"]["n"], 3)
         self.assertEqual(by_group["mixed_surviving"]["n"], 1)
         self.assertEqual(by_group["reappearing"]["n"], 2)
-        self.assertEqual(by_group["macro"]["post"], result["paired"][-1]["post"])
+        # NumPy and Torch reduce the same reciprocal ranks in different orders.
+        self.assertAlmostEqual(by_group["macro"]["post"], result["paired"][-1]["post"], places=14)
         self.assertEqual(sum(r["n"] for r in result["entity_status"] if r["group"] == "all"), 14)
         for row in result["queries"]:
             self.assertLess(row["previous_t"], row["t"])

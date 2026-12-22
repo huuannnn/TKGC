@@ -348,7 +348,7 @@ class Trainer:
                 train_q,
                 valid_q,
                 raw_num_rels=raw_num_rels,
-                add_inverse=add_inv,
+                add_inverse=add_inv, include_relations=False,
             )
         else:
             ent_ans = None
@@ -782,7 +782,8 @@ class Trainer:
         metrics["test_time"] = test_time
         self.logger.log("TEST", f"Ranking test completed in {test_time:.2f}s")
         self._log_filter_metrics("Entity", metrics["entity"]["filter"])
-        self._log_filter_metrics("Relation", metrics["relation"]["filter"])
+        if "relation" in metrics:
+            self._log_filter_metrics("Relation", metrics["relation"]["filter"])
         self._log_vram("Test")
 
         if regimes is not None:

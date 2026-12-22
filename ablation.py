@@ -358,7 +358,7 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
             display_name="w/o Cross-Relation Channel (Ch.1)",
             contribution_group="C3: Retrieval & Tilting",
             research_hypothesis=(
-                "1-hop cross-relation historical neighbors (s, r', o, tau) weighted by Markov transition T(r, r') "
+                "1-hop cross-relation historical neighbors (s, r', o, tau) weighted by neural relation strength "
                 "support entity transfer on multi-relational subject-object pairs."
             ),
             target_regimes=("cross_relation", "all"),
@@ -400,7 +400,7 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
             display_name="w/o Causal Cold-Subject Spherical Anchoring",
             contribution_group="C3: Retrieval & Tilting",
             research_hypothesis=(
-                "Anchoring subjects unseen strictly < t onto proj_{S_d}(mu_sub(r)) mitigates unlearned embedding "
+                "Anchoring subjects unseen strictly < t onto the spherical projection of the propagated subject message mitigates unlearned embedding "
                 "noise (reported separately for temporally cold < t subjects and strictly untrained subjects)."
             ),
             target_regimes=("unseen_pair (cold_subject)", "unseen_pair (untrained_subject)"),
@@ -612,18 +612,27 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
             train_overrides={"complementary_base_loss": False},
         ),
         AblationSpec(
-            variant_id="D4_no_rel_aux_loss",
-            display_name="w/o Multi-Task Relation Prediction NLL (lambda_r = 0)",
+            variant_id="D3c_half_base_loss",
+            display_name="Half-weight Base supervision",
             contribution_group="C4: Conjugate vMF & Loss",
-            research_hypothesis=(
-                "Joint relation prediction via ConvTransR regularizes entity-relation spherical alignment and "
-                "Markov relation transition operators T_avail(r, r' | t)."
-            ),
+            research_hypothesis="Test whether halving the Base term changes filtered entity ranking.",
+            target_regimes=("new_tail", "unseen_pair", "all"),
+            manipulation_check_metric="standalone_base_nll",
+            primary_evidence_metric="post_mrr",
+            expected_mechanistic_signature="At fixed parameters, the direct Base gradient is halved.",
+            train_overrides={"base_weight": 0.5},
+        ),
+        AblationSpec(
+            variant_id="D4_with_rel_aux_loss",
+            display_name="With ConvTransR auxiliary supervision (lambda_r = 0.2)",
+            contribution_group="C4: Conjugate vMF & Loss",
+            research_hypothesis="Test whether relation supervision improves filtered entity ranking.",
             target_regimes=("all", "unseen_pair", "cross_relation"),
             manipulation_check_metric="active_trainable_params",
-            primary_evidence_metric="rel_filter_mrr",
-            expected_mechanistic_signature="ConvTransR receives zero gradients (inactive params > 0); rel_filter_mrr decreases.",
-            train_overrides={"rel_weight": 0.0},
+            primary_evidence_metric="post_mrr",
+            expected_mechanistic_signature="ConvTransR receives gradients on the auxiliary task.",
+            model_overrides={"predict_relations": True},
+            train_overrides={"rel_weight": 0.2},
         ),
     ]
 
@@ -1106,15 +1115,16 @@ class AblationMechanismCollector:
                 post_ranks_list.append(post_rk)
                 base_ranks_list.append(base_rk)
 
-                if rel_answers is not None:
-                    rel_targets = target_quads[:, 1].long()
-                    rel_filter = RankingEvaluator.lookup_relation_answers(target_quads, rel_answers)
-                    rel_rk = compute_filtered_ranks(rel_score, rel_targets, rel_filter).detach().cpu().numpy()
-                else:
-                    rel_rk = compute_raw_ranks(rel_score, target_quads[:, 1].long()).detach().cpu().numpy()
-                rel_ranks_list.append(rel_rk)
+                if rel_score is not None:
+                    if rel_answers is not None:
+                        rel_targets = target_quads[:, 1].long()
+                        rel_filter = RankingEvaluator.lookup_relation_answers(target_quads, rel_answers)
+                        rel_rk = compute_filtered_ranks(rel_score, rel_targets, rel_filter).detach().cpu().numpy()
+                    else:
+                        rel_rk = compute_raw_ranks(rel_score, target_quads[:, 1].long()).detach().cpu().numpy()
+                    rel_ranks_list.append(rel_rk)
 
-                ent_rows, ent_cols, _, _ = TrueAnswerMasker.cached_snapshot_masks(target_quads)
+                ent_rows, ent_cols, _, _ = TrueAnswerMasker.cached_snapshot_masks(target_quads, include_relations=False)
                 post_m = TrueAnswerMasker.exclude(ent_post.double(), ent_rows, ent_cols)
                 base_m = TrueAnswerMasker.exclude(ent_base_logp.double(), ent_rows, ent_cols)
                 q_idx = torch.arange(bsz_q, device=targets.device)
@@ -1303,7 +1313,7 @@ class AblationMechanismCollector:
                 if "query_tilting_beta" in aux:
                     tilted_beta_list.append(aux["query_tilting_beta"].detach().to(torch.float64).cpu().numpy())
 
-                # Reference Markov basis tilt only. This is not the directional Range distribution.
+                # Reference relation bridge basis tilt only. This is not the directional Range distribution.
                 if (
                     comp is not None
                     and ent_state is not None
