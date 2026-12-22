@@ -17,7 +17,7 @@ from evaluation import (
     compute_filtered_ranks,
     compute_raw_ranks,
 )
-from losses import TKGLossComposer
+from losses import TKGLossComposer, TrueAnswerMasker
 from profiling import EfficiencyProfiler
 
 
@@ -249,6 +249,18 @@ class Trainer:
                 self._last_auxiliary["retrieval_novel"] = labels.to(target_quads.device)
         return ent_score, rel_score, target_quads
 
+    @torch.no_grad()
+    def _clip_gradients(self) -> None:
+        """Global L2 clipping with PyTorch's coefficient and fresh gradient tensors."""
+        params = [p for p in self.model.parameters() if p.grad is not None]
+        if not params:
+            return
+        norms = torch.stack([torch.linalg.vector_norm(p.grad) for p in params])
+        total_norm = torch.linalg.vector_norm(norms)
+        scale = (self.grad_norm / (total_norm + 1e-6)).clamp(max=1.0)
+        for p in params:
+            p.grad = p.grad * scale
+
     def _step(self, batch, train: bool, _return_tensor: bool = False):
         if train:
             self.optimizer.zero_grad()
@@ -273,7 +285,7 @@ class Trainer:
         if train:
             loss.backward()
             if self.grad_norm and self.grad_norm > 0:
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_norm)
+                self._clip_gradients()
             self.optimizer.step()
 
         # Report true inference predictive NLL (`L_post + lambda_r * L_rel`, excluding base and Range
@@ -294,13 +306,14 @@ class Trainer:
         with grad_context:
             for batch in iterator:
                 batch_loss = self._step(batch, train=train, _return_tensor=True)
-                total_loss.add_(batch_loss)
+                total_loss = total_loss + batch_loss
                 parts = self._loss_component_values
                 if train and "range_supported_count" in parts:
-                    range_counts[0] += parts["range_supported_count"]
-                    range_counts[1] += parts["range_novel_count"]
-                    range_batches += 1
-                num_batches += 1
+                    range_counts = range_counts + torch.stack((
+                        parts["range_supported_count"], parts["range_novel_count"]
+                    ))
+                    range_batches = range_batches + 1
+                num_batches = num_batches + 1
         if range_batches and self.logger is not None:
             supported, novel = range_counts.tolist()
             self.logger.log(
@@ -410,15 +423,14 @@ class Trainer:
                         target_quads, q_to_pair, num_pairs, num_cand, ent_answers
                     )
                     if p_mask.numel() > 0:
-                        masked_ps = pair_scores.clone()
-                        masked_ps[p_mask, o_mask] = float("-inf")
+                        masked_ps = TrueAnswerMasker.exclude(pair_scores, p_mask, o_mask)
                     else:
                         masked_ps = pair_scores
                 else:
                     masked_ps = pair_scores
 
                 col_ids = None
-                inv_ranks = torch.empty(n_q, device=pair_scores.device, dtype=torch.float64)
+                rank_chunks = []
                 for st in range(0, n_q, 2048):
                     ed = min(st + 2048, n_q)
                     ps_c = masked_ps[q_to_pair[st:ed]]
@@ -432,8 +444,8 @@ class Trainer:
                         rk_c = gt_c + ties_before + 1
                     else:
                         rk_c = gt_c + 1
-                    inv_ranks[st:ed] = 1.0 / rk_c.to(torch.float64)
-                return inv_ranks
+                    rank_chunks.append(1.0 / rk_c.to(torch.float64))
+                return torch.cat(rank_chunks)
 
         scores = (
             ent_score
@@ -480,8 +492,8 @@ class Trainer:
                     )
                     self.last_loss_components = components
                     eval_metric = components.get("eval_nll", loss).detach()
-                    total_loss.add_(eval_metric)
-                    num_batches += 1
+                    total_loss = total_loss + eval_metric
+                    num_batches = num_batches + 1
 
                     inv_ranks = self._compute_batch_filtered_reciprocal_ranks(
                         ent_score=ent_score,
@@ -489,8 +501,8 @@ class Trainer:
                         auxiliary=self._last_auxiliary,
                         ent_answers=ent_answers,
                     )
-                    total_rr.add_(inv_ranks.sum())
-                    num_queries += int(inv_ranks.numel())
+                    total_rr = total_rr + inv_ranks.sum()
+                    num_queries = num_queries + int(inv_ranks.numel())
         finally:
             self.model.train(was_training)
 

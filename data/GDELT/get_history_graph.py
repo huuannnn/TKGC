@@ -40,7 +40,7 @@ def get_data_with_t(data, tim):
 
 def comp_deg_norm(g):
     in_deg = g.in_degrees(range(g.number_of_nodes())).float()
-    in_deg[torch.nonzero(in_deg == 0).view(-1)] = 1
+    in_deg = in_deg.masked_fill(in_deg == 0, 1)
     norm = 1.0 / in_deg
     return norm
 
@@ -67,101 +67,33 @@ def get_big_graph(data, num_rels):
 
 
 def get_history_target(quadruples, s_history_event_o, o_history_event_s, actor, target=None):
-    if target is not None:
-        if target == 'label':
-            if actor == 's':
-                s_history_oid = []
-                ss = quadruples[:, 0]
-                rr = quadruples[:, 1]
-                oo = quadruples[:, 2]
-                for ix in tqdm.tqdm(range(quadruples.shape[0])):
-                    s_history_oid.append([])
-                    for con_events in s_history_event_o[ix]:
-                        cur_events = con_events[:, 1].tolist()
-                        s_history_oid[-1] += cur_events
-                s_history_label_true = np.zeros((quadruples.shape[0], 1))
+    def collect(histories, answers, labels=True, counts=True):
+        hits, rows, cols = [], [], []
+        for i in tqdm.tqdm(range(len(quadruples))):
+            events = histories[i]
+            if labels:
+                hits.append(any(answers[i] in block[:, 1] for block in events))
+            if counts:
+                for block in events:
+                    # Count each matching entity once per snapshot, including repeated edges.
+                    ids = np.unique(block[block[:, 0] == quadruples[i, 1], 1])
+                    rows.extend([i] * len(ids))
+                    cols.extend(ids.tolist())
+        label = np.asarray(hits, dtype=np.float64).reshape(-1, 1) if labels else None
+        frequency = None
+        if counts:
+            values = np.ones(len(rows), dtype=np.float64)
+            frequency = csc_matrix((values, (rows, cols)), shape=(len(quadruples), num_e))
+        return label, frequency
 
-                for ix in tqdm.tqdm(range(quadruples.shape[0])):
-                    if oo[ix] in s_history_oid[ix]:
-                        s_history_label_true[ix] = 1
-                return s_history_label_true
-            else:
-                o_history_sid = []
-                ss = quadruples[:, 0]
-                oo = quadruples[:, 2]
-                for ix in tqdm.tqdm(range(quadruples.shape[0])):
-                    o_history_sid.append([])
-                    for con_events in o_history_event_s[ix]:
-                        cur_events = con_events[:, 1].tolist()
-                        o_history_sid[-1] += cur_events
-                o_history_label_true = np.zeros((quadruples.shape[0], 1))
-                for ix in tqdm.tqdm(range(quadruples.shape[0])):
-                    if ss[ix] in o_history_sid[ix]:
-                        o_history_label_true[ix] = 1
-                return o_history_label_true
-        else:
-            if actor == 's':
-                rr = quadruples[:, 1]
-                s_history_related = np.zeros((quadruples.shape[0], num_e), dtype=np.float)
-                for ix in tqdm.tqdm(range(quadruples.shape[0])):
-                    for con_events in s_history_event_o[ix]:
-                        idxx = (con_events[:, 0] == rr[ix]).nonzero()[0]
-                        cur_events = con_events[idxx, 1].tolist()
-                        s_history_related[ix][cur_events] += 1
-                s_history_related = csc_matrix(s_history_related)
-                return s_history_related
-            else:
-                rr = quadruples[:, 1]
-                o_history_related = np.zeros((quadruples.shape[0], num_e), dtype=np.float)
-                for ix in tqdm.tqdm(range(quadruples.shape[0])):
-                    for con_events in o_history_event_s[ix]:
-                        idxx = (con_events[:, 0] == rr[ix]).nonzero()[0]
-                        cur_events = con_events[idxx, 1].tolist()
-                        o_history_related[ix][cur_events] += 1
-                o_history_related = csc_matrix(o_history_related)
-                return o_history_related
-    ##############################
-    else:
-        if actor == 's':
-            s_history_oid = []
-            ss = quadruples[:, 0]
-            rr = quadruples[:, 1]
-            oo = quadruples[:, 2]
-            s_history_related = np.zeros((quadruples.shape[0], num_e), dtype=np.float)
-            for ix in tqdm.tqdm(range(quadruples.shape[0])):
-                s_history_oid.append([])
-                for con_events in s_history_event_o[ix]:
-                    idxx = (con_events[:, 0] == rr[ix]).nonzero()[0]
-                    cur_events = con_events[idxx, 1].tolist()
-                    s_history_oid[-1] += con_events[:, 1].tolist()
-                    s_history_related[ix][cur_events] += 1
-            s_history_label_true = np.zeros((quadruples.shape[0], 1))
+    histories, answers = ((s_history_event_o, quadruples[:, 2]) if actor == 's'
+                          else (o_history_event_s, quadruples[:, 0]))
+    if target is None:
+        return collect(histories, answers)
+    if target == 'label':
+        return collect(histories, answers, counts=False)[0]
+    return collect(histories, answers, labels=False)[1]
 
-            for ix in tqdm.tqdm(range(quadruples.shape[0])):
-                if oo[ix] in s_history_oid[ix]:
-                    s_history_label_true[ix] = 1
-            s_history_related = csc_matrix(s_history_related)
-            return s_history_label_true, s_history_related
-        else:
-            o_history_sid = []
-            ss = quadruples[:, 0]
-            rr = quadruples[:, 1]
-            oo = quadruples[:, 2]
-            o_history_related = np.zeros((quadruples.shape[0], num_e), dtype=np.float)
-            for ix in tqdm.tqdm(range(quadruples.shape[0])):
-                o_history_sid.append([])
-                for con_events in o_history_event_s[ix]:
-                    idxx = (con_events[:, 0] == rr[ix]).nonzero()[0]
-                    cur_events = con_events[idxx, 1].tolist()
-                    o_history_sid[-1] += con_events[:, 1].tolist()
-                    o_history_related[ix][cur_events] += 1
-
-            o_history_label_true = np.zeros((quadruples.shape[0], 1))
-            for ix in tqdm.tqdm(range(quadruples.shape[0])):
-                if ss[ix] in o_history_sid[ix]:
-                    o_history_label_true[ix] = 1
-            o_history_related = csc_matrix(o_history_related)
-            return o_history_label_true, o_history_related
 
 train_data, train_times = load_quadruples('', 'train.txt')
 test_data, test_times = load_quadruples('', 'test.txt')

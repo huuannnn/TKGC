@@ -85,8 +85,8 @@ class TemporalKnowledgeGraph:
             quads_t = torch.tensor(rows, dtype=torch.long)
 
         if add_inverse:
-            inv_t = quads_t[:, [2, 1, 0, 3]].clone()
-            inv_t[:, 1] += num_rels
+            src, rel, dst, time = quads_t.unbind(dim=1)
+            inv_t = torch.stack((dst, rel + num_rels, src, time), dim=1)
             quads_t = torch.cat((quads_t, inv_t), dim=0)
 
         order = torch.argsort(quads_t[:, 3], stable=True)
@@ -110,10 +110,9 @@ class TemporalKnowledgeGraph:
             rel = chunk[:, 1].contiguous()
             snap = Data(edge_index=edge_index, edge_attr=rel, num_nodes=self.num_nodes)
             if edge_index.numel() > 0:
-                seen_before[edge_index[0]] = True
-                seen_before[edge_index[1]] = True
+                seen_before = seen_before.index_fill(0, edge_index.flatten(), True)
             # Cumulative entity visibility strictly through this snapshot (<= this snapshot's timestamp)
-            snap.seen_entities_through = seen_before.clone()
+            snap.seen_entities_through = seen_before
             snapshots.append(snap)
         return snapshots, snapshot_times
 

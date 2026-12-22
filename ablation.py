@@ -23,6 +23,7 @@ from evaluation import (
     HistoricalRegimeEvaluator,
     RankingEvaluator,
     as_quad_tuples,
+    with_rows,
     build_filter_answers_from_quads,
     compute_filtered_ranks,
     compute_raw_ranks,
@@ -62,16 +63,12 @@ def copy_shared_parameters(source_model: torch.nn.Module, target_model: torch.nn
     """
     src_state = source_model.state_dict()
     tgt_state = target_model.state_dict()
-    copied_tensors = 0
-    copied_numel = 0
-    with torch.no_grad():
-        for name, tgt_tensor in tgt_state.items():
-            src_tensor = src_state.get(name)
-            if src_tensor is not None and src_tensor.shape == tgt_tensor.shape:
-                tgt_tensor.copy_(src_tensor.to(device=tgt_tensor.device, dtype=tgt_tensor.dtype))
-                copied_tensors += 1
-                copied_numel += int(tgt_tensor.numel())
-    return {"copied_tensors": copied_tensors, "copied_numel": copied_numel}
+    shared = {
+        name: src_state[name] for name, tgt in tgt_state.items()
+        if name in src_state and src_state[name].shape == tgt.shape
+    }
+    target_model.load_state_dict(shared, strict=False)
+    return {"copied_tensors": len(shared), "copied_numel": sum(t.numel() for t in shared.values())}
 
 
 def measure_active_trainable_parameters(trainer: Trainer, sample_batch: Any) -> dict[str, int]:
@@ -101,7 +98,7 @@ def measure_active_trainable_parameters(trainer: Trainer, sample_batch: Any) -> 
         loss.backward()
         for p in model.parameters():
             if p.requires_grad and p.grad is not None:
-                active_trainable += int(p.numel())
+                active_trainable = active_trainable + int(p.numel())
     finally:
         trainer.optimizer.zero_grad(set_to_none=True)
         model.train(was_training)
@@ -784,14 +781,15 @@ def paired_bootstrap_test(
     n_boot = max(200, int(num_bootstrap))
 
     # 1. Query-level paired bootstrap
-    boot_q = np.empty(n_boot, dtype=np.float64)
+    boot_q_parts = []
     chunk_q = max(1, min(256, int(2_000_000 // max(n, 1))))
     pos = 0
     while pos < n_boot:
         ed = min(n_boot, pos + chunk_q)
         idx = rng.integers(0, n, size=(ed - pos, n))
-        boot_q[pos:ed] = np.mean(diff[idx], axis=1)
+        boot_q_parts.append(np.mean(diff[idx], axis=1))
         pos = ed
+    boot_q = np.concatenate(boot_q_parts)
     p_query = float((1 + np.sum(np.abs(boot_q - delta) >= abs(delta))) / float(n_boot + 1))
 
     # 2. Timestamp / snapshot block-clustered paired bootstrap (when G >= 4 blocks exist)
@@ -801,7 +799,7 @@ def paired_bootstrap_test(
         se_cluster = float(
             math.sqrt((g_clusters / max(g_clusters - 1.0, 1.0)) * float(np.sum(resid_c**2))) / float(n)
         )
-        boot_c = np.empty(n_boot, dtype=np.float64)
+        boot_c_parts = []
         chunk_c = max(1, min(512, int(2_000_000 // max(g_clusters, 1))))
         pos = 0
         while pos < n_boot:
@@ -809,8 +807,9 @@ def paired_bootstrap_test(
             c_idx = rng.integers(0, g_clusters, size=(ed - pos, g_clusters))
             num_star = np.sum(cluster_sums[c_idx], axis=1)
             den_star = np.maximum(np.sum(cluster_counts[c_idx], axis=1), 1.0)
-            boot_c[pos:ed] = num_star / den_star
+            boot_c_parts.append(num_star / den_star)
             pos = ed
+        boot_c = np.concatenate(boot_c_parts)
         ci_low, ci_high = np.quantile(boot_c, [0.025, 0.975]).tolist()
         p_cluster = float((1 + np.sum(np.abs(boot_c - delta) >= abs(delta))) / float(n_boot + 1))
         p_primary = p_cluster
@@ -920,7 +919,7 @@ class AblationMechanismCollector:
                 u_pole = tr["u_pole"].to(torch.float64)
                 etype = tr["edge_type"]
                 n_e = int(z_pre.size(0))
-                total_msg_instances += n_e
+                total_msg_instances = total_msg_instances + n_e
                 if n_e == 0:
                     return
 
@@ -930,7 +929,7 @@ class AblationMechanismCollector:
                 m_norm = m_eq.norm(dim=-1)
                 valid = (u_norm > zero_norm_eps) & (z_norm > zero_norm_eps) & (m_norm > zero_norm_eps)
                 n_v = int(valid.sum().item())
-                excluded_zero_msg += int(n_e - n_v)
+                excluded_zero_msg = excluded_zero_msg + int(n_e - n_v)
                 if n_v > 0:
                     cos_pre = ((z_pre[valid] * u_e[valid]).sum(dim=-1) / (z_norm[valid] * u_norm[valid])).clamp(
                         -1.0, 1.0
@@ -940,9 +939,9 @@ class AblationMechanismCollector:
                     )
                     lat_pre = torch.rad2deg(torch.asin(cos_pre))
                     lat_post = torch.rad2deg(torch.asin(cos_post))
-                    valid_eq_instances += n_v
-                    sum_sq_lat_pre += float(lat_pre.square().sum().item())
-                    sum_sq_lat_post += float(lat_post.square().sum().item())
+                    valid_eq_instances = valid_eq_instances + n_v
+                    sum_sq_lat_pre = sum_sq_lat_pre + float(lat_pre.square().sum().item())
+                    sum_sq_lat_post = sum_sq_lat_post + float(lat_post.square().sum().item())
                     max_eq_abs_cos_post = max(max_eq_abs_cos_post, float(cos_post.abs().max().item()))
 
                 if "msg_parallel_transported" in tr and "x_dst" in tr:
@@ -975,13 +974,13 @@ class AblationMechanismCollector:
                             xd_unit = xd_v / xdn_v.unsqueeze(-1)
                             m_eff_tan = m_pt_v - (m_pt_v * xd_unit).sum(dim=-1, keepdim=True) * xd_unit
                         rho_vec = m_eff_tan.norm(dim=-1) / mn_v
-                        sum_rho_transport += float(rho_vec.sum().item())
+                        sum_rho_transport = sum_rho_transport + float(rho_vec.sum().item())
                         min_rho_transport = min(min_rho_transport, float(rho_vec.min().item()))
 
                         near_anti = tr.get("pt_near_antipodal")
                         if near_anti is not None:
-                            pt_near_antipodal_instances += int(near_anti[v_pt].sum().item())
-                        pt_valid_instances += int(v_pt.sum().item())
+                            pt_near_antipodal_instances = pt_near_antipodal_instances + int(near_anti[v_pt].sum().item())
+                        pt_valid_instances = pt_valid_instances + int(v_pt.sum().item())
                         max_pt_dst_abs_cos = max(max_pt_dst_abs_cos, float(cos_dst.max().item()))
                         max_pt_isometry_rel_err = max(max_pt_isometry_rel_err, float(iso_err.max().item()))
 
@@ -1051,7 +1050,7 @@ class AblationMechanismCollector:
             )
 
             for batch in iterator:
-                num_seen_batches += 1
+                num_seen_batches = num_seen_batches + 1
                 (
                     history_graphs,
                     target_quads,
@@ -1063,9 +1062,9 @@ class AblationMechanismCollector:
                 ) = trainer._prepare_batch(batch)
 
                 bsz_q = int(target_quads.size(0))
-                num_seen_queries += bsz_q
+                num_seen_queries = num_seen_queries + bsz_q
                 if bsz_q == 0:
-                    num_skipped_batches += 1
+                    num_skipped_batches = num_skipped_batches + 1
                     continue
 
                 t_val = int(target_quads[0, 3].item())
@@ -1073,7 +1072,7 @@ class AblationMechanismCollector:
                     if h_times:
                         for ht in h_times:
                             if float(ht) >= float(t_val):
-                                causality_violations += 1
+                                causality_violations = causality_violations + 1
 
                 t0 = time.perf_counter()
                 _, rel_score = model(
@@ -1086,13 +1085,13 @@ class AblationMechanismCollector:
                     _return_pair_only=True,
                     _capture_qualitative=True,
                 )
-                total_forward_sec += time.perf_counter() - t0
+                total_forward_sec = total_forward_sec + (time.perf_counter() - t0)
                 aux = model.last_auxiliary
                 if aux is None or "pair_ent_score" not in aux or "comp_pair_ent_score" not in aux:
                     raise RuntimeError("Missing required native pair_ent_score / comp_pair_ent_score in auxiliary.")
 
-                num_processed_batches += 1
-                num_evaluated_queries += bsz_q
+                num_processed_batches = num_processed_batches + 1
+                num_evaluated_queries = num_evaluated_queries + bsz_q
 
                 pair_post = aux["pair_ent_score"]
                 pair_base_logits = aux["comp_pair_ent_score"]
@@ -1116,16 +1115,13 @@ class AblationMechanismCollector:
                 rel_ranks_list.append(rel_rk)
 
                 ent_rows, ent_cols, _, _ = TrueAnswerMasker.cached_snapshot_masks(target_quads)
-                post_m = ent_post.to(torch.float64).clone()
-                base_m = ent_base_logp.to(torch.float64).clone()
-                if ent_rows.numel() > 0:
-                    post_m[ent_rows, ent_cols] = -torch.inf
-                    base_m[ent_rows, ent_cols] = -torch.inf
+                post_m = TrueAnswerMasker.exclude(ent_post.double(), ent_rows, ent_cols)
+                base_m = TrueAnswerMasker.exclude(ent_base_logp.double(), ent_rows, ent_cols)
                 q_idx = torch.arange(bsz_q, device=targets.device)
                 post_nll_q = -(post_m[q_idx, targets] - torch.logsumexp(post_m, dim=-1))
                 base_nll_q = -(base_m[q_idx, targets] - torch.logsumexp(base_m, dim=-1))
-                post_nll_sum += float(post_nll_q.sum().item())
-                base_nll_sum += float(base_nll_q.sum().item())
+                post_nll_sum = post_nll_sum + float(post_nll_q.sum().item())
+                base_nll_sum = base_nll_sum + float(base_nll_q.sum().item())
 
                 comp_la = aux["comp_log_alpha"].to(torch.float64)
                 log_r0 = (
@@ -1186,8 +1182,7 @@ class AblationMechanismCollector:
                 fb = aux.get("_qual_facet_bundle")
                 num_pairs = int(pair_post.size(0))
                 pair_has_facet = np.zeros(num_pairs, dtype=bool)
-                pair_tier = np.zeros((num_pairs, 5), dtype=np.float64)
-                pair_tier[:, 0] = 1.0
+                pair_tier = np.tile(np.eye(1, 5), (num_pairs, 1))
                 pair_tail_res = np.zeros(num_pairs, dtype=bool)
 
                 q_cpu = target_quads[:, :4].detach().cpu().numpy().astype(np.int64)
@@ -1204,13 +1199,13 @@ class AblationMechanismCollector:
 
                 if fb is not None and len(fb.get("eff_list", [])) > 0:
                     act_p = fb["active_pairs"].detach().cpu().numpy()
-                    pair_has_facet[act_p] = True
+                    pair_has_facet = np.isin(np.arange(num_pairs), act_p)
                     tw = fb["tier_weights"].detach().to(torch.float64).cpu().numpy()
-                    pair_tier[act_p] = tw
+                    pair_tier = with_rows(pair_tier, act_p, tw)
 
                     if "tail_has_residual" in fb:
                         t_has = fb["tail_has_residual"].detach().cpu().numpy().astype(bool)
-                        pair_tail_res[act_p] = t_has
+                        pair_tail_res = with_rows(pair_tail_res, act_p, t_has)
                         t_kb = fb["tail_kappa_bar"].detach().to(torch.float64)
                         t_rk = fb["tail_r_kappa"].detach().to(torch.float64)
                         t_off = fb["tail_evidence_offset_over_sqrt_d"].detach().to(torch.float64)
@@ -1221,14 +1216,14 @@ class AblationMechanismCollector:
                     f_ent = fb["facet_ent_id"].detach().cpu().numpy()
                     f_val = fb["facet_valid"].detach().cpu().numpy()
                     pair_to_act = np.full(num_pairs, -1, dtype=np.int64)
-                    pair_to_act[act_p] = np.arange(act_p.size, dtype=np.int64)
+                    pair_to_act = with_rows(pair_to_act, act_p, np.arange(act_p.size, dtype=np.int64))
                     act_for_q = pair_to_act[q2p_cpu]
                     valid_q_idx = np.nonzero(act_for_q >= 0)[0]
                     if valid_q_idx.size > 0:
                         rows_a = act_for_q[valid_q_idx]
                         o_gt = q_cpu[valid_q_idx, 2][:, None]
                         matches = (f_ent[rows_a] == o_gt) & f_val[rows_a]
-                        cand_hit_q[valid_q_idx] = np.any(matches, axis=1)
+                        cand_hit_q = with_rows(cand_hit_q, valid_q_idx, np.any(matches, axis=1))
 
                     if "facet_eta" in fb and fb.get("precomputed_eta_comp") is not None:
                         eta_0_act = fb["precomputed_eta_comp"][fb["active_pairs"]].to(torch.float64)
@@ -1259,7 +1254,7 @@ class AblationMechanismCollector:
                     if getattr(comp, "uncompressed_facets", False):
                         # By definition, uncompressed mixture has D_TV(P_uncompressed, P_uncompressed) = 0
                         tail_tv_vs_uncompressed_list.append(np.zeros(1, dtype=np.float64))
-                        tail_tv_evaluated += 1
+                        tail_tv_evaluated = tail_tv_evaluated + 1
                     else:
                         # Re-decode uncompressed mixture on the exact same forward representations for tail-bearing pairs
                         prev_uncomp = bool(comp.uncompressed_facets)
@@ -1286,7 +1281,7 @@ class AblationMechanismCollector:
                             if fb is not None and len(fb.get("eff_list", [])) > 0:
                                 act_c = fb["active_pairs"].detach().cpu().numpy()
                                 t_mass = fb["trunc_tail_mass"].detach().cpu().numpy()
-                                has_tail_elig[act_c] = t_mass > 0.0
+                                has_tail_elig = with_rows(has_tail_elig, act_c, t_mass > 0.0)
                             elig_pairs = np.nonzero(has_tail_elig)[0]
                             if elig_pairs.size > 0 and fb_u is not None:
                                 take_p = elig_pairs[: max(1, tail_tv_max_queries - tail_tv_evaluated)]
@@ -1297,7 +1292,7 @@ class AblationMechanismCollector:
                                 p_full = pair_full_scores[take_p].to(torch.float64).exp()
                                 d_tv = 0.5 * (p_full - p_var).abs().sum(dim=-1)
                                 tail_tv_vs_uncompressed_list.append(d_tv.detach().cpu().numpy())
-                                tail_tv_evaluated += int(take_p.size)
+                                tail_tv_evaluated = tail_tv_evaluated + int(take_p.size)
                         finally:
                             comp.uncompressed_facets = prev_uncomp
                             comp.use_residual_tail_facet = prev_res_tail
@@ -1347,8 +1342,7 @@ class AblationMechanismCollector:
                             u_dst_r = rt["u_dst"]
                             rel_tot = ew.new_zeros(model.num_rels).index_add(0, u_rel_r, rd_w)
                             keep_top = torch.zeros(n_ur, device=ent_state.device, dtype=torch.bool)
-                            if rt["top_idx"].numel() > 0:
-                                keep_top[rt["top_idx"]] = True
+                            keep_top = keep_top.index_fill(0, rt["top_idx"], True)
 
                             pair_q = aux["_qual_pair_queries"]
                             eta_t_p = fb["precomputed_eta_tilt"].to(torch.float64)
@@ -1356,8 +1350,7 @@ class AblationMechanismCollector:
                             inv_sd = 1.0 / math.sqrt(float(ent_d.size(-1)))
                             p_rels = pair_q[:, 1]
                             uniq_r = torch.unique(p_rels)
-                            tv_emp_p = np.full(num_pairs, np.nan, dtype=np.float64)
-                            tv_bnd_p = np.full(num_pairs, np.nan, dtype=np.float64)
+                            tv_rows, tv_values = [], []
                             for r_id_t in uniq_r:
                                 r_id = int(r_id_t.item())
                                 z_r = float(rel_tot[r_id].item())
@@ -1377,11 +1370,13 @@ class AblationMechanismCollector:
                                 max_ent_rad = float((ent_d[u_dst_r[mask_u]].norm(dim=-1) * inv_sd).max().item())
                                 exp_span = (2.0 * max_ent_rad * beta_sub).clamp(max=80.0).exp()
                                 bnd = (eps_r * exp_span) / ((1.0 - eps_r) + eps_r * exp_span).clamp_min(1e-300)
-                                tv_emp_p[p_rows.cpu().numpy()] = disc_post.detach().cpu().numpy()
-                                tv_bnd_p[p_rows.cpu().numpy()] = bnd.detach().cpu().numpy()
+                                tv_rows.append(p_rows)
+                                tv_values.append(torch.stack((disc_post, bnd), dim=1))
 
-                            q_emp = tv_emp_p[q2p_cpu]
-                            q_bnd = tv_bnd_p[q2p_cpu]
+                            tv_table = ent_d.new_full((num_pairs, 2), torch.nan)
+                            if tv_rows:
+                                tv_table = tv_table.index_copy(0, torch.cat(tv_rows), torch.cat(tv_values))
+                            q_emp, q_bnd = tv_table.detach().cpu().numpy()[q2p_cpu].T
                             valid_tv = np.isfinite(q_emp) & np.isfinite(q_bnd)
                             if np.any(valid_tv):
                                 tilted_tv_emp_list.append(q_emp[valid_tv])
@@ -2456,14 +2451,8 @@ def plot_ablation_summary(
         y_pos = np.arange(n_rows, dtype=np.float64)
         short_labels: list[str] = []
         bar_colors: list[str] = []
-        delta_all = np.zeros(n_rows, dtype=np.float64)
-        err_low_all = np.zeros(n_rows, dtype=np.float64)
-        err_high_all = np.zeros(n_rows, dtype=np.float64)
-        delta_ind = np.zeros(n_rows, dtype=np.float64)
-        post_mrrs = np.zeros(n_rows, dtype=np.float64)
-        base_mrrs = np.zeros(n_rows, dtype=np.float64)
-
-        for idx, vid in enumerate(all_ids):
+        plot_rows = []
+        for vid in all_ids:
             res = suite_report["variants"][vid]
             sp = res["spec"]
             me = res["mechanistic_evidence"]
@@ -2495,15 +2484,18 @@ def plot_ablation_summary(
             d_m = 0.0 if sp["is_reference"] else float(p_micro["delta"])
             ci_l = d_m if sp["is_reference"] else float(p_micro["ci95_low"])
             ci_h = d_m if sp["is_reference"] else float(p_micro["ci95_high"])
-            delta_all[idx] = d_m if np.isfinite(d_m) else 0.0
-            err_low_all[idx] = max(0.0, delta_all[idx] - ci_l) if np.isfinite(ci_l) else 0.0
-            err_high_all[idx] = max(0.0, ci_h - delta_all[idx]) if np.isfinite(ci_h) else 0.0
-
+            delta = d_m if np.isfinite(d_m) else 0.0
             d_i = 0.0 if sp["is_reference"] else float(p_ind["delta"])
-            delta_ind[idx] = d_i if np.isfinite(d_i) else np.nan
-            post_mrrs[idx] = float(me["post_mrr"]) if np.isfinite(me["post_mrr"]) else 0.0
-            base_mrrs[idx] = float(me["base_mrr"]) if np.isfinite(me["base_mrr"]) else 0.0
+            plot_rows.append((
+                delta,
+                max(0.0, delta - ci_l) if np.isfinite(ci_l) else 0.0,
+                max(0.0, ci_h - delta) if np.isfinite(ci_h) else 0.0,
+                d_i if np.isfinite(d_i) else np.nan,
+                float(me["post_mrr"]) if np.isfinite(me["post_mrr"]) else 0.0,
+                float(me["base_mrr"]) if np.isfinite(me["base_mrr"]) else 0.0,
+            ))
 
+        delta_all, err_low_all, err_high_all, delta_ind, post_mrrs, base_mrrs = np.asarray(plot_rows).reshape(-1, 6).T
         ax_delta.axvline(0.0, color=fg, linewidth=0.9, linestyle="--", alpha=0.75, zorder=2)
         ax_delta.barh(
             y_pos - 0.14,

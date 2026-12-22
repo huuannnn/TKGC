@@ -132,8 +132,7 @@ class RangeScores:
         self.starts = counts.cumsum(0) - counts
         self.order = self.relations.argsort()
         widths = counts[self.relations[self.order]]
-        self.offsets = torch.empty_like(widths)
-        self.offsets[self.order] = widths.cumsum(0) - widths
+        self.offsets = torch.empty_like(widths).scatter(0, self.order, widths.cumsum(0) - widths)
         sizes = torch.stack((torch.bincount(self.relations, minlength=n_rel), counts), dim=1)
         # One host transfer for all block shapes. No per-query loops or padded vocabulary.
         self.shapes = []
@@ -152,8 +151,8 @@ class RangeScores:
                 else:
                     logits = (query[rows] @ keys[cols].T) / math.sqrt(query.size(-1))
                 blocks.append(logits.masked_fill(~supported[cols], -torch.inf).flatten())
-            q_start += nq
-            rd_start += width
+            q_start = q_start + nq
+            rd_start = rd_start + width
         scores = torch.cat(blocks) if blocks else mass.new_empty(0)
         rows = torch.cat((torch.arange(len(pairs), device=pairs.device), local["row_s"]))
         objects = torch.cat((pairs[:, 0], local["dst_s"]))
@@ -174,13 +173,14 @@ class RangeScores:
         for nq, width, rd_start in self.shapes:
             end = start + nq * width
             yield self.order[q_start:q_start + nq], rd_start, values[start:end].view(nq, width)
-            q_start += nq
+            q_start = q_start + nq
             start = end
 
     def select(self, cap, mass_eps):
         """Rank first, then retain the existing mass prefix subject to the Range budget."""
         tail = self.logits.new_full(self.relations.shape, torch.nan)
         selected = []
+        tail_rows, tail_values = [], []
         for rows, first, block in self.blocks(self.logits):
             if not block.size(1):
                 continue
@@ -191,12 +191,15 @@ class RangeScores:
                 shift = best[:, :1].masked_fill(~available[:, None], 0)
                 full = (block - shift).exp()
                 total = full.sum(1, keepdim=True)
-                previous = torch.zeros_like(best)
-                previous[:, 1:] = full.gather(1, pos[:, :-1]).cumsum(1)
+                ranked = full.gather(1, pos)
+                previous = torch.cat((torch.zeros_like(best[:, :1]), ranked[:, :-1].cumsum(1)), dim=1)
                 keep = valid & (previous < (1.0 - mass_eps) * total)
                 # Sum the actual omitted mass to avoid 1 - p cancellation.
-                full.scatter_(1, pos, full.gather(1, pos).masked_fill(keep, 0))
-                tail[rows] = full.sum(1) / total[:, 0].masked_fill(~available, torch.nan)
+                omitted = full.scatter(1, pos, ranked.masked_fill(keep, 0))
+                fraction = omitted.sum(1) / total[:, 0].masked_fill(~available, torch.nan)
+                tail_rows.append(rows)
+                tail_values.append(fraction)
+                del full, omitted
             # One normalization over retained scores, with gradients through both towers.
             kept = (block.gather(1, pos) - shift).masked_fill(~keep, -torch.inf).exp()
             weights = kept / kept.sum(1, keepdim=True).masked_fill(~available[:, None], 1)
@@ -204,6 +207,7 @@ class RangeScores:
         if not selected:
             empty = self.order[:0]
             return empty, empty, self.logits[:0], tail
+        tail = tail.index_copy(0, torch.cat(tail_rows), torch.cat(tail_values))
         row, idx, weight, keep = (torch.cat([x.flatten() for x in parts]) for parts in zip(*selected))
         return row[keep], idx[keep], weight[keep], tail
 
@@ -253,11 +257,11 @@ class WindowDiffusionIndex:
             if k == "events":
                 continue
             if torch.is_tensor(v):
-                total += v.numel() * v.element_size()
+                total = total + v.numel() * v.element_size()
             elif isinstance(v, (tuple, list)):
-                total += sum(x.numel() * x.element_size() for x in v if torch.is_tensor(x))
+                total = total + sum(x.numel() * x.element_size() for x in v if torch.is_tensor(x))
             elif isinstance(v, dict):
-                total += sum(x.numel() * x.element_size() for x in v.values() if torch.is_tensor(x))
+                total = total + sum(x.numel() * x.element_size() for x in v.values() if torch.is_tensor(x))
         return total
 
     @staticmethod
@@ -490,7 +494,7 @@ class WindowDiffusionIndex:
                     topo,
                     t_bytes,
                 )
-                self._win_cache_bytes += t_bytes
+                self._win_cache_bytes = self._win_cache_bytes + t_bytes
 
         # 3. Evaluate exact Relation-Temporal Target Measure M_r(o | t) = sum K_r(tau | t)
         #    and perform principled (1 - mass_eps) probability-mass truncation!
@@ -653,11 +657,11 @@ class WindowDiffusionIndex:
             rel_idx_pad = torch.zeros(num_rels, b_max, device=device, dtype=torch.long)
             rel_prob_pad = ent_norm.new_zeros(num_rels, b_max)
             rel_logp_pad = ent_norm.new_full((num_rels, b_max), -torch.inf)
-            rel_dst_pad[top_rel, rk_top] = role_topo["top_dst"]
-            rel_idx_pad[top_rel, rk_top] = role_topo["top_idx"]
+            rel_dst_pad = rel_dst_pad.index_put((top_rel, rk_top), role_topo["top_dst"])
+            rel_idx_pad = rel_idx_pad.index_put((top_rel, rk_top), role_topo["top_idx"])
             top_prob_dt = _as_dtype(role_topo["top_prob"], dtype)
-            rel_prob_pad[top_rel, rk_top] = top_prob_dt
-            rel_logp_pad[top_rel, rk_top] = top_prob_dt.clamp_min(eps_f).log()
+            rel_prob_pad = rel_prob_pad.index_put((top_rel, rk_top), top_prob_dt)
+            rel_logp_pad = rel_logp_pad.index_put((top_rel, rk_top), top_prob_dt.clamp_min(eps_f).log())
             pad_tables = (rel_dst_pad, rel_idx_pad, rel_prob_pad, rel_logp_pad)
             role_topo["_pad_tables"] = pad_tables
         else:
@@ -688,9 +692,9 @@ class WindowDiffusionIndex:
         ord_weights = _as_dtype(req_weights[ord_q], dtype)
 
         q_tiled = ent_norm.new_zeros(total_tiles, q_tile, d)
-        q_tiled[flat_tile_id, slot_in_tile] = _as_dtype(query_eta[ord_pairs], dtype)
+        q_tiled = q_tiled.index_put((flat_tile_id, slot_in_tile), _as_dtype(query_eta[ord_pairs], dtype))
         req_idx_tiled = torch.full((total_tiles, q_tile), -1, device=device, dtype=torch.long)
-        req_idx_tiled[flat_tile_id, slot_in_tile] = torch.arange(n_req, device=device)
+        req_idx_tiled = req_idx_tiled.index_put((flat_tile_id, slot_in_tile), torch.arange(n_req, device=device))
 
         out_pr, out_dst, out_idx, out_mass, out_prior = [], [], [], [], []
         if b_max <= 64:
@@ -871,13 +875,8 @@ class WindowDiffusionIndex:
                     if row_c.numel() > 0:
                         mass_c = torch.sqrt(k_mat[rq_c, te_c] * k_mat[re_c, te_c]) * t_mat[rq_c, re_c]
 
-        has_same = torch.zeros(num_pairs, device=device, dtype=torch.bool)
-        has_local = torch.zeros(num_pairs, device=device, dtype=torch.bool)
-        if row_s.numel() > 0:
-            has_same[row_s] = True
-            has_local[row_s] = True
-        if row_c.numel() > 0:
-            has_local[row_c] = True
+        has_same = torch.zeros(num_pairs, device=device, dtype=torch.bool).index_fill(0, row_s, True)
+        has_local = has_same.index_fill(0, row_c, True)
 
         # Per-channel (1 - mass_eps) truncation on Cross-Relation candidate facets (`row_c -> row_cf`)
         cross_tail_mass = empty_f.new_zeros(num_pairs)
@@ -912,7 +911,7 @@ class WindowDiffusionIndex:
                     torch.arange(n_poc, device=device),
                 )
                 keep_mask_c = torch.zeros(n_poc, device=device, dtype=torch.bool)
-                keep_mask_c[keep_grp_c] = True
+                keep_mask_c = keep_mask_c.index_fill(0, keep_grp_c, True)
                 ev_keep_c = keep_mask_c[po_inv_c]
                 row_cf, dst_cf, te_cf, rq_cf, re_cf, lag_cf, mass_cf = (
                     row_c[ev_keep_c],
@@ -1107,7 +1106,7 @@ class WindowDiffusionIndex:
                                             n_pop = po_p_key.numel()
                                             pop_mass = c_w.new_zeros(n_pop).index_add(0, po_p_inv, c_w)
                                             pop_rd = torch.empty(n_pop, device=device, dtype=torch.long)
-                                            pop_rd[po_p_inv] = c_rd
+                                            pop_rd = pop_rd.scatter(0, po_p_inv, c_rd)
                                             pop_pair = po_p_key // num_entities
                                             pop_obj = po_p_key % num_entities
 
@@ -1145,7 +1144,7 @@ class WindowDiffusionIndex:
                                             else:
                                                 pop_final_mass = pop_prior_mass
 
-                                            has_peer_cands[pop_pair] = True
+                                            has_peer_cands = has_peer_cands.index_fill(0, pop_pair, True)
                                             pr_b_parts.append(pop_pair)
                                             cand_o_parts.append(pop_obj)
                                             cand_idx_parts.append(pop_rd)
@@ -1158,18 +1157,18 @@ class WindowDiffusionIndex:
                     if local_pairs.numel() > 0:
                         n_loc = local_pairs.numel()
                         pair_to_loc = torch.full((num_pairs,), -1, device=device, dtype=torch.long)
-                        pair_to_loc[local_pairs] = torch.arange(n_loc, device=device)
+                        pair_to_loc = pair_to_loc.index_copy(0, local_pairs, torch.arange(n_loc, device=device))
 
                         foot_mat = k_mat.new_zeros(n_loc, num_rels)
                         if row_s.numel() > 0:
                             loc_s = pair_to_loc[row_s]
                             ms_fb = loc_s >= 0
-                            foot_mat.index_put_((loc_s[ms_fb], rq_s[ms_fb]), mass_s[ms_fb], accumulate=True)
+                            foot_mat = foot_mat.index_put((loc_s[ms_fb], rq_s[ms_fb]), mass_s[ms_fb], accumulate=True)
                         if row_c.numel() > 0:
                             loc_c = pair_to_loc[row_c]
                             mc_fb = loc_c >= 0
                             rc_fb = re_c[mc_fb]
-                            foot_mat.index_put_(
+                            foot_mat = foot_mat.index_put(
                                 (loc_c[mc_fb], rc_fb), k_mat[rc_fb, te_c[mc_fb]], accumulate=True
                             )
                         foot_sum = foot_mat.sum(dim=-1)

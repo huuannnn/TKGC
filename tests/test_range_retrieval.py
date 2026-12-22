@@ -1,4 +1,5 @@
 """Run from TKGC with python3 -m unittest discover -s tests."""
+import ast
 import json
 import math
 from pathlib import Path
@@ -11,7 +12,7 @@ import torch
 
 from dataset import TKGDataset
 from history_ops import RangeScores
-from losses import TKGLossComposer
+from losses import TKGLossComposer, TrueAnswerMasker
 from trainer import Trainer
 
 
@@ -51,6 +52,137 @@ def p3_reference(comp, rel, dyn, subject):
         theta = v.norm() / math.sqrt(comp.dim)
         result.append(theta.cos() * p + (theta.sin() / theta) * v)
     return torch.stack(result)
+
+
+class FunctionalModelTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.ns = notebook_model()
+
+    def test_model_operations_are_out_of_place(self):
+        root = Path(__file__).resolve().parents[1]
+        cells = json.loads((root / 'main.ipynb').read_text())['cells']
+        sources = {f'cell {i}': ''.join(c['source']) for i, c in enumerate(cells) if c['cell_type'] == 'code'}
+        for name in ('history_ops.py', 'losses.py', 'trainer.py', 'evaluation.py', 'diagnose_retrieval.py',
+                     'dataset.py', 'TKG/tkg.py', 'analysis.py', 'ablation.py'):
+            sources[name] = (root / name).read_text()
+        for name, source in sources.items():
+            for node in ast.walk(ast.parse(source)):
+                if name.startswith('cell ') and isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store):
+                    # Only named dictionary entries and model caches are assigned directly.
+                    key = node.slice
+                    named = isinstance(key, ast.Constant) and isinstance(key.value, str)
+                    cache = isinstance(node.value, ast.Attribute) and node.value.attr.endswith('_cache')
+                    self.assertTrue(named or cache, f'{name}:{node.lineno} indexed write')
+                if isinstance(node, ast.AugAssign):
+                    self.fail(f'{name}:{node.lineno} augmented assignment')
+                if not isinstance(node, ast.Call):
+                    continue
+                where = f'{name}:{node.lineno}'
+                if isinstance(node.func, ast.Attribute):
+                    method = node.func.attr
+                    self.assertNotEqual(method, 'linear', where)
+                    self.assertFalse(method.endswith('_') and not method.endswith('__'), where)
+                self.assertFalse(any(k.arg in ('out', 'inplace') for k in node.keywords), where)
+
+    def test_shared_kernel_parameter_and_gradient(self):
+        with torch.random.fork_rng():
+            torch.manual_seed(7)
+            comp = self.ns['InductiveRepresentationComposer'](num_rels=2, dim=8).double()
+            layer = comp.kernel_potential[0]
+            self.assertIsInstance(layer, torch.nn.Linear)
+            self.assertIsInstance(layer.weight, torch.nn.Parameter)
+            self.assertEqual(set(dict(layer.named_parameters())), {'weight', 'bias'})
+            self.assertEqual(layer.weight.shape, (8, 56))
+            q = torch.randn(5, 32, dtype=torch.double, requires_grad=True)
+            k = torch.randn(5, 24, dtype=torch.double, requires_grad=True)
+            full = layer(torch.cat((q, k), dim=1))
+            split = layer.query(q) + layer.key(k)
+            e, a, m = k.chunk(3, dim=1)
+            torch.testing.assert_close(layer.key(k), layer.entity(e) + layer.time(a) + layer.subject(m))
+            torch.testing.assert_close(split, full)
+            inputs = (q, k, layer.weight, layer.bias)
+            for actual, expected in zip(torch.autograd.grad(split.square().sum(), inputs),
+                                        torch.autograd.grad(full.square().sum(), inputs), strict=True):
+                torch.testing.assert_close(actual, expected)
+
+    def test_rgcn_registered_weights_and_reset(self):
+        with torch.random.fork_rng():
+            torch.manual_seed(7)
+            conv = self.ns['RGCNConv'](4, 6, 3, num_bases=2, relation_dim=5, bias=True).double()
+            params = dict(conv.named_parameters())
+            conv.reset_parameters()
+            for name in ('subspace_basis', 'rel_normal_weight', 'root', 'bias'):
+                self.assertIs(params[name], getattr(conv, name))
+                self.assertIsInstance(params[name], torch.nn.Parameter)
+            for basis in (*conv.subspace_basis, conv.root, conv.rel_normal_weight.T):
+                torch.testing.assert_close(basis @ basis.T, torch.eye(len(basis), dtype=torch.double))
+
+    def test_gradient_clipping_does_not_modify_original_gradient(self):
+        model = torch.nn.Linear(2, 1)
+        model.weight.grad = torch.tensor([[3., 4.]])
+        initial = model.weight.grad
+        trainer = SimpleNamespace(model=model, grad_norm=2.)
+        Trainer._clip_gradients(trainer)
+        self.assertIsNot(model.weight.grad, initial)
+        torch.testing.assert_close(initial, torch.tensor([[3., 4.]]))
+        torch.testing.assert_close(model.weight.grad, initial * (2. / (5. + 1.e-6)))
+        self.assertIsNone(model.bias.grad)
+
+    def test_chunked_partitions_dense_sparse_and_zero_gradients(self):
+        kernel = self.ns['_ChunkedFlatLogSumExp']
+        with torch.random.fork_rng():
+            torch.manual_seed(3)
+            eta = torch.randn(7, 4, dtype=torch.double, requires_grad=True)
+            cand = torch.randn(9, 4, dtype=torch.double, requires_grad=True)
+            for upstream in (torch.randn(7, dtype=torch.double), eta.new_tensor([0, 2, 0, -1, 0, 0, 3]),
+                             eta.new_zeros(7)):
+                versions = (eta._version, cand._version, upstream._version)
+                actual = kernel.apply(eta, cand, 0.5, 2)
+                expected = torch.logsumexp(eta @ cand.T * 0.5, dim=1)
+                torch.testing.assert_close(actual, expected)
+                for a, b in zip(torch.autograd.grad(actual, (eta, cand), upstream),
+                                torch.autograd.grad(expected, (eta, cand), upstream), strict=True):
+                    torch.testing.assert_close(a, b)
+                self.assertEqual(versions, (eta._version, cand._version, upstream._version))
+
+    def test_duplicate_masks_leave_input_and_gradients_intact(self):
+        scores = torch.arange(6., requires_grad=True).view(3, 2).T
+        version = scores._version
+        masked = TrueAnswerMasker.exclude(scores, torch.tensor([0, 0, 1]), torch.tensor([1, 1, 2]))
+        self.assertEqual(scores._version, version)
+        torch.testing.assert_close(masked, torch.tensor([[0., -torch.inf, 4.], [1., 3., -torch.inf]]))
+        grad, = torch.autograd.grad(masked[torch.isfinite(masked)].sum(), scores)
+        torch.testing.assert_close(grad, torch.tensor([[1., 0., 1.], [1., 1., 0.]]))
+
+    @torch.no_grad()
+    def test_packed_facets_match_padding_with_and_without_residuals(self):
+        with torch.random.fork_rng():
+            torch.manual_seed(2)
+            ent = self.ns['spherical_project'](torch.randn(12, 8))
+            rel = self.ns['spherical_project'](torch.randn(2, 8))
+            snap = SimpleNamespace(edge_index=torch.tensor([[0] * 8 + [1], list(range(2, 10)) + [10]]),
+                                   edge_attr=torch.zeros(9, dtype=torch.long))
+            pairs = torch.tensor([[0, 0], [1, 0]])
+            for stratified, residual in ((True, True), (False, True), (False, False)):
+                comp = self.ns['InductiveRepresentationComposer'](
+                    num_rels=2, dim=8, max_facets=5, kernel_mass_eps=0.,
+                    use_peer_bridge=False, use_range_basis=False, use_cross_channel=False,
+                    use_channel_stratified_truncation=stratified, use_residual_tail_facet=residual,
+                ).eval()
+                _, _, bundle, _ = comp(ent, rel, rel, torch.zeros(2, 1), [snap], [snap], pairs)
+                valid = bundle['facet_valid']
+                rows = bundle['active_pairs'][:, None].expand_as(valid)
+                self.assertTrue(bundle['trunc_tail_mass'].gt(0).any())
+                self.assertEqual(bool(bundle['tail_has_residual'].any()), residual)
+                torch.testing.assert_close(rows[valid], bundle['flat_facet_pair'])
+                for key in ('facet_eta', 'facet_log_alpha'):
+                    torch.testing.assert_close(bundle[key][valid], bundle['flat_' + key])
+                ids = bundle['facet_ent_id']
+                explicit = valid & (ids >= 0)
+                torch.testing.assert_close(bundle['facet_dir'][explicit], ent[ids[explicit]])
+                total = bundle['comp_log_alpha'].exp() + bundle['facet_log_alpha'].exp().sum(dim=1)
+                torch.testing.assert_close(total, torch.ones_like(total))
 
 
 class RangeTests(unittest.TestCase):
@@ -153,7 +285,7 @@ class RangeTests(unittest.TestCase):
                         avail_rel_mask=torch.tensor([True, True]), n_u=3,
                         rd_inv=torch.tensor([0, 2, 0, 0, 1]))
             empty = torch.empty(0, dtype=torch.long)
-            ent = (torch.eye(8) * math.sqrt(8)).requires_grad_()
+            ent = torch.nn.Parameter(torch.eye(8) * math.sqrt(8))
             rel = ns['spherical_project'](torch.randn(2, 8))
             weights = torch.tensor([0.25, 1., 0.75, 0.75, 0.75], requires_grad=True)
             scores = comp._range_scores(
@@ -341,7 +473,8 @@ class RangeTests(unittest.TestCase):
                 num_rels=2, dim=8, use_peer_bridge=False, use_range_basis=False,
                 use_cross_channel=False, uncompressed_facets=True,
             ).eval()
-            comp.kernel_potential[-1].weight.zero_()
+            layer = comp.kernel_potential[-1]
+            layer.weight = torch.nn.Parameter(torch.zeros_like(layer.weight))
             history = [SimpleNamespace(edge_index=torch.tensor([[0], [dst]]),
                                        edge_attr=torch.tensor([0])) for dst in (1, 2)]
             ent = ns['spherical_project'](torch.randn(3, 8))
@@ -416,7 +549,7 @@ class RangeTests(unittest.TestCase):
             torch.manual_seed(17)
             comp = ns['InductiveRepresentationComposer'](num_rels=2, dim=8).double().eval()
             ent = torch.eye(8, dtype=torch.double) * math.sqrt(8)
-            ent[4] = -ent[3]
+            ent = torch.cat((ent[:4], -ent[3:4], ent[5:]))
             # Changing history, cancelling directions, dormant history, no history.
             local = dict(row_s=torch.tensor([0, 0, 1, 1, 2]), dst_s=torch.tensor([1, 2, 3, 4, 5]),
                          rq_s=torch.zeros(5, dtype=torch.long), te_s=torch.tensor([0, 1, 1, 1, 0]),
@@ -458,9 +591,9 @@ class RangeTests(unittest.TestCase):
             torch.manual_seed(17)
             comp = ns['InductiveRepresentationComposer'](2, 8).double().eval()
             ent = torch.eye(8, dtype=torch.double) * math.sqrt(8)
-            rel = ent[[0, 0, 0]].requires_grad_()
-            dyn = ent[[1, 1, 1]].requires_grad_()
-            subject = ent[[2, 3, 2]].requires_grad_()
+            rel = torch.nn.Parameter(ent[[0, 0, 0]])
+            dyn = torch.nn.Parameter(ent[[1, 1, 1]])
+            subject = torch.nn.Parameter(ent[[2, 3, 2]])
             out = comp._range_transition(rel, dyn, subject, None)
             torch.testing.assert_close(out, p3_reference(comp, rel, dyn, subject))
             torch.testing.assert_close(out[0], out[2])
@@ -484,7 +617,7 @@ class RangeTests(unittest.TestCase):
             ent = torch.eye(8, dtype=torch.double) * math.sqrt(8)
             rel, dyn, sub = ent[[0, 0]], ent[[1, 1]], ent[[2, 2]]
             # Independent context leaves isolate the P3 path from P2's own W_e, W_a.
-            z = ent[[4, 5]].requires_grad_()
+            z = torch.nn.Parameter(ent[[4, 5]])
             geo = dict(valid=torch.tensor([True, False]), pole=ent[[3, 6]], transition_context=z)
             out = comp._range_transition(rel, dyn, sub, geo)
             weight = comp.kernel_potential[0].weight
@@ -502,7 +635,7 @@ class RangeTests(unittest.TestCase):
         with torch.random.fork_rng():
             torch.manual_seed(17)
             comp = ns['InductiveRepresentationComposer'](2, 8).double().eval()
-            ent = (torch.eye(8, dtype=torch.double) * math.sqrt(8)).requires_grad_()
+            ent = torch.nn.Parameter(torch.eye(8, dtype=torch.double) * math.sqrt(8))
             # Identical entity and lag marginals. Only the pairing of entity and lag differs.
             local = dict(row_s=torch.tensor([0, 0, 1, 1]), dst_s=torch.tensor([1, 2, 2, 1]),
                          rq_s=torch.zeros(4, dtype=torch.long), te_s=torch.tensor([0, 1, 0, 1]),
@@ -595,8 +728,8 @@ class RangeTests(unittest.TestCase):
                 self.assertTrue(grad.isfinite().all() and grad[0].norm() > 0)
                 torch.testing.assert_close(grad[1], torch.zeros_like(grad[1]))
             with torch.no_grad():
-                comp.kernel_potential[0].weight.zero_()
-                comp.kernel_potential[0].bias.zero_()
+                layer = comp.kernel_potential[0]
+                layer.load_state_dict({k: torch.zeros_like(v) for k, v in layer.state_dict().items()})
             zero = predict(rel, rel, ent[:2], {k: v.detach() for k, v in geo.items()})
             torch.testing.assert_close(zero[0], geo['pole'][0])
             torch.testing.assert_close(zero[1], rel[1])
@@ -620,8 +753,8 @@ class RangeTests(unittest.TestCase):
             # from posterior NLL through retained Range probabilities to both towers.
             with torch.no_grad():
                 for head in (comp.scale_gate, comp.conc_head):
-                    head[-1].weight.zero_()
-                    head[-1].bias.zero_()
+                    layer = head[-1]
+                    layer.load_state_dict({k: torch.zeros_like(v) for k, v in layer.state_dict().items()})
             snap = SimpleNamespace(edge_index=torch.tensor([[4, 4, 4, 4], [1, 1, 2, 3]]),
                                    edge_attr=torch.zeros(4, dtype=torch.long))
             ent = ns['spherical_project'](torch.randn(6, 8))
@@ -715,8 +848,8 @@ class RangeTests(unittest.TestCase):
             self.assertGreater(gate[2].item(), 0)
             self.assertGreater(gate[4].item(), 0)
             expected = ent.new_zeros(4)
-            expected[match['dst_r']] = gate[4] * match['mass_r']
-            expected[1] += gate[2]
+            expected = expected.index_copy(0, match['dst_r'], gate[4] * match['mass_r'])
+            expected = expected.index_add(0, torch.tensor([1]), gate[2:3])
             ids = bundle['facet_ent_id'][0]
             self.assertEqual(sorted(ids.tolist()), [1, 2])
             torch.testing.assert_close(bundle['facet_log_alpha'][0].exp(), expected[ids])
@@ -810,8 +943,8 @@ class RangeTests(unittest.TestCase):
                     trainer._forward_batch(batch, return_pair_only=True)
                     original = trainer._last_auxiliary
                     self.assertNotIn('range_scores', original)
-                    changed = batch[2][0].clone()
-                    changed[:, 2] = (changed[:, 2] + 1) % ds.num_nodes
+                    src, rel_id, obj, time = batch[2][0].unbind(dim=1)
+                    changed = torch.stack((src, rel_id, (obj + 1) % ds.num_nodes, time), dim=1)
                     replacement = (*batch[:2], [changed], *batch[3:])
                     trainer._forward_batch(replacement, return_pair_only=True)
                     new = trainer._last_auxiliary

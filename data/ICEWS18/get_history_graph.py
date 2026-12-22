@@ -36,7 +36,7 @@ def get_data_with_t(data, tim):
 
 def comp_deg_norm(g):
     in_deg = g.in_degrees(range(g.number_of_nodes())).float()
-    in_deg[torch.nonzero(in_deg == 0).view(-1)] = 1
+    in_deg = in_deg.masked_fill(in_deg == 0, 1)
     norm = 1.0 / in_deg
     return norm
 
@@ -63,29 +63,24 @@ def get_big_graph(data, num_rels):
 
 
 def get_history_target(quadruples, s_history_event_o, o_history_event_s):
-    s_history_oid, o_history_sid = [], []
-    ss, rr, oo = quadruples[:, 0], quadruples[:, 1], quadruples[:, 2]
-    s_history_related = np.zeros((quadruples.shape[0], num_e), dtype=np.float64)
-    o_history_related = np.zeros((quadruples.shape[0], num_e), dtype=np.float64)
-    for ix in tqdm.tqdm(range(quadruples.shape[0])):
-        s_history_oid.append([])
-        o_history_sid.append([])
-        for con_events in s_history_event_o[ix]:
-            cur_events = con_events[(con_events[:, 0] == rr[ix]).nonzero()[0], 1].tolist()
-            s_history_oid[-1] += con_events[:, 1].tolist()
-            s_history_related[ix][cur_events] += 1
-        for con_events in o_history_event_s[ix]:
-            cur_events = con_events[(con_events[:, 0] == rr[ix]).nonzero()[0], 1].tolist()
-            o_history_sid[-1] += con_events[:, 1].tolist()
-            o_history_related[ix][cur_events] += 1
-    s_history_label_true = np.zeros((quadruples.shape[0], 1))
-    o_history_label_true = np.zeros((quadruples.shape[0], 1))
-    for ix in tqdm.tqdm(range(quadruples.shape[0])):
-        if oo[ix] in s_history_oid[ix]:
-            s_history_label_true[ix] = 1
-        if ss[ix] in o_history_sid[ix]:
-            o_history_label_true[ix] = 1
-    return s_history_label_true, o_history_label_true, csc_matrix(s_history_related), csc_matrix(o_history_related)
+    def collect(histories, answers):
+        hits, rows, cols = [], [], []
+        for i in tqdm.tqdm(range(len(quadruples))):
+            events = histories[i]
+            hits.append(any(answers[i] in block[:, 1] for block in events))
+            for block in events:
+                # Count each matching entity once per snapshot, including repeated edges.
+                ids = np.unique(block[block[:, 0] == quadruples[i, 1], 1])
+                rows.extend([i] * len(ids))
+                cols.extend(ids.tolist())
+        label = np.asarray(hits, dtype=np.float64).reshape(-1, 1)
+        values = np.ones(len(rows), dtype=np.float64)
+        frequency = csc_matrix((values, (rows, cols)), shape=(len(quadruples), num_e))
+        return label, frequency
+
+    s_label, s_related = collect(s_history_event_o, quadruples[:, 2])
+    o_label, o_related = collect(o_history_event_s, quadruples[:, 0])
+    return s_label, o_label, s_related, o_related
 
 
 graph_dict_train = {}

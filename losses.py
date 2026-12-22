@@ -119,23 +119,25 @@ class TrueAnswerMasker:
         other_true = candidates != answers[rows]
         return rows[other_true], candidates[other_true]
 
+    @staticmethod
+    def exclude(scores: torch.Tensor, rows: torch.Tensor, cols: torch.Tensor) -> torch.Tensor:
+        """Mask answer coordinates without changing scores, including duplicate labels."""
+        flat = rows * scores.size(1) + cols
+        return scores.flatten().index_fill(0, flat, -torch.inf).view_as(scores)
+
     @classmethod
-    def mask_entities(cls, scores: torch.Tensor, quads: torch.Tensor, inplace: bool = False) -> torch.Tensor:
-        out = scores if inplace else scores.clone()
+    def mask_entities(cls, scores: torch.Tensor, quads: torch.Tensor) -> torch.Tensor:
         rows, candidates = cls.grouped_true_mask_indices(
             quads, query_columns=(0, 1, 3), answer_column=2
         )
-        out[rows, candidates] = -torch.inf
-        return out
+        return cls.exclude(scores, rows, candidates)
 
     @classmethod
-    def mask_relations(cls, scores: torch.Tensor, quads: torch.Tensor, inplace: bool = False) -> torch.Tensor:
-        out = scores if inplace else scores.clone()
+    def mask_relations(cls, scores: torch.Tensor, quads: torch.Tensor) -> torch.Tensor:
         rows, candidates = cls.grouped_true_mask_indices(
             quads, query_columns=(0, 2, 3), answer_column=1
         )
-        out[rows, candidates] = -torch.inf
-        return out
+        return cls.exclude(scores, rows, candidates)
 
 
 class TKGLossComposer(nn.Module):
@@ -232,17 +234,17 @@ class TKGLossComposer(nn.Module):
 
         with torch.no_grad():
             has_mask = torch.zeros(n_rows, device=scores.device, dtype=torch.bool)
-            has_mask[mask_rows] = True
+            has_mask = has_mask.index_fill(0, mask_rows, True)
             need_fb = has_mask & (rem_ratio64.detach() <= 1e-11)
 
         if (rem_ratio64.detach().min() <= 1e-11) and bool(need_fb.any()):
             fb_rows = torch.nonzero(need_fb, as_tuple=False).squeeze(-1)
             row_to_fb = torch.full((n_rows,), -1, device=scores.device, dtype=torch.long)
-            row_to_fb[fb_rows] = torch.arange(fb_rows.numel(), device=scores.device)
+            row_to_fb = row_to_fb.index_copy(0, fb_rows, torch.arange(fb_rows.numel(), device=scores.device))
             sub_scores = scores[fb_rows]  # Advanced indexing creates a tiny `[n_fb, |C|]` copy ONLY for saturated rows
             mr_fb = row_to_fb[mask_rows]
             keep_m = mr_fb >= 0
-            sub_scores[mr_fb[keep_m], mask_cols[keep_m]] = -torch.inf
+            sub_scores = TrueAnswerMasker.exclude(sub_scores, mr_fb[keep_m], mask_cols[keep_m])
             lse_fb = torch.logsumexp(sub_scores, dim=-1)
             lse_neg = lse_neg.index_copy(0, fb_rows, lse_fb)
 
@@ -301,17 +303,17 @@ class TKGLossComposer(nn.Module):
 
         with torch.no_grad():
             has_mask = torch.zeros(num_pairs, device=pair_scores.device, dtype=torch.bool)
-            has_mask[u_p] = True
+            has_mask = has_mask.index_fill(0, u_p, True)
             need_fb = has_mask & (rem_ratio64.detach() <= 1e-11)
 
         if (rem_ratio64.detach().min() <= 1e-11) and bool(need_fb.any()):
             fb_pids = torch.nonzero(need_fb, as_tuple=False).squeeze(-1)
             p_to_fb = torch.full((num_pairs,), -1, device=pair_scores.device, dtype=torch.long)
-            p_to_fb[fb_pids] = torch.arange(fb_pids.numel(), device=pair_scores.device)
+            p_to_fb = p_to_fb.index_copy(0, fb_pids, torch.arange(fb_pids.numel(), device=pair_scores.device))
             sub_ps = pair_scores[fb_pids]
             mp_fb = p_to_fb[u_p]
             keep_m = mp_fb >= 0
-            sub_ps[mp_fb[keep_m], u_o[keep_m]] = -torch.inf
+            sub_ps = TrueAnswerMasker.exclude(sub_ps, mp_fb[keep_m], u_o[keep_m])
             lse_fb = torch.logsumexp(sub_ps, dim=-1)
             lse_neg = lse_neg.index_copy(0, fb_pids, lse_fb)
 
@@ -375,11 +377,10 @@ class TKGLossComposer(nn.Module):
             fb_pids, fb_dense_scores = dense_fallback_pairs
             if fb_pids.numel() > 0:
                 p_to_fb = torch.full((num_pairs,), -1, device=p_ans.device, dtype=torch.long)
-                p_to_fb[fb_pids] = torch.arange(fb_pids.numel(), device=p_ans.device)
+                p_to_fb = p_to_fb.index_copy(0, fb_pids, torch.arange(fb_pids.numel(), device=p_ans.device))
                 ans_fb = p_to_fb[p_ans]
                 m_ans_fb = ans_fb >= 0
-                masked_fb = fb_dense_scores.clone()
-                masked_fb[ans_fb[m_ans_fb], o_ans[m_ans_fb]] = -torch.inf
+                masked_fb = TrueAnswerMasker.exclude(fb_dense_scores, ans_fb[m_ans_fb], o_ans[m_ans_fb])
                 lse_neg_fb = torch.logsumexp(masked_fb, dim=-1)
                 q_fb = p_to_fb[q_to_pair]
                 is_q_fb = q_fb >= 0
@@ -800,15 +801,12 @@ class TKGLossComposer(nn.Module):
                 ent_rows, ent_cols, rel_rows, rel_cols = TrueAnswerMasker.cached_snapshot_masks(
                     target_quads
                 )
-                ent_masked = log_ppost_all.clone()
-                ent_masked[ent_rows, ent_cols] = -torch.inf
+                ent_masked = TrueAnswerMasker.exclude(log_ppost_all, ent_rows, ent_cols)
                 if log_p0_all is not None:
-                    comp_masked = log_p0_all.clone()
-                    comp_masked[ent_rows, ent_cols] = -torch.inf
+                    comp_masked = TrueAnswerMasker.exclude(log_p0_all, ent_rows, ent_cols)
                 else:
                     comp_masked = None
-                rel_masked = rel_score.clone()
-                rel_masked[rel_rows, rel_cols] = -torch.inf
+                rel_masked = TrueAnswerMasker.exclude(rel_score, rel_rows, rel_cols)
                 per_q_post = F.cross_entropy(ent_masked, target_ent, reduction="none")
             else:
                 comp_masked = log_p0_all
@@ -844,7 +842,7 @@ class TKGLossComposer(nn.Module):
                     and torch.is_tensor(q_to_pair)
                     and q_to_pair.size(0) == target_ent.size(0)
                 ):
-                    comp_comp_m = comp_masked.clone()
+                    comp_comp_m = comp_masked
                     num_p = int(q_to_pair.max().item()) + 1 if q_to_pair.numel() > 0 else 0
                     valid_rep = (win_rep[:, 0] >= 0) & (win_rep[:, 0] < num_p)
                     if bool(valid_rep.any().item()):
@@ -856,7 +854,7 @@ class TKGLossComposer(nn.Module):
                             o_idx_r = rep_sub[m_idx_r, 1]
                             not_gt = o_idx_r != target_ent[q_idx_r]
                             if bool(not_gt.any().item()):
-                                comp_comp_m[q_idx_r[not_gt], o_idx_r[not_gt]] = -torch.inf
+                                comp_comp_m = TrueAnswerMasker.exclude(comp_comp_m, q_idx_r[not_gt], o_idx_r[not_gt])
                     per_q_base = F.cross_entropy(comp_comp_m, target_ent, reduction="none")
                 else:
                     per_q_base = per_q_base_std

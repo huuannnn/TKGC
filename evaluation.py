@@ -10,6 +10,14 @@ import torch
 from tqdm import tqdm
 
 
+def with_rows(base: np.ndarray, indices: np.ndarray, values: np.ndarray) -> np.ndarray:
+    """Place unique diagnostic rows in their original order without modifying the input."""
+    table = torch.from_numpy(base)
+    rows = torch.as_tensor(indices, dtype=torch.long, device="cpu")
+    updates = torch.as_tensor(values, dtype=table.dtype, device="cpu")
+    return table.index_copy(0, rows, updates).numpy()
+
+
 def as_quad_tuples(quadruples: Iterable) -> Iterable[tuple[int, int, int, int]]:
     if torch.is_tensor(quadruples):
         for row in quadruples.detach().cpu().tolist():
@@ -118,8 +126,7 @@ def mask_filtered_scores(
     if filter_answers is None:
         return scores
 
-    filtered_scores = scores.clone()
-    num_candidates = filtered_scores.size(1)
+    num_candidates = scores.size(1)
     target_list = targets.detach().cpu().tolist()
 
     rows: list[int] = []
@@ -143,9 +150,9 @@ def mask_filtered_scores(
     if rows:
         row_t = torch.tensor(rows, device=scores.device, dtype=torch.long)
         col_t = torch.tensor(cols, device=scores.device, dtype=torch.long)
-        filtered_scores[row_t, col_t] = float("-inf")
+        return scores.flatten().index_fill(0, row_t * num_candidates + col_t, -torch.inf).view_as(scores)
 
-    return filtered_scores
+    return scores
 
 
 def compute_filtered_ranks(

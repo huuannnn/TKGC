@@ -28,6 +28,7 @@ from evaluation import (
     compute_filtered_ranks,
     compute_raw_ranks,
     mask_filtered_scores,
+    with_rows,
 )
 
 
@@ -433,9 +434,7 @@ class RelationDynamicsVisualizer:
         order = np.argsort(w_norm)[::-1]
         cumsum = np.cumsum(w_norm[order])
         k = int(min(np.searchsorted(cumsum, mass_threshold) + 1, len(w)))
-        mask = np.zeros(len(w), dtype=bool)
-        mask[order[:k]] = True
-        return mask
+        return np.isin(np.arange(len(w)), order[:k])
 
     @classmethod
     def _shade_contiguous_spans(
@@ -451,14 +450,13 @@ class RelationDynamicsVisualizer:
             return
         col = cls.SHADE_COLOR if shade_color is None else shade_color
         # Compute exact midpoint boundaries so non-uniform or ascending lag axes shade cleanly
-        edges = np.empty(n + 1, dtype=np.float64)
         if n == 1:
-            edges[0], edges[1] = float(x[0]) - 0.5, float(x[0]) + 0.5
+            edges = np.array([float(x[0]) - 0.5, float(x[0]) + 0.5])
         else:
             mids = 0.5 * (x[:-1] + x[1:])
-            edges[1:-1] = mids
-            edges[0] = float(x[0]) - 0.5 * float(x[1] - x[0])
-            edges[-1] = float(x[-1]) + 0.5 * float(x[-1] - x[-2])
+            left = float(x[0]) - 0.5 * float(x[1] - x[0])
+            right = float(x[-1]) + 0.5 * float(x[-1] - x[-2])
+            edges = np.concatenate(([left], mids, [right]))
 
         in_span = False
         start_idx = 0
@@ -555,7 +553,7 @@ class RelationDynamicsVisualizer:
         try:
             self.trainer.model.eval()
             for batch in batches:
-                seen_batches += 1
+                seen_batches = seen_batches + 1
                 (
                     history_graphs,
                     target_quads,
@@ -606,12 +604,12 @@ class RelationDynamicsVisualizer:
                 joint_b = _to_numpy(aux["joint_expert_weights"]).astype(np.float64)
                 n_r, h_b, n_e = joint_b.shape
                 if h_b == 0:
-                    skipped_batches += 1
+                    skipped_batches = skipped_batches + 1
                     continue
                 if target_horizon is None:
                     target_horizon = h_b
                 elif h_b != target_horizon:
-                    skipped_batches += 1
+                    skipped_batches = skipped_batches + 1
                     continue
 
                 if "history_counts" in aux:
@@ -641,9 +639,7 @@ class RelationDynamicsVisualizer:
                         if dv_b.shape == (n_r, h_b):
                             dv_b = dv_b.T
                     else:
-                        dv_b = np.ones((h_b, n_r), dtype=bool)
-                        if h_b > 1:
-                            dv_b[0, :] = False
+                        dv_b = np.broadcast_to((np.arange(h_b) >= int(h_b > 1))[:, None], (h_b, n_r))
                     if overlay_mode == "none":
                         overlay_mode = "hamming"
                 else:
@@ -689,17 +685,17 @@ class RelationDynamicsVisualizer:
 
                 if target_quads is not None and torch.is_tensor(target_quads) and target_quads.numel() > 0:
                     q_rels_raw = (target_quads[:, 1].detach().cpu().numpy().astype(np.int64)) % n_r
-                    target_rel_cnt += np.bincount(q_rels_raw, minlength=n_r).astype(np.float64)
+                    target_rel_cnt = target_rel_cnt + np.bincount(q_rels_raw, minlength=n_r).astype(np.float64)
 
                 dv_act = dv_asc.astype(np.float64) * act_f[None, :]
-                joint_sum += joint_asc * act_f[:, None, None]
-                counts_sum += hc_asc * act_f[None, :]
-                drift_sum += dr_asc * dv_act
-                drift_valid_cnt += dv_act
-                router_sum += router_b * act_f[:, None]
-                delta_sum += delta_asc
-                active_cnt += act_f
-                eval_batches += 1
+                joint_sum = joint_sum + joint_asc * act_f[:, None, None]
+                counts_sum = counts_sum + hc_asc * act_f[None, :]
+                drift_sum = drift_sum + dr_asc * dv_act
+                drift_valid_cnt = drift_valid_cnt + dv_act
+                router_sum = router_sum + router_b * act_f[:, None]
+                delta_sum = delta_sum + delta_asc
+                active_cnt = active_cnt + act_f
+                eval_batches = eval_batches + 1
         finally:
             for module, was_train in states:
                 module.training = was_train
@@ -728,12 +724,7 @@ class RelationDynamicsVisualizer:
         alloc_probs = joint_norm.sum(axis=1)  # Exact effective expert mass sum_Delta pi_{r,m} k_{r,m} (matches heatmap)
         history_counts = counts_sum / denom_r[None, :]
         drift_series = (
-            np.divide(
-                drift_sum,
-                drift_valid_cnt,
-                out=np.full_like(drift_sum, np.nan),
-                where=drift_valid_cnt > 0,
-            )
+            drift_sum / np.where(drift_valid_cnt > 0, drift_valid_cnt, np.nan)
             if overlay_mode != "none"
             else None
         )
@@ -783,7 +774,7 @@ class RelationDynamicsVisualizer:
                         added = True
                 if not added:
                     break
-                round_idx += 1
+                round_idx = round_idx + 1
             if len(picks) < target_n:
                 rem = [int(r) for r in eligible if int(r) not in picks]
                 rem.sort(key=lambda r: float(alloc_probs[r].max()), reverse=True)
@@ -1053,7 +1044,7 @@ class RelationDynamicsVisualizer:
                             edgecolor=fig_bg,
                             lw=0.4,
                         )
-                        left_p += w_e
+                        left_p = left_p + w_e
                 ax_pill.set_xlim(0.0, 1.0)
                 ax_pill.set_ylim(-0.5, 0.5)
                 ax_pill.set_axis_off()
@@ -1205,9 +1196,9 @@ class RelationDynamicsVisualizer:
                     allocation_sum = np.zeros_like(allocation)
                     active_count = np.zeros(router.shape[0], dtype=np.float64)
 
-                router_sum += router * active[:, None]
-                allocation_sum += allocation * active[:, None]
-                active_count += active
+                router_sum = router_sum + router * active[:, None]
+                allocation_sum = allocation_sum + allocation * active[:, None]
+                active_count = active_count + active
 
                 if "short_decay" in aux and "long_decay" in aux:
                     sd = _to_numpy(aux["short_decay"])[: router.shape[0]]
@@ -1216,13 +1207,14 @@ class RelationDynamicsVisualizer:
                         decay_gap_list.append(float(np.mean(sd[active] - ld[active])))
                 if "kernel_pairwise_tv_mean" in aux and active.any():
                     kernel_pw_tv_list.append(float(np.asarray(_to_numpy(aux["kernel_pairwise_tv_mean"])).item()))
-                num_batches += 1
+                num_batches = num_batches + 1
         finally:
             for module, was_train in states:
                 module.training = was_train
 
         def _div(vals, cnts):
-            return np.divide(vals, cnts[:, None], out=np.zeros_like(vals), where=cnts[:, None] > 0)
+            valid = cnts[:, None] > 0
+            return np.where(valid, vals / np.where(valid, cnts[:, None], 1), 0)
 
         router_mean = _div(router_sum, active_count)
         alloc_mean = _div(allocation_sum, active_count)
@@ -1438,11 +1430,8 @@ def compute_vmf_half_peak_angle_deg(kappa_unit: np.ndarray) -> tuple[np.ndarray,
     kap = np.asarray(kappa_unit, dtype=np.float64)
     ln2 = math.log(2.0)
     exists = np.isfinite(kap) & (kap >= 0.5 * ln2)
-    out = np.full_like(kap, np.nan, dtype=np.float64)
-    if np.any(exists):
-        cos_th = np.clip(1.0 - ln2 / kap[exists], -1.0, 1.0)
-        out[exists] = np.degrees(np.arccos(cos_th))
-    return out, exists
+    cos_th = np.clip(1.0 - ln2 / np.where(exists, kap, np.nan), -1.0, 1.0)
+    return np.asarray(np.degrees(np.arccos(cos_th))), exists
 
 
 def compute_filtered_score_margins(
@@ -1456,8 +1445,7 @@ def compute_filtered_score_margins(
         return scores.new_empty(0, dtype=torch.float32)
     f_scores = mask_filtered_scores(scores.float(), targets, filter_answers, strict=strict)
     true_s = f_scores.gather(1, targets.unsqueeze(1)).squeeze(1)
-    neg_scores = f_scores.clone()
-    neg_scores.scatter_(1, targets.unsqueeze(1), float("-inf"))
+    neg_scores = f_scores.scatter(1, targets.unsqueeze(1), float("-inf"))
     hardest_neg_s = neg_scores.max(dim=1).values
     has_neg = torch.isfinite(hardest_neg_s)
     return torch.where(has_neg, true_s - hardest_neg_s, torch.full_like(true_s, float("nan")))
@@ -1805,6 +1793,7 @@ def plot_spherical_mechanism_diagnostics(
             nonlocal pt_valid_msg_instances, pt_near_antipodal_instances, pt_within_tol_dst_count
             nonlocal max_pt_dst_abs_cos, max_pt_non_antipodal_dst_abs_cos, max_pt_near_antipodal_dst_abs_cos
             nonlocal max_pt_isometry_rel_err, num_degenerate_pole_instances
+            nonlocal hist_lat_pre_counts, hist_lat_post_counts
 
             tr = getattr(mod, "last_transport_trace", None)
             if tr is None:
@@ -1820,9 +1809,9 @@ def plot_spherical_mechanism_diagnostics(
 
             pole_sd_err = float((u_pole.norm(dim=-1) / sqrt_d - 1.0).abs().max().item())
             max_pole_norm_sd_err = max(max_pole_norm_sd_err, pole_sd_err)
-            num_degenerate_pole_instances += int(((u_pole.norm(dim=-1) / sqrt_d - 1.0).abs() > 1e-4).sum().item())
+            num_degenerate_pole_instances = num_degenerate_pole_instances + int(((u_pole.norm(dim=-1) / sqrt_d - 1.0).abs() > 1e-4).sum().item())
 
-            total_msg_instances += int(et.numel())
+            total_msg_instances = total_msg_instances + int(et.numel())
             norm_pre = x_pre.norm(dim=-1)
             norm_post = m_post.norm(dim=-1)
             norm_pole = poles_e.norm(dim=-1)
@@ -1831,8 +1820,8 @@ def plot_spherical_mechanism_diagnostics(
             valid_msg = (norm_pre > norm_eps) & (norm_post > norm_eps)
             valid_all = valid_pole & valid_msg
 
-            zero_pole_msg_excluded += int((~valid_pole).sum().item())
-            zero_norm_msg_excluded += int((valid_pole & (~valid_msg)).sum().item())
+            zero_pole_msg_excluded = zero_pole_msg_excluded + int((~valid_pole).sum().item())
+            zero_norm_msg_excluded = zero_norm_msg_excluded + int((valid_pole & (~valid_msg)).sum().item())
             if not bool(valid_all.any().item()):
                 return
 
@@ -1848,24 +1837,24 @@ def plot_spherical_mechanism_diagnostics(
             az_post = z_post.abs().cpu().numpy().astype(np.float64)
 
             n_v = int(az_pre.size)
-            valid_msg_instances += n_v
-            sum_abs_cos_pre += float(np.sum(az_pre))
-            sum_abs_cos_post += float(np.sum(az_post))
+            valid_msg_instances = valid_msg_instances + n_v
+            sum_abs_cos_pre = sum_abs_cos_pre + float(np.sum(az_pre))
+            sum_abs_cos_post = sum_abs_cos_post + float(np.sum(az_post))
             max_abs_cos_pre = max(max_abs_cos_pre, float(np.max(az_pre)))
             max_abs_cos_post = max(max_abs_cos_post, float(np.max(az_post)))
 
-            sum_lat_pre_deg += float(np.sum(lat_pre))
-            sum_lat_post_deg += float(np.sum(lat_post))
-            sum_sq_lat_pre_deg += float(np.sum(lat_pre * lat_pre))
-            sum_sq_lat_post_deg += float(np.sum(lat_post * lat_post))
+            sum_lat_pre_deg = sum_lat_pre_deg + float(np.sum(lat_pre))
+            sum_lat_post_deg = sum_lat_post_deg + float(np.sum(lat_post))
+            sum_sq_lat_pre_deg = sum_sq_lat_pre_deg + float(np.sum(lat_pre * lat_pre))
+            sum_sq_lat_post_deg = sum_sq_lat_post_deg + float(np.sum(lat_post * lat_post))
             max_abs_lat_pre_deg = max(max_abs_lat_pre_deg, float(np.max(np.abs(lat_pre))))
             max_abs_lat_post_deg = max(max_abs_lat_post_deg, float(np.max(np.abs(lat_post))))
-            within_tol_post_count += int(np.sum(az_post <= orthogonality_tol))
+            within_tol_post_count = within_tol_post_count + int(np.sum(az_post <= orthogonality_tol))
 
             c_pre, _ = np.histogram(lat_pre, bins=lat_hist_bins)
             c_post, _ = np.histogram(lat_post, bins=lat_hist_bins)
-            hist_lat_pre_counts[:] += c_pre
-            hist_lat_post_counts[:] += c_post
+            hist_lat_pre_counts = hist_lat_pre_counts + c_pre
+            hist_lat_post_counts = hist_lat_post_counts + c_post
 
             if "msg_parallel_transported" in tr and "x_dst" in tr:
                 m_pt = tr["msg_parallel_transported"].detach().float()[valid_all]
@@ -1886,9 +1875,9 @@ def plot_spherical_mechanism_diagnostics(
                     ).abs()
                     near_anti_v = near_anti_all[valid_pt]
                     iso_err = ((norm_pt[valid_pt] - norm_eq[valid_pt]).abs() / norm_eq[valid_pt])
-                    pt_valid_msg_instances += int(valid_pt.sum().item())
-                    pt_near_antipodal_instances += int(near_anti_v.sum().item())
-                    pt_within_tol_dst_count += int((cos_dst <= orthogonality_tol).sum().item())
+                    pt_valid_msg_instances = pt_valid_msg_instances + int(valid_pt.sum().item())
+                    pt_near_antipodal_instances = pt_near_antipodal_instances + int(near_anti_v.sum().item())
+                    pt_within_tol_dst_count = pt_within_tol_dst_count + int((cos_dst <= orthogonality_tol).sum().item())
                     max_pt_dst_abs_cos = max(max_pt_dst_abs_cos, float(cos_dst.max().item()))
                     if bool((~near_anti_v).any().item()):
                         max_pt_non_antipodal_dst_abs_cos = max(
@@ -1985,7 +1974,7 @@ def plot_spherical_mechanism_diagnostics(
         raw_iter = islice(data_loader, max_batches) if max_batches is not None else data_loader
         iterator = tqdm(raw_iter, desc="Spherical mechanism diagnostics", leave=False, file=sys.stdout)
         for batch in iterator:
-            num_seen_batches += 1
+            num_seen_batches = num_seen_batches + 1
             (
                 history_graphs,
                 target_quads,
@@ -1997,9 +1986,9 @@ def plot_spherical_mechanism_diagnostics(
             ) = trainer._prepare_batch(batch)
 
             bsz_q = int(target_quads.size(0))
-            num_seen_queries += bsz_q
+            num_seen_queries = num_seen_queries + bsz_q
             if bsz_q == 0:
-                num_skipped_batches += 1
+                num_skipped_batches = num_skipped_batches + 1
                 continue
 
             model(
@@ -2060,13 +2049,13 @@ def plot_spherical_mechanism_diagnostics(
                 history_graphs, global_history, history_times, global_history_times, target_time, bundle
             )
             if not all(causality.values()):
-                causality_violations += 1
+                causality_violations = causality_violations + 1
 
             cand_sd_err = float((ent_state.detach().float().norm(dim=-1) / sqrt_d - 1.0).abs().max().item())
             max_candidate_norm_sd_err = max(max_candidate_norm_sd_err, cand_sd_err)
 
-            num_processed_batches += 1
-            num_evaluated_queries += bsz_q
+            num_processed_batches = num_processed_batches + 1
+            num_evaluated_queries = num_evaluated_queries + bsz_q
 
             targets = target_quads[:, 2].long()
             flt = RankingEvaluator.lookup_entity_answers(target_quads, ent_answers)
@@ -2162,17 +2151,13 @@ def plot_spherical_mechanism_diagnostics(
                                 rel_tot_tv = r_topo_tv["rel_total_mass"].double()
                                 p_full_u = rd_mass_tv / rel_tot_tv[u_rel_tv].clamp_min(1e-30)
                                 keep_u_mask = torch.zeros(n_u_tv, device=ent_state.device, dtype=torch.bool)
-                                keep_u_mask[r_topo_tv["top_idx"]] = True
+                                keep_u_mask = keep_u_mask.index_fill(0, r_topo_tv["top_idx"], True)
 
                                 act_p_ids = torch.nonzero(act_pr_tv, as_tuple=False).squeeze(-1)
                                 ent_f64 = ent_state.detach().double()
                                 eta_p_f64 = eta_tilt_pairs.double()
                                 beta_p_f64 = eta_p_f64.norm(dim=-1)
-                                pair_tv_emp = torch.full(
-                                    (pair_q_tv.size(0),), float("nan"), device=ent_state.device, dtype=torch.float64
-                                )
-                                pair_tv_bnd = torch.full_like(pair_tv_emp, float("nan"))
-                                pair_eps_pre = torch.full_like(pair_tv_emp, float("nan"))
+                                tv_indices, tv_rows = [], []
 
                                 for pid_t in act_p_ids.tolist():
                                     rid_t = int(pair_rels_tv[pid_t].item())
@@ -2206,13 +2191,13 @@ def plot_spherical_mechanism_diagnostics(
                                     else:
                                         e2b = math.exp(2.0 * beta_val)
                                         tv_ub = (eps_r * e2b) / ((1.0 - eps_r) + eps_r * e2b)
-                                    pair_tv_emp[pid_t] = tv_actual
-                                    pair_tv_bnd[pid_t] = tv_ub
-                                    pair_eps_pre[pid_t] = eps_r
+                                    tv_indices.append(pid_t)
+                                    tv_rows.append((tv_actual, tv_ub, eps_r))
 
-                                q_tv_emp = pair_tv_emp[q2p].cpu().numpy()
-                                q_tv_bnd = pair_tv_bnd[q2p].cpu().numpy()
-                                q_eps_pre = pair_eps_pre[q2p].cpu().numpy()
+                                tv_table = ent_f64.new_full((pair_q_tv.size(0), 3), float("nan")).index_copy(
+                                    0, act_p_ids.new_tensor(tv_indices), ent_f64.new_tensor(tv_rows).reshape(-1, 3)
+                                )
+                                q_tv_emp, q_tv_bnd, q_eps_pre = tv_table[q2p].cpu().numpy().T
                                 fin_tv = np.isfinite(q_tv_emp) & np.isfinite(q_tv_bnd)
                                 if np.any(fin_tv):
                                     tilted_tv_emp_list.append(q_tv_emp[fin_tv])
@@ -2222,8 +2207,8 @@ def plot_spherical_mechanism_diagnostics(
             valid_eta0 = eta_0_norm > norm_eps
             mu_0_unit = F.normalize(eta_0_q, dim=-1)
 
-            rn_neg = mask_filtered_scores(raw_reweighted_s.clone(), targets, flt, strict=True)
-            rn_neg.scatter_(1, targets.unsqueeze(1), float("-inf"))
+            rn_neg = mask_filtered_scores(raw_reweighted_s, targets, flt, strict=True)
+            rn_neg = rn_neg.scatter(1, targets.unsqueeze(1), float("-inf"))
             imp_ids = rn_neg.argmax(dim=-1)
 
             tgt_cpu = targets.cpu().numpy()
@@ -2268,10 +2253,8 @@ def plot_spherical_mechanism_diagnostics(
             gt_in_pool_q = np.zeros(bsz_q, dtype=bool)
             prior_f_mass_q = np.zeros(bsz_q, dtype=np.float64)
             vmf_resp_q = np.zeros(bsz_q, dtype=np.float64)
-            tier_w_q = np.zeros((bsz_q, 5), dtype=np.float64)
-            tier_w_q[:, 0] = 1.0
-            prior_tier_w_q = np.zeros((bsz_q, 5), dtype=np.float64)
-            prior_tier_w_q[:, 0] = 1.0
+            tier_w_q = np.tile(np.eye(1, 5), (bsz_q, 1))
+            prior_tier_w_q = tier_w_q
 
             if bundle is not None and "facet_dir" in bundle and "facet_ent_id" in bundle and "facet_valid" in bundle:
                 f_val_b = bundle["facet_valid"].bool()
@@ -2283,8 +2266,8 @@ def plot_spherical_mechanism_diagnostics(
                     tail_m = f_val_b & (f_eids_b < 0)
                     n_top_b = int(top_m.sum().item())
                     n_tail_b = int(tail_m.sum().item())
-                    total_top_facets_seen += n_top_b
-                    total_tail_facets_seen += n_tail_b
+                    total_top_facets_seen = total_top_facets_seen + n_top_b
+                    total_tail_facets_seen = total_tail_facets_seen + n_tail_b
                     if n_top_b > 0:
                         rb_t = rbar_b[top_m].cpu().numpy().astype(np.float64)
                         ku_t = kap_u_b[top_m].cpu().numpy().astype(np.float64)
@@ -2307,7 +2290,7 @@ def plot_spherical_mechanism_diagnostics(
                             kb_v = bundle["tail_kappa_bar"][res_m].detach().double()
                             rk_v = bundle["tail_r_kappa"][res_m].detach().double()
                             off_v = bundle["tail_evidence_offset_over_sqrt_d"][res_m].detach().double()
-                            total_residual_tail_pairs_seen += int(kb_v.numel())
+                            total_residual_tail_pairs_seen = total_residual_tail_pairs_seen + int(kb_v.numel())
                             # Verify ||eta_bar_tail - eta_0(q)||_2 / sqrt(d) == kappa_bar_tail * R_{kappa, tail}
                             id_err = float((off_v - kb_v * rk_v).abs().max().item())
                             max_tail_shrinkage_identity_err = max(max_tail_shrinkage_identity_err, id_err)
@@ -2333,7 +2316,7 @@ def plot_spherical_mechanism_diagnostics(
             if comp_info["has_active"]:
                 act_p = comp_info["active_pairs"]
                 p_to_act = torch.full((num_pairs,), -1, device=act_p.device, dtype=torch.long)
-                p_to_act[act_p] = torch.arange(act_p.numel(), device=act_p.device)
+                p_to_act = p_to_act.index_copy(0, act_p, torch.arange(act_p.numel(), device=act_p.device))
 
                 q_act = p_to_act[q2p]
                 in_act = q_act >= 0
@@ -2349,7 +2332,7 @@ def plot_spherical_mechanism_diagnostics(
                         iq_v = iq[has_any_valid]
                         ai_v = ai[has_any_valid]
                         iq_v_np = iq_v.cpu().numpy()
-                        has_valid_q[iq_v_np] = True
+                        has_valid_q = np.isin(np.arange(bsz_q), iq_v_np)
 
                         f_eta = comp_info["facet_eta"][ai_v]
                         f_val = comp_info["facet_valid"][ai_v]
@@ -2361,18 +2344,18 @@ def plot_spherical_mechanism_diagnostics(
 
                         if bundle is not None and "tier_weights" in bundle:
                             tw_v = bundle["tier_weights"][ai_v].detach().float().cpu().numpy().astype(np.float64)
-                            tier_w_q[iq_v_np] = tw_v
+                            tier_w_q = with_rows(tier_w_q, iq_v_np, tw_v)
                         if bundle is not None and "prior_tier_weights" in bundle:
                             ptw_v = bundle["prior_tier_weights"][ai_v].detach().float().cpu().numpy().astype(np.float64)
-                            prior_tier_w_q[iq_v_np] = ptw_v
+                            prior_tier_w_q = with_rows(prior_tier_w_q, iq_v_np, ptw_v)
 
                         if bundle is not None and "facet_ent_id" in bundle:
                             f_eids = bundle["facet_ent_id"][ai_v]
                             gt_hit = ((f_eids == targets[iq_v].unsqueeze(1)) & f_val).any(dim=-1)
-                            gt_in_pool_q[iq_v_np] = gt_hit.cpu().numpy()
+                            gt_in_pool_q = with_rows(gt_in_pool_q, iq_v_np, gt_hit.cpu().numpy())
 
                         alpha_0 = c_loga.exp().clamp(0.0, 1.0)
-                        prior_f_mass_q[iq_v_np] = (1.0 - alpha_0).cpu().numpy().astype(np.float64)
+                        prior_f_mass_q = with_rows(prior_f_mass_q, iq_v_np, (1.0 - alpha_0).cpu().numpy().astype(np.float64))
 
                         tgt_v = targets[iq_v]
                         tgt_ehat = ent_state.detach().float()[tgt_v]
@@ -2387,7 +2370,7 @@ def plot_spherical_mechanism_diagnostics(
                         max_posterior_recon_err = max(max_posterior_recon_err, recon_err)
 
                         resp_vmf = torch.exp(log_facets_sum - log_tot_recon).clamp(0.0, 1.0)
-                        vmf_resp_q[iq_v_np] = resp_vmf.cpu().numpy().astype(np.float64)
+                        vmf_resp_q = with_rows(vmf_resp_q, iq_v_np, resp_vmf.cpu().numpy().astype(np.float64))
 
                         f_mu = F.normalize(f_eta, dim=-1)
                         cos_f_all = torch.einsum("mbd,md->mb", f_mu, tgt_u[iq_v]).clamp(-1.0, 1.0)
@@ -2599,8 +2582,7 @@ def plot_spherical_mechanism_diagnostics(
     present_regime_mrr_base: list[float] = []
     present_regime_mrr_post: list[float] = []
 
-    idx_active_lookup = np.full(num_evaluated_queries, -1, dtype=np.int64)
-    idx_active_lookup[np.flatnonzero(has_facet_mask)] = np.arange(num_facet_active, dtype=np.int64)
+    idx_active_lookup = np.where(has_facet_mask, np.cumsum(has_facet_mask, dtype=np.int64) - 1, -1)
 
     for reg in regime_order:
         m_reg = regimes_arr == reg

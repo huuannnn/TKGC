@@ -28,17 +28,21 @@ def _probe(trainer, training):
             and comp.role_facets and comp.use_exponential_tilting):
         raise ValueError("Expected the neural Range configuration in main.ipynb")
     modes = [(m, m.training) for m in model.modules()]
-    buffers = [(b, b.detach().clone()) for b in model.buffers()] if training else []
+    buffers = [(m, name, b) for m in model.modules()
+               for name, b in m.named_buffers(recurse=False)] if training else []
     old = trainer._last_auxiliary, model.last_auxiliary
     with torch.random.fork_rng():
         try:
+            # BatchNorm updates private copies during a train-mode probe.
+            for m, name, b in buffers:
+                setattr(m, name, b.detach().clone())
             model.train(training)
             with torch.set_grad_enabled(training):
                 yield comp
         finally:
             with torch.no_grad():
-                for b, saved in buffers:
-                    b.copy_(saved)
+                for m, name, b in buffers:
+                    setattr(m, name, b)
                 for m, mode in modes:
                     m.training = mode
                 trainer._last_auxiliary, model.last_auxiliary = old
@@ -75,7 +79,7 @@ class _Coverage:
                                          and torch.equal(g.edge_attr.cpu(), ref.edge_attr.cpu())):
                     raise ValueError(f"History mismatch at {stamp}")
         self.seen.add(t)
-        self.n += len(q)
+        self.n = self.n + len(q)
         return t, int(min(gt or lt or [t]))
 
     def report(self, n_eval, batches_eval):
@@ -115,10 +119,8 @@ def _trace(comp):
 def _range(trace, aux, p, o):
     scores = trace["scores"]
     found, pos = scores.locate(p, o)
-    hist = torch.zeros_like(p, dtype=torch.bool)
-    hist[found] = True
-    eligible = torch.zeros_like(hist)
-    eligible[found] = torch.isfinite(scores.logits[pos])
+    hist = torch.zeros_like(p, dtype=torch.bool).index_fill(0, found, True)
+    eligible = torch.zeros_like(hist).index_copy(0, found, torch.isfinite(scores.logits[pos]))
     rows, ids = aux["range_selected_pairs"]
     # IDs actually kept by top-k plus the mass prefix. Do not simulate selection.
     n = scores.num_entities
@@ -141,7 +143,7 @@ def _facets(bundle, p, o, num_pairs):
         return rank
     active = bundle["active_pairs"]
     reverse = p.new_full((num_pairs,), -1)
-    reverse[active] = torch.arange(len(active), device=p.device)
+    reverse = reverse.index_copy(0, active, torch.arange(len(active), device=p.device))
     idx = torch.where(reverse[p] >= 0)[0]
     rows = reverse[p[idx]]
     ids = bundle["facet_ent_id"][rows]
@@ -153,8 +155,7 @@ def _facets(bundle, p, o, num_pairs):
     i, j = torch.where(match)
     target = loga[i, j, None]
     before = (loga[i] > target) | ((loga[i] == target) & (ids[i] < o[idx[i], None]))
-    rank[idx[i]] = 1 + (valid[i] & before).sum(1).float()
-    return rank
+    return rank.index_copy(0, idx[i], 1 + (valid[i] & before).sum(1).float())
 
 
 def _filtered(scores, p, o, filters):
