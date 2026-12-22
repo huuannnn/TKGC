@@ -118,8 +118,9 @@ def group_sort_perm_desc(group_ids: torch.Tensor, scores: torch.Tensor) -> torch
 class RangeScores:
     """Packed pure two-tower neural scores over all distinct historical (relation, object) pairs.
 
-    Scores valid targets purely by the scaled dot product `<q_ret, k_{r,o}> / sqrt(d)`
-    (zero hand-crafted log-mass or frequency terms). C9 uses the historical prior alone.
+    The scale is the square root of the encoded width. P4.2 concatenates the
+    general and role vectors, giving width 2d and one dot product per candidate.
+    C9 uses the historical prior alone.
     """
 
     def __init__(self, pairs, role, num_entities, query, keys, mass, local):

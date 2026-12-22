@@ -288,10 +288,14 @@ class RangeTests(unittest.TestCase):
             ent = torch.nn.Parameter(torch.eye(8) * math.sqrt(8))
             rel = ns['spherical_project'](torch.randn(2, 8))
             weights = torch.tensor([0.25, 1., 0.75, 0.75, 0.75], requires_grad=True)
-            scores = comp._range_scores(
-                torch.tensor([[0, 0], [3, 1]]), role, dict(row_s=empty, dst_s=empty),
-                weights, torch.tensor([1, 1, 0, 0, 0]), ent, rel, rel, ent[[0, 3]], rel,
-                src=src)
+            with patch.object(ns['history_ops'], 'RangeScores', wraps=RangeScores) as pack:
+                scores = comp._range_scores(
+                    torch.tensor([[0, 0], [3, 1]]), role, dict(row_s=empty, dst_s=empty),
+                    weights, torch.tensor([1, 1, 0, 0, 0]), ent, rel, rel, ent[[0, 3]], rel,
+                    src=src)
+            packed_q, packed_k = pack.call_args.args[3:5]
+            self.assertEqual(packed_q.shape, (2, 2 * comp.dim))
+            self.assertEqual(packed_k.shape, (3, 2 * comp.dim))
             with torch.no_grad():
                 lag = comp.lag_emb.weight
                 # Independent event-by-event reference, before pooling by (r,o).
@@ -307,13 +311,21 @@ class RangeTests(unittest.TestCase):
                                        means + comp.scale_emb.weight[3], prototypes), dim=1)
                 linear, activation, _ = comp.kernel_potential
                 self.assertEqual(linear.in_features, 7 * comp.dim)
-                key = activation(key_input @ linear.weight[:, 4 * comp.dim:].T)
-                key = ns['spherical_project'](key)
+                key_general = activation(key_input @ linear.weight[:, 4 * comp.dim:].T)
+                key_role = (prototypes @ ws.T) * ((means + comp.scale_emb.weight[3]) @ wt.T).tanh()
+                raw_key = torch.cat((key_general, key_role), dim=1)
+                radius = math.sqrt(2 * comp.dim)
+                key = radius * raw_key / raw_key.norm(dim=1, keepdim=True)
                 direction = p3_reference(comp, rel, rel, ent[[0, 3]])
                 query_input = torch.cat((rel, direction, ent[[0, 3]], rel), dim=1)
-                query = activation(query_input @ linear.weight[:, :4 * comp.dim].T + linear.bias)
+                query_general = activation(query_input @ linear.weight[:, :4 * comp.dim].T + linear.bias)
+                wr, _, wh, *_ = linear.weight.split(comp.dim, dim=1)
+                query_role = (ent[[0, 3]] @ wh.T) * (rel @ wr.T).tanh()
+                query = torch.cat((query_general, query_role), dim=1)
+                torch.testing.assert_close(packed_q, query)
+                torch.testing.assert_close(packed_k, key)
                 rows = torch.tensor([0, 0, 1])
-                expected = (key * query[rows]).sum(1) / math.sqrt(comp.dim)
+                expected = (key * query[rows]).sum(1) / radius
                 torch.testing.assert_close(scores.logits, expected)
             loss, count = TKGLossComposer._range_nll(
                 scores, torch.tensor([0]), torch.tensor([1]), torch.tensor([True]))
@@ -328,6 +340,53 @@ class RangeTests(unittest.TestCase):
             self.assertEqual(grad_w[1].item(), 0)
             # Same lag expectation derivative; distinct gradients require subject content.
             self.assertNotEqual(grad_w[2].item(), grad_w[3].item())
+
+    def test_p42_role_branch_reverses_ranking_when_general_query_is_zero(self):
+        ns = notebook_model()
+        with torch.random.fork_rng():
+            torch.manual_seed(11)
+            comp = ns['InductiveRepresentationComposer'](2, 8).double().eval()
+            layer = comp.kernel_potential[0]
+            eye = torch.eye(8, dtype=torch.double)
+            zero = torch.zeros_like(eye)
+            # W_c is zero so eta can exactly cancel the general query for both subjects.
+            layer.load_state_dict(dict(weight=torch.cat((eye, zero, eye, eye, zero, eye, eye), dim=1),
+                                       bias=eye.new_zeros(8)))
+            subjects = torch.stack((eye[0], -eye[0]))
+            rel = eye[:2]
+            eta = -(subjects + rel[0])
+            role = dict(u_rel=torch.tensor([0, 0]), u_dst=torch.tensor([2, 3]),
+                        avail_rel_mask=torch.tensor([True, False]))
+            empty = torch.empty(0, dtype=torch.long)
+            lag = eye[0].expand(2, -1) - comp.scale_emb.weight[3]
+            context = (eye.new_ones(2), subjects, lag)
+            scores = comp._range_scores(
+                torch.tensor([[0, 0], [1, 0]]), role, dict(row_s=empty, dst_s=empty),
+                None, None, eye, rel, rel, subjects, eta, src=None, role_context=context)
+            found, pos = scores.locate(torch.tensor([0, 0, 1, 1]), torch.tensor([2, 3, 2, 3]))
+            self.assertEqual(found.tolist(), [0, 1, 2, 3])
+            logits = scores.logits[pos].view(2, 2)
+            self.assertGreater(logits[0, 0], logits[0, 1])
+            self.assertLess(logits[1, 0], logits[1, 1])
+            torch.testing.assert_close(logits[0], -logits[1])
+
+    def test_p42_role_gradients_use_only_four_tied_blocks_without_bias(self):
+        ns = notebook_model()
+        with torch.random.fork_rng():
+            torch.manual_seed(22)
+            comp = ns['InductiveRepresentationComposer'](2, 8).double()
+            layer = comp.kernel_potential[0]
+            self.assertEqual(set(layer.state_dict()), {'weight', 'bias'})
+            inputs = [torch.randn(4, 8, dtype=torch.double, requires_grad=True) for _ in range(4)]
+            q = layer.role_query(*inputs[:2])
+            k = layer.role_key(*inputs[2:])
+            grad, bias, *features = torch.autograd.grad(
+                (q * k).sum(), (layer.weight, layer.bias, *inputs), allow_unused=True)
+            self.assertIsNone(bias)
+            self.assertTrue(all(g.isfinite().all() and g.norm() > 0 for g in features))
+            self.assertTrue(grad.isfinite().all())
+            self.assertEqual([i for i, g in enumerate(grad.split(8, dim=1)) if g.count_nonzero()],
+                             [0, 2, 5, 6])  # W_r, W_h, W_a, W_m
 
     def test_same_persistence_incidence_order_duplicates_and_observation_mask(self):
         ns = notebook_model()
