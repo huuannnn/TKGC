@@ -112,17 +112,9 @@ class TKGDataset(Dataset):
             self.valid_quads = self._load_split("valid", required=(mode == "valid"))
             self.test_quads = self._load_split("test", required=True)
 
-        self.train_graph = self._make_graph(self.train_quads, add_inverse=False)
-        self.valid_graph = (
-            self._make_graph(self.valid_quads, add_inverse=False)
-            if self.valid_quads
-            else None
-        )
-        self.test_graph = self._make_graph(self.test_quads, add_inverse=False)
-
-        n_train = self.train_graph.num_snapshots
-        n_valid = self.valid_graph.num_snapshots if self.valid_graph is not None else 0
-        n_test = self.test_graph.num_snapshots
+        # Only the message graph needs topology. Split boundaries count distinct timestamps.
+        n_train = len({q.tim for q in self.train_quads})
+        n_valid = len({q.tim for q in self.valid_quads})
 
         if mode == "train":
             joint_quads = self.train_quads
@@ -137,13 +129,11 @@ class TKGDataset(Dataset):
         else:
             joint_quads = self.train_quads + self.valid_quads + self.test_quads
             target_start = n_train + n_valid
-            target_count = n_test
+            target_count = len({q.tim for q in self.test_quads})
             warmup = 0
 
         self.msg_graph = self._make_graph(joint_quads, add_inverse=self.add_inverse)
-        self.raw_joint_graph = self._make_graph(joint_quads, add_inverse=False)
-
-        self.joint_times = self._get_snapshot_times(joint_quads)
+        self.joint_times = self.msg_graph.snapshot_times
         self.graph = self.msg_graph
         self.num_rels = self.msg_graph.num_rels
         if mode == "train":
@@ -193,10 +183,6 @@ class TKGDataset(Dataset):
             if target_idx - k * self.dilate_len >= 0
         ]
 
-    @staticmethod
-    def _get_snapshot_times(quadruples: list[Quadruple]) -> list[int]:
-        return sorted(set(int(q.tim) for q in quadruples))
-
     def estimate_time_interval(self) -> float:
         """Estimate canonical snapshot step size as median positive timestamp difference."""
         if self._cached_time_interval is not None:
@@ -233,20 +219,10 @@ class TKGDataset(Dataset):
         target_idx = self.target_indices[idx]
 
         history_indices = self._get_history_indices(target_idx)
-        current_history_len = len(history_indices)
-
-        history = self.msg_graph.get_history(
-            idx=target_idx,
-            history_len=current_history_len,
-            dilate_len=self.dilate_len,
-        )
+        history = [self.msg_graph.get_snapshot(i) for i in history_indices]
 
         target = self.msg_graph.get_snapshot(target_idx)
         target_quads = self.msg_graph.get_quadruples_at(target_idx)
-        history_quads = [
-            self.msg_graph.get_quadruples_at(history_idx)
-            for history_idx in history_indices
-        ]
         history_times = [self.joint_times[i] for i in history_indices]
         target_time = self.joint_times[target_idx]
 
@@ -268,7 +244,7 @@ class TKGDataset(Dataset):
             history,
             target,
             target_quads,
-            history_quads,
+            None,  # Keep the eight-field layout used by external snapshot diagnostics.
             history_times,
             target_time,
             global_history,
@@ -277,26 +253,7 @@ class TKGDataset(Dataset):
 
     @staticmethod
     def collate_fn(batch):
-        (
-            histories,
-            targets,
-            target_quads,
-            history_quads,
-            history_times,
-            target_times,
-            global_histories,
-            global_history_times,
-        ) = zip(*batch)
-        return (
-            list(histories),
-            list(targets),
-            list(target_quads),
-            list(history_quads),
-            list(history_times),
-            list(target_times),
-            list(global_histories),
-            list(global_history_times),
-        )
+        return tuple(list(column) for column in zip(*batch, strict=True))
 
     def get_loader(self, batch_size: int = 1, num_workers: int = 0) -> DataLoader:
         return DataLoader(

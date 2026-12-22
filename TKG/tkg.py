@@ -1,4 +1,3 @@
-from itertools import groupby
 from typing import List
 import os
 import torch
@@ -67,10 +66,11 @@ class TemporalKnowledgeGraph:
         self.add_inverse = add_inverse
         self.num_rels = num_rels * 2 if add_inverse else num_rels
 
-        if not quadruples:
+        if len(quadruples) == 0:
             self.quadruples = torch.empty((0, 4), dtype=torch.long)
             self.snapshots = []
             self.snapshot_times = []
+            self._snapshot_quads = ()
             return
 
         if torch.is_tensor(quadruples):
@@ -91,17 +91,14 @@ class TemporalKnowledgeGraph:
 
         order = torch.argsort(quads_t[:, 3], stable=True)
         self.quadruples = quads_t[order].contiguous()
-        self.snapshots, self.snapshot_times = self.build_snapshots(self.quadruples)
+        self.snapshots, self.snapshot_times, self._snapshot_quads = self._build_snapshots()
 
-    def build_snapshots(self, quadruples_tensor: torch.Tensor):
-        if quadruples_tensor.numel() == 0:
-            return [], []
-
+    def _build_snapshots(self):
         unique_times, counts = torch.unique_consecutive(
-            quadruples_tensor[:, 3], return_counts=True
+            self.quadruples[:, 3], return_counts=True
         )
         snapshot_times = unique_times.tolist()
-        chunks = torch.split(quadruples_tensor, counts.tolist(), dim=0)
+        chunks = torch.split(self.quadruples, counts.tolist(), dim=0)
 
         snapshots = []
         seen_before = torch.zeros(self.num_nodes, dtype=torch.bool)
@@ -114,18 +111,11 @@ class TemporalKnowledgeGraph:
             # Cumulative entity visibility strictly through this snapshot (<= this snapshot's timestamp)
             snap.seen_entities_through = seen_before
             snapshots.append(snap)
-        return snapshots, snapshot_times
+        return snapshots, snapshot_times, chunks
 
     def get_quadruples_at(self, idx: int) -> torch.Tensor:
-        snapshot = self.snapshots[idx]
-        tim = self.snapshot_times[idx]
-
-        src = snapshot.edge_index[0]
-        dst = snapshot.edge_index[1]
-        rel = snapshot.edge_attr
-        tim_col = torch.full_like(src, tim)
-
-        return torch.stack([src, rel, dst, tim_col], dim=1)  # [E, 4]
+        """Return the stable [E, 4] view into chronological storage. Clone before editing."""
+        return self._snapshot_quads[idx]
 
     @property
     def num_snapshots(self):

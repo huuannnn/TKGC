@@ -1054,7 +1054,7 @@ class AblationMechanismCollector:
                 (
                     history_graphs,
                     target_quads,
-                    _history_triples,
+                    _,
                     history_times,
                     target_time,
                     global_history,
@@ -1264,14 +1264,12 @@ class AblationMechanismCollector:
                             comp.use_residual_tail_facet = True
                             pair_enc = getattr(model.ent_decoder, "encode_pair_representations", None)
                             snaps_g = list(global_history)[-model.max_global_len :] if global_history else list(history_graphs)
-                            snaps_l = list(history_graphs)[-model.L :]
                             dyn_e = aux.get("relation_dynamics_emb", rel_state_q)
                             q_sub_u, q_rel_u, fb_u, _ = comp(
                                 ent_norm=ent_state,
                                 rel_norm=rel_state_q,
                                 dynamics_emb=dyn_e,
                                 log_kernel=aux["evidence_log_kernel"],
-                                local_history=snaps_l,
                                 global_history=snaps_g,
                                 pair_queries=aux["_qual_pair_queries"],
                                 pair_encoder=pair_enc,
@@ -1334,7 +1332,7 @@ class AblationMechanismCollector:
                         )
                         if win_topo is not None and win_topo.get("role_topo") is not None:
                             rt = win_topo["role_topo"]
-                            src_e, rel_e, dst_e, tau_e = win_topo["events"]
+                            _, rel_e, _, tau_e = win_topo["events"]
                             ew = k_det[rel_e, tau_e].to(torch.float64)
                             n_ur = int(rt["n_u"])
                             rd_w = ew.new_zeros(n_ur).index_add(0, rt["rd_inv"], ew)

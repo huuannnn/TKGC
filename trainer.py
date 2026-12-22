@@ -138,7 +138,7 @@ class Trainer:
                 history_graph_batches,
                 _target_graph_batches,
                 target_quad_batches,
-                _history_quad_batches,
+                _,
                 history_time_batches,
                 target_time_batches,
                 global_history_batches,
@@ -172,13 +172,13 @@ class Trainer:
             raw_target_quads = cached_q[2]
         else:
             raw_target_quads = src_quads.to(device=self.device, dtype=torch.long)
-            if len(self._quads_device_cache) < 2048:
+            # An inference-only device copy cannot be saved for a later backward.
+            if not torch.is_inference(raw_target_quads) and len(self._quads_device_cache) < 2048:
                 self._quads_device_cache[q_id] = (
                     src_quads,
                     src_quads._version,
                     raw_target_quads,
                 )
-        history_triples = raw_target_quads[:0]
 
         history_times = history_time_batches[0] if history_time_batches is not None else None
         target_time = target_time_batches[0] if target_time_batches is not None else None
@@ -194,7 +194,7 @@ class Trainer:
         return (
             history_graphs,
             raw_target_quads,
-            history_triples,
+            None,  # Preserve positional unpacking in diagnostic scripts.
             history_times,
             target_time,
             global_history,
@@ -210,7 +210,7 @@ class Trainer:
         (
             history_graphs,
             target_quads,
-            history_triples,
+            _,
             history_times,
             target_time,
             global_history,
@@ -226,7 +226,6 @@ class Trainer:
         out = self.model(
             history_graphs=history_graphs,
             target_quads=target_quads,
-            history_triples=history_triples,
             history_times=history_times,
             target_time=target_time,
             global_history=global_history,
@@ -727,16 +726,6 @@ class Trainer:
 
     def _get_relation_filter_answers(self, quads: torch.Tensor, rel_answers: dict) -> list[set[int]]:
         return RankingEvaluator.lookup_relation_answers(quads, rel_answers)
-
-    @staticmethod
-    def _compute_raw_and_filtered_ranks(scores, targets, filter_answers=None):
-        raw_ranks = compute_raw_ranks(scores, targets)
-        filtered_ranks = (
-            raw_ranks
-            if filter_answers is None
-            else compute_filtered_ranks(scores, targets, filter_answers)
-        )
-        return raw_ranks, filtered_ranks
 
     def _log_filter_metrics(self, name: str, metrics: dict) -> None:
         self.logger.log(

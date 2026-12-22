@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from itertools import islice
 import contextlib
-import inspect
 import math
 import os
 from pathlib import Path
@@ -14,7 +13,7 @@ import matplotlib as mpl
 import matplotlib.pyplot as plt
 from matplotlib.gridspec import GridSpec, GridSpecFromSubplotSpec
 from matplotlib.lines import Line2D
-from matplotlib.patches import Arc, Circle, FancyArrowPatch, Patch, Rectangle, Wedge
+from matplotlib.patches import Arc, Circle, FancyArrowPatch, Patch, Wedge
 from matplotlib.ticker import MaxNLocator
 import numpy as np
 import torch
@@ -292,7 +291,7 @@ class PredictionCaseAnalyzer:
         plt.tight_layout()
         plt.show()
 
-        fig, axes = plt.subplots(1, 2, figsize=(12, 4))
+        _, axes = plt.subplots(1, 2, figsize=(12, 4))
         cases_df["entity_rank"].clip(upper=max_rank_clip).hist(ax=axes[0], bins=30)
         axes[0].set_title(f"Entity rank distribution (clipped at {max_rank_clip})")
         axes[0].set_xlabel("Rank")
@@ -384,16 +383,10 @@ class PredictionCaseAnalyzer:
 class RelationDynamicsVisualizer:
     """Diagnostics and publication-ready plots for Global Relation Dynamics (`GlobalRelationDynamics`, K = 16)."""
 
-    TOTAL_LINE_COLOR = "#E53935"
-    SHADE_COLOR = "#FFE5E2"
-    BAR_COLOR = "#7D8590"
-    TEXT_COLOR = "#222222"
-
     EXPERT_DISPLAY_NAMES = ("Short", "Long", "Periodic", "Burst")
     EXPERT_SHORT = ("S", "L", "P", "B")
     EXPERT_COLORS = ("#009E73", "#6A3D9A", "#E69F00", "#CC79A7")
     EXPERT_COLORS_DARK = ("#2ECC71", "#A78BFA", "#F59E0B", "#F472B6")
-    EXPERT_STYLES = ("-.", "--", ":", (0, (3, 1, 1, 1)))
 
     RED_CMAP = mpl.colors.LinearSegmentedColormap.from_list(
         "ratk_red",
@@ -423,54 +416,6 @@ class RelationDynamicsVisualizer:
     def _clean_relation_name(name: str, width: int = 52) -> str:
         parts = [part.strip() for part in str(name).strip().split("/") if part.strip()]
         return "\n".join(textwrap.wrap(parts[-1] if parts else str(name), width=width))
-
-    @staticmethod
-    def _top_mass_mask(weights: np.ndarray, mass_threshold: float = 0.80) -> np.ndarray:
-        w = np.asarray(weights, dtype=np.float64)
-        total = w.sum()
-        if total <= 1e-12:
-            return np.zeros_like(w, dtype=bool)
-        w_norm = w / total
-        order = np.argsort(w_norm)[::-1]
-        cumsum = np.cumsum(w_norm[order])
-        k = int(min(np.searchsorted(cumsum, mass_threshold) + 1, len(w)))
-        return np.isin(np.arange(len(w)), order[:k])
-
-    @classmethod
-    def _shade_contiguous_spans(
-        cls,
-        ax,
-        x: np.ndarray,
-        mask: np.ndarray,
-        alpha: float = 0.55,
-        shade_color: Optional[str] = None,
-    ):
-        n = len(x)
-        if n == 0:
-            return
-        col = cls.SHADE_COLOR if shade_color is None else shade_color
-        # Compute exact midpoint boundaries so non-uniform or ascending lag axes shade cleanly
-        if n == 1:
-            edges = np.array([float(x[0]) - 0.5, float(x[0]) + 0.5])
-        else:
-            mids = 0.5 * (x[:-1] + x[1:])
-            left = float(x[0]) - 0.5 * float(x[1] - x[0])
-            right = float(x[-1]) + 0.5 * float(x[-1] - x[-2])
-            edges = np.concatenate(([left], mids, [right]))
-
-        in_span = False
-        start_idx = 0
-        for i in range(n):
-            if mask[i] and not in_span:
-                in_span = True
-                start_idx = i
-            elif not mask[i] and in_span:
-                in_span = False
-                lo, hi = min(edges[start_idx], edges[i]), max(edges[start_idx], edges[i])
-                ax.axvspan(lo, hi, color=col, alpha=alpha, linewidth=0, zorder=0)
-        if in_span:
-            lo, hi = min(edges[start_idx], edges[n]), max(edges[start_idx], edges[n])
-            ax.axvspan(lo, hi, color=col, alpha=alpha, linewidth=0, zorder=0)
 
     @torch.no_grad()
     def plot_profiles(
@@ -557,7 +502,7 @@ class RelationDynamicsVisualizer:
                 (
                     history_graphs,
                     target_quads,
-                    _history_triples,
+                    _,
                     history_times,
                     target_time,
                     global_history,
@@ -1145,7 +1090,7 @@ class RelationDynamicsVisualizer:
                 (
                     history_graphs,
                     target_quads,
-                    _history_triples,
+                    _,
                     history_times,
                     target_time,
                     global_history,
@@ -1661,7 +1606,7 @@ def plot_spherical_mechanism_diagnostics(
     ent_answers: dict,
     *,
     theme: str = "light",
-    layout: str = "polar",  # "polar" (1x3 circular empirical plots) or "cartesian" (1x3 CDF/density plots)
+    layout: str = "polar",
     include_schematic: bool = False,
     figsize: Optional[tuple[float, float]] = None,
     use_tex: bool = False,
@@ -1688,12 +1633,27 @@ def plot_spherical_mechanism_diagnostics(
       - `(c)` Polar Target Alignment Rose (`0°-180°`): Equal-area empirical rose (`r = sqrt(p)`) of
         paired geodesic angles to ground truth `o*` on `facet_active` queries (`Base mu_0`, `Top-alpha`, `Oracle`).
 
-    Pass `layout="cartesian"` for standard 1x3 CDF/density axes, or `include_schematic=True` for a 2x3 figure.
+    Pass `layout="cartesian"` for CDF/density axes. `layout="sphere"` shows paired
+    hemisphere maps from native traces only. The maps preserve each pole cosine
+    and tangent reference cosine, not distances between d-dimensional points.
+    Query poles use ground truth only after inference. Coordinates are available
+    in report["sphere_maps"] and can be redrawn without a second forward pass.
     """
     if theme not in {"light", "dark"}:
         raise ValueError(f"Unsupported theme={theme!r}; expected 'light' or 'dark'.")
-    if layout not in {"polar", "cartesian"}:
-        raise ValueError(f"Unsupported layout={layout!r}; expected 'polar' or 'cartesian'.")
+    if layout not in {"polar", "cartesian", "sphere"}:
+        raise ValueError(f"Unsupported layout={layout!r}")
+    maps = layout == "sphere"
+    if maps:
+        from spherical_figure import (
+            entry_radii, facet_coordinates, paired_coordinates, plot_spherical_maps, transport_coordinates,
+        )
+        if include_schematic:
+            raise ValueError("The sphere layout only supports empirical observations.")
+        message_coords = []
+        transport_coords, transport_errors, near_flags = [], [], []
+        query_coords = []
+        query_ids = []
     if rgcn_layers not in {"rgcn1", "all"}:
         raise ValueError(f"Unsupported rgcn_layers={rgcn_layers!r}; expected 'rgcn1' or 'all'.")
 
@@ -1709,10 +1669,12 @@ def plot_spherical_mechanism_diagnostics(
     rgcn_modules: list[tuple[str, torch.nn.Module]] = [("rgcn1", local_ext.rgcn1)]
     if rgcn_layers == "all" and hasattr(local_ext, "rgcn"):
         rgcn_modules = [("rgcn", local_ext.rgcn), ("rgcn1", local_ext.rgcn1)]
-    prev_capture_flags = {
-        name: bool(getattr(mod, "capture_transport_trace", False))
-        for name, mod in rgcn_modules
-    }
+    # The model toggles both layers during qualitative inference.
+    previous_trace = [
+        (m, m.capture_transport_trace, m.last_transport_trace)
+        for m in (local_ext.rgcn1, getattr(local_ext, "rgcn", None))
+        if hasattr(m, "capture_transport_trace") and hasattr(m, "last_transport_trace")
+    ]
 
     reg_eval = HistoricalRegimeEvaluator(dataset=dataset)
     d = int(model.embedding_dim)
@@ -1782,7 +1744,6 @@ def plot_spherical_mechanism_diagnostics(
     lat_hist_bins = np.linspace(-90.0, 90.0, 37)  # 5-deg bins for crisp polar rose & density plots
     hist_lat_pre_counts = np.zeros(len(lat_hist_bins) - 1, dtype=np.int64)
     hist_lat_post_counts = np.zeros(len(lat_hist_bins) - 1, dtype=np.int64)
-    rng_sample = np.random.default_rng(2026)
 
     def _make_rgcn_post_hook(_layer_name: str):
         def _post_hook(mod, _inp, _out):
@@ -1797,6 +1758,8 @@ def plot_spherical_mechanism_diagnostics(
 
             tr = getattr(mod, "last_transport_trace", None)
             if tr is None:
+                if maps:
+                    raise RuntimeError(f"Missing native transport trace for {_layer_name}")
                 return
             et = tr["edge_type"]
             if et.numel() == 0:
@@ -1806,6 +1769,12 @@ def plot_spherical_mechanism_diagnostics(
             m_post = tr["msg_post_transport"].detach().float()
             u_pole = tr["u_pole"].detach().float()
             poles_e = u_pole[et]
+            if maps:
+                message_coords.append(paired_coordinates(poles_e, tr["x_dst"], x_pre, m_post, norm_eps))
+                coords, errors, flags = transport_coordinates(tr, norm_eps)
+                transport_coords.append(coords)
+                transport_errors.append(errors)
+                near_flags.append(flags)
 
             pole_sd_err = float((u_pole.norm(dim=-1) / sqrt_d - 1.0).abs().max().item())
             max_pole_norm_sd_err = max(max_pole_norm_sd_err, pole_sd_err)
@@ -1966,6 +1935,8 @@ def plot_spherical_mechanism_diagnostics(
     hooks = []
     model.eval()
     try:
+        if maps:
+            radii = entry_radii(model)
         if supports_native_trace:
             for lname, mod in rgcn_modules:
                 mod.capture_transport_trace = True
@@ -1978,7 +1949,7 @@ def plot_spherical_mechanism_diagnostics(
             (
                 history_graphs,
                 target_quads,
-                _history_triples,
+                _,
                 history_times,
                 target_time,
                 global_history,
@@ -2020,6 +1991,9 @@ def plot_spherical_mechanism_diagnostics(
                     "`_qual_q_sub_state`, or `_qual_q_rel_state`."
                 )
 
+            if maps and ("comp_pair_ent_score" not in aux or bundle is None
+                         or bundle.get("precomputed_eta_comp") is None):
+                raise RuntimeError("Sphere maps require native base scores and base directions.")
             # Never fallback posterior score as base score
             if "comp_pair_ent_score" in aux:
                 base_pair = aux["comp_pair_ent_score"]
@@ -2050,6 +2024,8 @@ def plot_spherical_mechanism_diagnostics(
             )
             if not all(causality.values()):
                 causality_violations = causality_violations + 1
+                if maps:
+                    raise RuntimeError(f"Invalid history or facet indexing in batch {num_seen_batches}")
 
             cand_sd_err = float((ent_state.detach().float().norm(dim=-1) / sqrt_d - 1.0).abs().max().item())
             max_candidate_norm_sd_err = max(max_candidate_norm_sd_err, cand_sd_err)
@@ -2205,6 +2181,7 @@ def plot_spherical_mechanism_diagnostics(
                                     pre_tilt_eps_list.append(q_eps_pre[fin_tv])
 
             valid_eta0 = eta_0_norm > norm_eps
+            valid_entity = ent_state.detach().float().norm(dim=-1) > norm_eps
             mu_0_unit = F.normalize(eta_0_q, dim=-1)
 
             rn_neg = mask_filtered_scores(raw_reweighted_s, targets, flt, strict=True)
@@ -2220,8 +2197,8 @@ def plot_spherical_mechanism_diagnostics(
             cos_imp = (mu_0_unit * imp_u).sum(dim=-1).clamp(-1.0, 1.0)
             ang_tgt_deg = torch.rad2deg(torch.acos(cos_tgt)).cpu().numpy().astype(np.float64)
             ang_imp_deg = torch.rad2deg(torch.acos(cos_imp)).cpu().numpy().astype(np.float64)
-            ang_tgt_deg[~valid_eta0.cpu().numpy()] = np.nan
-            ang_imp_deg[~valid_eta0.cpu().numpy()] = np.nan
+            ang_tgt_deg = np.where((valid_eta0 & valid_entity[targets]).cpu().numpy(), ang_tgt_deg, np.nan)
+            ang_imp_deg = np.where((valid_eta0 & valid_entity[imp_ids]).cpu().numpy(), ang_imp_deg, np.nan)
 
             t_nr_med = norm_ratio_median_cpu[tgt_cpu]
             i_nr_med = norm_ratio_median_cpu[imp_cpu]
@@ -2249,6 +2226,10 @@ def plot_spherical_mechanism_diagnostics(
                 )
                 reversal_verified_dist_list.append(rev_ok.astype(np.float64))
 
+            if maps:
+                # Keep query order, including inactive and degenerate rows.
+                batch_coords = np.full((bsz_q, 3, 3), np.nan)
+                query_ids.append(target_quads[:, :4].detach().cpu().numpy())
             has_valid_q = np.zeros(bsz_q, dtype=bool)
             gt_in_pool_q = np.zeros(bsz_q, dtype=bool)
             prior_f_mass_q = np.zeros(bsz_q, dtype=np.float64)
@@ -2389,11 +2370,23 @@ def plot_spherical_mechanism_diagnostics(
                         j_post = log_facets_c.masked_fill(~vdir_f, float("-inf")).argmax(dim=1)
                         ang_post = torch.rad2deg(torch.acos(cos_f_all[ar_d, j_post])).cpu().numpy().astype(np.float64)
 
+                        invalid_target = ~valid_entity[tgt_v].cpu().numpy()
+                        ang_oracle, ang_prior, ang_post = (
+                            np.where(invalid_target, np.nan, angles) for angles in (ang_oracle, ang_prior, ang_post)
+                        )
+                        if maps:
+                            active_coords = facet_coordinates(
+                                tgt_ehat, q_sub_state[q2p[iq_v]], eta_0_q[iq_v],
+                                f_eta, f_loga, f_val, norm_eps,
+                            )
+                            batch_coords = with_rows(batch_coords, iq_v_np, active_coords)
                         ang_nearest_facet_active_list.append(ang_oracle)
                         ang_top_prior_facet_active_list.append(ang_prior)
                         ang_top_post_facet_active_list.append(ang_post)
                         half_peak_nearest_active_list.append(hw_oracle)
 
+            if maps:
+                query_coords.append(batch_coords)
             has_valid_facet_all_list.append(has_valid_q.astype(np.int64))
             gt_in_facet_pool_all_list.append(gt_in_pool_q.astype(np.int64))
             prior_facet_mass_all_list.append(prior_f_mass_q)
@@ -2403,11 +2396,9 @@ def plot_spherical_mechanism_diagnostics(
     finally:
         for h in hooks:
             h.remove()
-        for lname, mod in rgcn_modules:
-            if hasattr(mod, "capture_transport_trace"):
-                mod.capture_transport_trace = prev_capture_flags[lname]
-            if hasattr(mod, "last_transport_trace"):
-                mod.last_transport_trace = None
+        for mod, capture, trace in previous_trace:
+            mod.capture_transport_trace = capture
+            mod.last_transport_trace = trace
         model.train(was_training)
 
     if num_evaluated_queries == 0:
@@ -2484,9 +2475,10 @@ def plot_spherical_mechanism_diagnostics(
         eval_coverage = 1.0 if not is_partial else float("nan")
 
     full_test_verified = (
-        (not is_partial)
-        and (num_skipped_queries == 0)
-        and (expected_queries is None or num_evaluated_queries == expected_queries)
+        not is_partial and getattr(dataset, "mode", None) == "test"
+        and expected_batches == num_seen_batches == num_processed_batches
+        and expected_queries == num_seen_queries == num_evaluated_queries
+        and num_skipped_queries == num_skipped_batches == causality_violations == 0
     )
 
     mrr_raw_reweighted = float(np.mean(1.0 / r_rawn))
@@ -2584,6 +2576,7 @@ def plot_spherical_mechanism_diagnostics(
 
     idx_active_lookup = np.where(has_facet_mask, np.cumsum(has_facet_mask, dtype=np.int64) - 1, -1)
 
+    all_angles = np.stack([ang_base_active, ang_nearest_active, ang_top_prior_active], axis=1)
     for reg in regime_order:
         m_reg = regimes_arr == reg
         n_reg = int(np.sum(m_reg))
@@ -2605,11 +2598,11 @@ def plot_spherical_mechanism_diagnostics(
         n_act_reg = int(np.sum(act_in_reg))
         act_local_ids = idx_active_lookup[act_in_reg]
 
-        fin_base_act = ang_base_all[act_in_reg]
-        fin_base_act = fin_base_act[np.isfinite(fin_base_act)]
-        med_base_act_reg = float(np.median(fin_base_act)) if fin_base_act.size > 0 else float("nan")
-        med_near_act_reg = float(np.median(ang_nearest_active[act_local_ids])) if n_act_reg > 0 else float("nan")
-        med_prior_act_reg = float(np.median(ang_top_prior_active[act_local_ids])) if n_act_reg > 0 else float("nan")
+        paired = all_angles[act_local_ids]
+        paired = paired[np.isfinite(paired).all(axis=1)]
+        med_base_act_reg, med_near_act_reg, med_prior_act_reg = (
+            np.median(paired, axis=0) if len(paired) else np.full(3, np.nan)
+        )
 
         regime_statistics[reg] = {
             "count": n_reg,
@@ -2638,11 +2631,26 @@ def plot_spherical_mechanism_diagnostics(
     macro_mrr_base = float(np.mean(present_regime_mrr_base)) if present_regime_mrr_base else float("nan")
     macro_mrr_post = float(np.mean(present_regime_mrr_post)) if present_regime_mrr_post else float("nan")
 
+    sphere_maps = None
+    if maps:
+        if not supports_native_trace:
+            raise RuntimeError("Native RGCN traces required for sphere maps.")
+        triplets = np.concatenate(query_coords)
+        sphere_maps = dict(
+            radii=radii, messages=np.concatenate(message_coords) if message_coords else np.empty((0, 2, 3)),
+            transport=np.concatenate(transport_coords) if transport_coords else np.empty((0, 2, 3)),
+            norm_error=safe_concat_float(transport_errors),
+            near_antipodal=safe_concat_int(near_flags).astype(bool),
+            total_messages=total_msg_instances, queries=triplets[:, :2], oracle=triplets[:, 2],
+            facet_hit=gt_in_pool_mask,
+            quadruples=np.concatenate(query_ids), regimes=regimes_arr, full_test=full_test_verified,
+        )
     if diagnostics_npz_path is not None:
         npz_p = Path(diagnostics_npz_path)
         npz_p.parent.mkdir(parents=True, exist_ok=True)
         np.savez_compressed(
             str(npz_p),
+            **{f"sphere_{k}": v for k, v in (sphere_maps or {}).items()},
             ranks_raw_reweighted=r_rawn,
             ranks_sphere_base=r_base,
             ranks_vmf_post=r_post,
@@ -2707,7 +2715,10 @@ def plot_spherical_mechanism_diagnostics(
         eff_figsize = (7.4, 2.28)
 
     with scienceplots_style_context(theme=theme, use_tex=use_tex) as sp_native:
-        fig = plt.figure(figsize=eff_figsize, facecolor=pal["fig_bg"])
+        if maps:
+            fig = plot_spherical_maps(sphere_maps, theme=theme, figsize=figsize, title=suptitle)
+        else:
+            fig = plt.figure(figsize=eff_figsize, facecolor=pal["fig_bg"])
         if include_schematic:
             top_edge = 0.90 if suptitle else 0.94
             bot_edge = 0.22 if layout == "polar" else 0.14
@@ -2740,7 +2751,7 @@ def plot_spherical_mechanism_diagnostics(
             )
             emp_row = 0
             lbl_emp = (r"\mathbf{(a)}", r"\mathbf{(b)}", r"\mathbf{(c)}")
-        else:
+        elif not maps:
             top_edge = 0.86 if suptitle else 0.91
             gs = GridSpec(
                 1,
@@ -3030,7 +3041,7 @@ def plot_spherical_mechanism_diagnostics(
             ax_f.set_xticklabels([r"  $o^*$", r"$45^\circ$", r"$90^\circ$", r"$135^\circ$", r"$180^\circ$"])
             ax_f.set_title(rf"${lbl_emp[2]}$ Target alignment (cov. {100*facet_coverage:.0f}%)", fontsize=8.0, pad=6.0)
             ax_f.legend(loc="upper center", bbox_to_anchor=(0.5, -0.07), ncol=1, fontsize=5.8)
-        else:
+        elif not maps:
             # =================================================================
             # CARTESIAN EMPIRICAL LAYOUT (100% Real Data, Zero Clipping)
             # =================================================================
@@ -3160,7 +3171,7 @@ def plot_spherical_mechanism_diagnostics(
             ax_f.set_title(rf"${lbl_emp[2]}$ Target alignment", loc="left", fontsize=8.1, pad=4.0)
             ax_f.set_title(f"cov. {100*facet_coverage:.0f}%", loc="right", fontsize=6.3, style="italic", color=pal["muted"], pad=4.0)
 
-        if suptitle:
+        if suptitle and not maps:
             fig.suptitle(suptitle, fontsize=9.4, fontweight="bold", color=pal["fg"], y=0.975)
 
         if include_schematic:
@@ -3200,6 +3211,8 @@ def plot_spherical_mechanism_diagnostics(
 
     fin_base_all = ang_base_all[np.isfinite(ang_base_all)]
     return {
+        "sphere_maps": sphere_maps,
+        "num_expected_batches": expected_batches,
         "num_expected_queries": expected_queries,
         "num_seen_queries": num_seen_queries,
         "num_evaluated_queries": num_evaluated_queries,
@@ -3362,6 +3375,11 @@ def format_spherical_diagnostics_table(report: dict[str, Any]) -> str:
         else ""
     )
     lines = [
+        "Expected / seen / evaluated / skipped | "
+        f"queries {report['num_expected_queries']}/{report['num_seen_queries']}/"
+        f"{report['num_evaluated_queries']}/{report['num_skipped_queries']} | "
+        f"batches {report['num_expected_batches']}/{report['num_seen_batches']}/"
+        f"{report['num_processed_batches']}/{report['num_skipped_batches']}",
         f"Coverage: {report['num_evaluated_queries']:,} queries "
         f"({100.0 * report['evaluation_coverage']:.1f}% of expected, full_split={report['full_test_split_verified']}) | "
         f"Temporal causality violations: {report['temporal_causality_violations']}",
@@ -3742,9 +3760,17 @@ class CorpusContributionAnalyzer:
             max_batches=max_batches,
             dpi=dpi,
             save_path=str(out_root / "fig1_spherical_mechanism_corpus.png"),
+            export_svg=layout == "sphere",
+            diagnostics_npz_path=str(out_root / "sphere.npz") if layout == "sphere" else None,
             show=show,
         )
         print(format_spherical_diagnostics_table(mech_report))
+        sphere_figures = {}
+        if layout == "sphere":
+            from spherical_figure import save_spherical_figures
+            sphere_figures = save_spherical_figures(
+                mech_report["sphere_maps"], out_root, theme=theme, dpi=dpi, show=show,
+            )
 
         fig_regime = plot_regime_and_gate_diagnostics(
             mech_report,
@@ -3782,6 +3808,7 @@ class CorpusContributionAnalyzer:
 
         return {
             "mechanism_report": mech_report,
+            "sphere_figures": sphere_figures,
             "regime_gate_figure": fig_regime,
             "ratk_stats": ratk_stats,
             "ratk_selected_relations": ratk_selected_rels,

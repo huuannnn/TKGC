@@ -314,7 +314,15 @@ class SnapshotCoverage:
         if t in self.seen or t not in self.expected:
             raise ValueError(f"Duplicate or unexpected snapshot {t}")
         graph = self.ds.msg_graph
-        if not torch.equal(q.cpu(), graph.get_quadruples_at(self.index[t]).cpu()):
+        # The loader reuses the graph's quadruple view. Compare against snapshot
+        # edges independently so a stale or misordered target cannot match itself.
+        snapshot = graph.get_snapshot(self.index[t])
+        rows = q.cpu()
+        if (rows.shape != (self.expected[t], 4)
+                or not torch.equal(rows[:, 0], snapshot.edge_index[0].cpu())
+                or not torch.equal(rows[:, 1], snapshot.edge_attr.cpu())
+                or not torch.equal(rows[:, 2], snapshot.edge_index[1].cpu())
+                or not bool((rows[:, 3] == t).all())):
             raise ValueError(f"Snapshot mismatch at {t}")
         histories = [(local, lt)]
         if len(batch) == 8:
