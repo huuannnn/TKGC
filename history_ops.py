@@ -116,12 +116,13 @@ def group_sort_perm_desc(group_ids: torch.Tensor, scores: torch.Tensor) -> torch
 
 
 class RangeScores:
-    """Packed pure two-tower + unified relational subgraph neural scores over historical (relation, object) pairs.
+    """Packed pure two-tower + symmetric subgraph neural scores over historical (relation, object) pairs.
 
     The scale is the square root of the encoded width. P4.2 concatenates the
     general and role vectors, giving width 2d and one dot product per candidate.
     Optional sparse subgraph interactions `subgraph=(rows, objects, delta)` fuse
-    pre-truncation Cross and Peer neural evidence directly into the pre-cut logits.
+    pre-truncation zero-centered Peer/Cross spherical inner products directly into
+    the pre-cut logits without structural presence bias.
     C9 uses the historical prior alone.
     """
 

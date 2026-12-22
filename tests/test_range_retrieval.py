@@ -251,11 +251,10 @@ class SnapshotReuseTests(unittest.TestCase):
                 self.assertTrue(math.isfinite(step['total_grad_norm']))
                 self.assertEqual(step['p81_scale'], step['supported'] / ds.range_train_mean)
                 if step['supported']:
-                    self.assertAlmostEqual(step['range_scale'], step['supported'] / step['queries'])
-                    self.assertAlmostEqual(step['range_objective'], step['range_scale'] * step['range_nll'])
-                    self.assertAlmostEqual(step['p81_range_objective'], step['p81_scale'] * step['range_nll'])
-                    self.assertAlmostEqual(step['p81_range_grad_norm'],
-                                           (step['queries'] / ds.range_train_mean) * step['range_grad_norm'])
+                    self.assertEqual(step['range_scale'], 1.)
+                    self.assertEqual(step['range_objective'], step['range_nll'])
+                    self.assertEqual(step['p81_range_objective'], step['p81_scale'] * step['range_nll'])
+                    self.assertEqual(step['p81_range_grad_norm'], step['p81_scale'] * step['range_grad_norm'])
                     self.assertTrue(math.isfinite(step['range_grad_norm']))
             self.assertTrue(torch.equal(torch.get_rng_state(), rng))
             self.assertIs(trainer._last_auxiliary, original)
@@ -283,7 +282,7 @@ class SnapshotReuseTests(unittest.TestCase):
             p5, n = trainer.loss_composer._range_nll(
                 aux['range_scores'], aux['q_to_pair'], q[:, 2], aux['retrieval_novel'])
             self.assertNotEqual(n, ds.range_train_mean)
-            (p5 * (n / len(q))).backward(retain_graph=True)
+            p5.backward(retain_graph=True)
 
             def norm(params):
                 return torch.cat([x.grad.flatten() for x in params if x.grad is not None]).norm().item()
@@ -291,7 +290,7 @@ class SnapshotReuseTests(unittest.TestCase):
             self.assertAlmostEqual(observed['range_grad_norm'], norm(model.parameters()), places=10)
             self.assertAlmostEqual(next(x['range_norm'] for x in blocks if x['block'] == 'kernel'),
                                    norm(kernel), places=10)
-            self.assertAlmostEqual(observed['range_objective'], parts['range_objective'].item(), places=12)
+            self.assertEqual(observed['range_objective'], parts['range_objective'].item())
             model.zero_grad(set_to_none=True)
             (p5 * (n / ds.range_train_mean)).backward(retain_graph=True)
             self.assertAlmostEqual(observed['p81_range_grad_norm'], norm(model.parameters()), places=10)
@@ -727,10 +726,8 @@ class RangeTests(unittest.TestCase):
             traced, _ = loss(None, rel, q, extra)
             torch.testing.assert_close(traced, total, rtol=0, atol=0)
             if count:
-                self.assertAlmostEqual(parts['range_objective'].item(),
-                                       parts['range_nll'].item() * count / len(q), places=6)
-                torch.testing.assert_close(trace['range_objective'],
-                                           parts['range_nll'] * (count / len(q)))
+                self.assertEqual(parts['range_objective'].item(), parts['range_nll'].item())
+                torch.testing.assert_close(trace['range_objective'], parts['range_nll'])
                 terms.append(total - parts['predictive'])
             else:
                 self.assertIsNone(trace['range_objective'])
@@ -738,8 +735,8 @@ class RangeTests(unittest.TestCase):
                 self.assertEqual(parts['range_objective'].item(), 0.)
                 torch.testing.assert_close(total, parts['predictive'], rtol=0, atol=0)
         logits = self.query @ self.keys[:3].T
-        first = (logits[2].logsumexp(0) - logits[2, 1]) / 1
-        second = 2 * (logits[1, [0, 2]].logsumexp(0) - logits[1, 2]) / 4
+        first = logits[2].logsumexp(0) - logits[2, 1]
+        second = 2 * (logits[1, [0, 2]].logsumexp(0) - logits[1, 2]) / 3
         reference = (first + second) / len(batches)
         value = sum(terms) / len(batches)
         torch.testing.assert_close(value, reference)
@@ -1048,9 +1045,8 @@ class RangeTests(unittest.TestCase):
             p = bundle['facet_log_alpha'][two, order].exp() / bundle['tier_weights'][two, 1]
             lag = comp.lag_emb.weight
             lag_mean = 0.25 * lag[1] + 0.75 * lag[0]
-            torch.testing.assert_close(gate_in[0, 32:40],
-                                       0.25 * ent[1] + 0.75 * ent[2] + lag_mean + p @ h[:2])
-            torch.testing.assert_close(gate_in[1, 32:40], ent[4] + lag_mean + h[2])
+            torch.testing.assert_close(gate_in[0, 32:40], lag_mean + p @ h[:2])
+            torch.testing.assert_close(gate_in[1, 32:40], lag_mean + h[2])
             # Gate cancels out of the conditional score. The singleton must
             # still send a gradient to its state via the gate itself.
             log_odds = bundle['facet_log_alpha'][two, 0] - bundle['facet_log_alpha'][two, 1]
@@ -1684,9 +1680,7 @@ class RangeTests(unittest.TestCase):
             torch.testing.assert_close(loss.detach(), components['predictive'] + components['range_objective'])
             self.assertNotIn('range_train_mean', aux)
             self.assertNotIn('range_eligible', aux)
-            torch.testing.assert_close(
-                components['range_objective'], components['range_nll'] * (2.0 / len(q)), rtol=1e-6, atol=1e-6
-            )
+            torch.testing.assert_close(components['range_objective'], components['range_nll'], rtol=0, atol=0)
             no_novel = dict(aux, retrieval_novel=torch.zeros_like(aux['retrieval_novel']))
             skipped, skipped_parts = trainer.loss_composer(None, rel, q, no_novel)
             self.assertEqual(skipped_parts['range_supported_count'].item(), 0)
@@ -1719,7 +1713,7 @@ class RangeTests(unittest.TestCase):
             trainer._run_epoch([batch], 'toy', train=True)
             self.assertIn('supported novel 2/6', messages[-1])
 
-    def test_orthogonal_persistence_innovation_decoder_and_unified_subgraph_range(self):
+    def test_decoupled_subgraph_compatibility_horizon_memory_and_clean_persistence(self):
         ns = notebook_model()
         with torch.random.fork_rng():
             torch.manual_seed(17)
@@ -1737,44 +1731,51 @@ class RangeTests(unittest.TestCase):
                 edge_index=torch.tensor([[0, 0, 4, 5, 5, 6], [1, 2, 2, 1, 3, 4]]),
                 edge_attr=torch.tensor([0, 1, 0, 0, 0, 0]),
             )
-            ent = ns['spherical_project'](torch.randn(7, 8, dtype=torch.double))
+            ent = ns['spherical_project'](torch.randn(7, 8, dtype=torch.double, requires_grad=True))
             rel = ns['spherical_project'](torch.randn(2, 8, dtype=torch.double))
-            pairs = torch.tensor([[0, 0]])
+            pairs = torch.tensor([[0, 0], [5, 0]])
             log_k = torch.zeros(2, 1, dtype=torch.double)
 
             q_sub, q_rel, bundle, diag = comp(
                 ent, rel, rel, log_k, [snap], pairs, decoder.encode_pair_representations
             )
-            # 1. Verify exact parameter invariance (zero new parameters added)
-            comp_yago = ns['Model'](
-                num_nodes=10623, num_rels=20, embedding_dim=32, L=2, max_global_len=16,
-                inductive_kwargs=ns['model_config']['inductive_kwargs'],
-            )
-            self.assertEqual(sum(p.numel() for p in comp_yago.parameters() if p.requires_grad), 557002)
+            # 1. K-horizon entity memory remains strictly on S_d (||q_sub|| == sqrt(d))
+            torch.testing.assert_close(q_sub.norm(dim=-1), ent.new_full((2,), math.sqrt(8.0)))
 
-            # 2. Verify Unified Subgraph Range fuses pre-truncation Cross (entity 2) and Peer (entity 3) into Range logits
+            # 2. Zero-centered decoupled subgraph towers participate in pre-cut Range without polluting kernel_potential[-1]!
             scores = diag['range_scores']
-            found, pos = scores.locate(torch.tensor([0, 0, 0]), torch.tensor([2, 3, 4]))
-            self.assertEqual(found.tolist(), [0, 1, 2])
             range_loss, cnt = TKGLossComposer._range_nll(
                 scores, torch.tensor([0]), torch.tensor([3]), torch.tensor([True])
             )
             self.assertEqual(cnt, 1)
-            head_grad, = torch.autograd.grad(range_loss, comp.kernel_potential[-1].weight, retain_graph=True)
-            # Cross (row 1) and Peer (row 2) heads both participate directly in pre-cut Range logits!
-            self.assertGreater(head_grad[1].norm().item(), 0.)
-            self.assertGreater(head_grad[2].norm().item(), 0.)
-            torch.testing.assert_close(head_grad[0], torch.zeros_like(head_grad[0]))
+            q_grad, p_grad, c_grad, pot_head_grad, mem_grad = torch.autograd.grad(
+                range_loss,
+                (
+                    comp.subgraph_query_proj[-1].weight,
+                    comp.subgraph_peer_proj[-1].weight,
+                    comp.subgraph_cross_proj[-1].weight,
+                    comp.kernel_potential[-1].weight,
+                    comp.horizon_ent_proj[0].weight,
+                ),
+                retain_graph=True,
+                allow_unused=True,
+            )
+            self.assertGreater(q_grad.norm().item(), 0.)
+            self.assertGreater(p_grad.norm().item(), 0.)
+            self.assertGreater(c_grad.norm().item(), 0.)
+            self.assertGreater(mem_grad.norm().item(), 0.)
+            # Decoupled: Range NLL never contaminates the 3-channel facet potential head!
+            self.assertIsNone(pot_head_grad)
 
             # 3. Verify full-sphere Base + Facet mixture decoding consistency (dense == sparse, sum_o P == 1)
-            dense_post, comp_logits = decoder.forward_facets(q_sub, q_rel, ent, bundle)
-            p_ans = torch.zeros(7, dtype=torch.long)
-            o_ans = torch.arange(7, dtype=torch.long)
+            dense_post, _ = decoder.forward_facets(q_sub, q_rel, ent, bundle)
+            p_ans = torch.tensor([0, 0, 0, 1, 1])
+            o_ans = torch.tensor([1, 2, 3, 2, 4])
             sparse_post, _, _ = decoder.forward_facets_sparse_targets(
                 q_sub, q_rel, ent, p_ans, o_ans, facet_bundle=bundle
             )
-            torch.testing.assert_close(sparse_post, dense_post[0])
-            torch.testing.assert_close(dense_post[0].exp().sum(), ent.new_tensor(1.0))
+            torch.testing.assert_close(sparse_post, dense_post[p_ans, o_ans])
+            torch.testing.assert_close(dense_post.exp().sum(dim=-1), ent.new_ones(2))
 
 
 if __name__ == '__main__':

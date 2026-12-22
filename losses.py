@@ -143,9 +143,8 @@ class TrueAnswerMasker:
 class TKGLossComposer(nn.Module):
     """Pure Predictive NLL Objective (Zero Auxiliary Temporal KL Losses):
         `L_RELATE(theta) = L_post + gamma * L_base + lambda_r * L_rel + L_range`
-    `L_range` normalizes the pre-cut unified-subgraph Range NLL by full snapshot batch size `1 / N`
-    (matching `L_post` and `L_base` so rare novel events do not amplify retrieval gradients by `N / |I|`).
-    P7.1 supervises Base on every row over `E \\ ((True_t(q_i) U O_{s_i,r_i}^{win}(< t)) \\ {o_i})` with `1 / N`.
+    P7 adds the P5 mean over eligible Range rows in the current snapshot.
+    P7.1 supervises Base on every row with a fixed 1/N denominator.
 
     Components & Exact Gradient Scope:
     - `L_post` : Filtered mixture NLL `-log P_post(o_i | q_i, E_i) = -log P_post(o_i | q_i) + log P_post(E_i | q_i)`
@@ -644,28 +643,20 @@ class TKGLossComposer(nn.Module):
                 raise ValueError("Range supervision requires full-history retrieval_novel labels")
             novel = aux["retrieval_novel"]
             trace = aux.get("loss_trace")
-            range_mean_nll, count = self._range_nll(
+            range_loss, count = self._range_nll(
                 aux["range_scores"], q_to_pair, target_ent, novel, trace=trace
-            )
-            # Scale by count / N so L_range uses the exact 1 / N snapshot MLE denominator
-            # alongside L_post and L_base, eliminating N / count gradient amplification!
-            n_batch = max(int(target_ent.numel()), 1)
-            range_obj = (
-                range_mean_nll * (float(count) / float(n_batch))
-                if range_mean_nll is not None
-                else None
             )
             components["range_novel_count"] = novel.sum()
             components["range_supported_count"] = novel.new_tensor(count, dtype=torch.long)
             components["range_nll"] = (
-                range_mean_nll.detach() if range_mean_nll is not None else total_loss.new_full((), torch.nan)
+                range_loss.detach() if range_loss is not None else total_loss.new_full((), torch.nan)
             )
-            components["range_objective"] = range_obj.detach() if range_obj is not None else zero
+            components["range_objective"] = range_loss.detach() if range_loss is not None else zero
             if trace is not None:
                 # Only the fixed-checkpoint gradient probe retains these graph references.
-                trace.update(post=post_nll, range_objective=range_obj)
-            if range_obj is not None:
-                total_loss = total_loss + range_obj
+                trace.update(post=post_nll, range_objective=range_loss)
+            if range_loss is not None:
+                total_loss = total_loss + range_loss
 
         for aux_key, weight in self.auxiliary_weights.items():
             term = aux.get(aux_key, zero)
