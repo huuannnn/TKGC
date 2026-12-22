@@ -303,7 +303,8 @@ def summarize_retrieval(observations, report, raw_num_rels):
     info = report["coverage"]
     if info["evaluated"] != len(rows):
         raise ValueError("Retrieval coverage and filtered ranks differ")
-    label = "Full Test Split" if info["full"] else "Partial Test Evaluation"
+    split = "Validation" if info["split"] == "valid" else "Test"
+    label = f"Full {split} Split" if info["full"] else f"Partial {split} Evaluation"
     lines = [f"{label} | expected/seen/evaluated/skipped | "
              f"queries {info['expected']}/{info['seen']}/{info['evaluated']}/{info['skipped']} | "
              f"batches {info['batches_expected']}/{info['batches_seen']}/"
