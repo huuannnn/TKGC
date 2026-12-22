@@ -225,6 +225,67 @@ class SnapshotReuseTests(unittest.TestCase):
             self.assertEqual(test[0][4], [10, 40])
             self.assertEqual(test[0][7], [20, 40, 70])
 
+    def test_p6_base_uses_detached_same_responsibilities_and_fixed_denominator(self):
+        loss_fn = TKGLossComposer()
+        base = torch.tensor([1., 2., 3., 4.], dtype=torch.double, requires_grad=True)
+        post = torch.tensor([0.4, 0.8, 0.4, 0.5], dtype=torch.double, requires_grad=True).log()
+        same = torch.tensor([math.log(0.8), math.log(0.1), -math.inf],
+                            dtype=torch.double, requires_grad=True)
+        targets = torch.tensor([4, 2, 4, 1])
+        aux = dict(q_to_pair=torch.tensor([0, 0, 0, 1]), ans_pair_idx=torch.tensor([0, 0, 1]),
+                   ans_ent_idx=torch.tensor([2, 4, 1]), ans_same_log_prob=same,
+                   comp_pair_ent_score=torch.zeros(2, 5), window_repeat_pairs=torch.tensor([[0, 2]]))
+        actual = loss_fn._non_copy_em_weighted_base_nll(base, post, aux, targets)
+        weights = torch.tensor([0.75, 0., 0.75, 1.], dtype=torch.double)
+        torch.testing.assert_close(actual, (weights * base).sum() / 4)
+        grad, g_same, g_post = torch.autograd.grad(actual, (base, same, post), allow_unused=True)
+        torch.testing.assert_close(grad, weights / 4)
+        self.assertIsNone(g_same)
+        self.assertIsNone(g_post)
+        del aux['ans_same_log_prob']
+        with self.assertRaisesRegex(ValueError, 'Missing decoded Same'):
+            loss_fn._non_copy_em_weighted_base_nll(base, post, aux, targets)
+        aux['no_facet_mixture'] = True
+        torch.testing.assert_close(loss_fn._non_copy_em_weighted_base_nll(base, post, aux, targets),
+                                   base.mean())
+
+    def test_p6_same_contribution_and_loss_agree_across_decoder_paths(self):
+        ns = notebook_model()
+        ds = TKGDataset(**self.cfg)
+        batch = ds.collate_fn([ds[1]])
+        logger = SimpleNamespace(get_log_dir=lambda: self.root, log=lambda *args: None)
+        cfg = ns['model_config']
+        # Force residual facets while keeping repeated and simultaneous novel answers.
+        cfg['inductive_kwargs'].update(max_facets=5)
+        with torch.random.fork_rng():
+            torch.manual_seed(17)
+            model = ns['Model'].from_config(cfg, self.cfg, ds.num_nodes, ds.num_rels).double()
+            trainer = Trainer(model, logger, cfg, dict(ns['train_config'], device='cpu'), self.cfg)
+            results = []
+            for pair_only, sparse in ((True, True), (True, False), (False, False)):
+                torch.manual_seed(29)
+                ent, rel, q = trainer._forward_batch(batch, return_pair_only=pair_only,
+                                                     sparse_loss_targets=sparse)
+                aux = trainer._last_auxiliary
+                self.assertGreater(aux['query_trunc_tail_mass_mean'].item(), 0.)
+                same = trainer.loss_composer._same_target_log_prob(aux, q[:, 2])
+                self.assertFalse(same.requires_grad)
+                self.assertTrue(torch.isfinite(same).any())
+                if not sparse:
+                    active, eta, valid, same_flat, log_z, entities = aux['same_facet_terms']
+                    # Independent dense marginal over all objects, including residuals.
+                    probabilities = ((eta[valid] @ entities.T) / math.sqrt(eta.size(-1))).softmax(-1)
+                    pair_ids = active[:, None].expand_as(valid)[valid]
+                    marginal = probabilities.new_zeros(len(q), ds.num_nodes).index_add(
+                        0, pair_ids, probabilities * same_flat.exp()[:, None])
+                    torch.testing.assert_close(same.exp(), marginal[aux['q_to_pair'], q[:, 2]])
+                loss, parts = trainer.loss_composer(ent, rel, q, aux)
+                grads = torch.autograd.grad(loss, (model.ent_decoder.eta_proj.weight,
+                                                   model.inductive_composer.kernel_potential[0].weight))
+                results.append((same, parts['base_em_nll'], parts['eval_nll'], loss.detach(), grads))
+            for result in results[1:]:
+                torch.testing.assert_close(result, results[0], rtol=1e-6, atol=1e-8)
+
     def test_cached_forward_loss_and_gradients_match_rebuilt_targets(self):
         ns = notebook_model()
         ds = TKGDataset(**self.cfg)
@@ -428,7 +489,7 @@ class RangeTests(unittest.TestCase):
         novel = torch.tensor([True, False, True, True])
         loss, count = TKGLossComposer._range_nll(self.scores, q, o, novel)
         self.assertEqual(count, 1)
-        expected = math.log1p(math.exp(-5)) / len(o)
+        expected = math.log1p(math.exp(-5))
         self.assertAlmostEqual(loss.item(), expected, places=6)
         loss.backward()
         self.assertEqual(self.keys.grad[1].item(), 0)
@@ -439,24 +500,23 @@ class RangeTests(unittest.TestCase):
         empty = torch.zeros_like(novel)
         self.assertEqual(TKGLossComposer._range_nll(self.scores, q, o, empty), (None, 0))
 
-    def test_p5_batch_normalization_scales_by_full_batch_size(self):
-        # Same two eligible answers sharing one pair. Adding a repeat in another
-        # pair and an unsupported novel answer keeps the unnormalized sum and
-        # gradient direction identical while scaling by 1 / N (matching L_post & L_base).
+    def test_p5_ineligible_rows_do_not_dilute_value_or_gradients(self):
+        # Same two eligible answers sharing one pair. Add a repeat in another
+        # pair and an unsupported novel answer, leaving the filtered logits intact.
         q = torch.tensor([1, 1, 2, 3])
         o = torch.tensor([2, 3, 1, 5])
         novel = torch.tensor([True, True, False, True])
         short, n_short = TKGLossComposer._range_nll(self.scores, q[:2], o[:2], novel[:2])
         full, n_full = TKGLossComposer._range_nll(self.scores, q, o, novel)
         self.assertEqual((n_short, n_full), (2, 2))
-        expected = (math.log1p(math.exp(-10)) + math.log1p(math.exp(-5))) / len(o)
+        expected = (math.log1p(math.exp(-10)) + math.log1p(math.exp(-5))) / 2
         self.assertAlmostEqual(full.item(), expected, places=6)
-        torch.testing.assert_close(full * len(o), short * 2)
+        torch.testing.assert_close(full, short)
         params = (self.query, self.keys)
         grad_short = torch.autograd.grad(short, params, retain_graph=True)
         grad_full = torch.autograd.grad(full, params)
         for a, b in zip(grad_short, grad_full):
-            torch.testing.assert_close(b * len(o), a * 2)
+            torch.testing.assert_close(b, a)
 
     def test_p5_counts_duplicate_rows_and_rows_without_negatives(self):
         # Pair 1 has two copies of object 3 and a simultaneous repeat of 2.
@@ -466,7 +526,7 @@ class RangeTests(unittest.TestCase):
         novel = torch.tensor([True, True, False, True, True])
         loss, count = TKGLossComposer._range_nll(self.scores, q, o, novel)
         self.assertEqual(count, 3)
-        self.assertAlmostEqual(loss.item(), 2 * math.log1p(math.exp(-5)) / len(o), places=6)
+        self.assertAlmostEqual(loss.item(), 2 * math.log1p(math.exp(-5)) / 3, places=6)
         self.assertEqual(TKGLossComposer._range_nll(self.scores, q[-1:], o[-1:], novel[-1:]), (None, 0))
         self.assertEqual(TKGLossComposer._range_nll(self.scores, q[:0], o[:0], novel[:0]), (None, 0))
 
@@ -1078,7 +1138,7 @@ class RangeTests(unittest.TestCase):
             # Pure Two-Tower Range does not touch the 3-channel facet potential head.
             self.assertIsNone(head_grad)
 
-    def test_peer_facets_preserve_single_normalized_walk_probabilities(self):
+    def test_p6_peer_uses_one_neural_softmax_and_backpropagates(self):
         ns = notebook_model()
         with torch.random.fork_rng():
             torch.manual_seed(17)
@@ -1097,28 +1157,37 @@ class RangeTests(unittest.TestCase):
                 edge_index=torch.tensor([[0, 2, 2, 3, 2, 2, 3], [1, 1, 1, 1, 4, 4, 5]]),
                 edge_attr=torch.zeros(7, dtype=torch.long),
             )
-            ent = torch.ones(6, 8)
+            pairs = torch.tensor([[0, 0]])
             rel = torch.ones(2, 8)
-            sub, relation, bundle, _ = comp(
-                ent, rel, rel, torch.zeros(2, 1), [snap], torch.tensor([[0, 0]]),
-                decoder.encode_pair_representations,
-            )
+            # Equal features must give equal probabilities despite unequal walk weights.
+            _, _, tied, _ = comp(torch.ones(6, 8), rel, rel, torch.zeros(2, 1), [snap],
+                                 pairs, decoder.encode_pair_representations)
+            ids = tied['facet_ent_id'][0].tolist()
+            probs = tied['facet_log_alpha'][0].exp()
+            torch.testing.assert_close(probs[ids.index(4)], probs[ids.index(5)])
+
+            ent = torch.eye(6, 8) * math.sqrt(8)
+            calls = []
+            hook = comp.kernel_potential.register_forward_hook(
+                lambda module, args, out: calls.append((args[0], out)))
+            try:
+                sub, relation, bundle, _ = comp(ent, rel, rel, torch.zeros(2, 1), [snap], pairs,
+                                                decoder.encode_pair_representations)
+            finally:
+                hook.remove()
+            (features, logits), = calls
+            obj = features[:, 32:40].argmax(1).tolist()
+            peer = logits[[obj.index(4), obj.index(5)], 2]
             ids = bundle['facet_ent_id'][0].tolist()
-            self.assertIn(4, ids)
-            self.assertIn(5, ids)
-            probs = bundle['facet_log_alpha'][0].exp()
-            p4 = probs[ids.index(4)]
-            p5 = probs[ids.index(5)]
-            # With identical entity features, stacked kernel_potential softmax would force p4 == p5;
-            # direct Peer walk preservation keeps target 4 strictly higher than target 5!
-            self.assertGreater(p4.item(), p5.item())
+            actual = bundle['facet_log_alpha'][0, [ids.index(4), ids.index(5)]].exp()
+            self.assertFalse(torch.isclose(peer[0], peer[1]))
+            torch.testing.assert_close(actual, bundle['tier_weights'][0, 3] * peer.softmax(0))
             log_post, _ = decoder.forward_facets(sub, relation, ent, bundle)
-            head_grad, = torch.autograd.grad(
-                -log_post[0, 4], (comp.kernel_potential[-1].weight,), allow_unused=True
-            )
-            # Only column 0 (Same: object 1) touches kernel_potential[-1]; Peer bypasses it cleanly.
-            if head_grad is not None:
-                self.assertEqual(head_grad[2].count_nonzero().item(), 0)
+            grad, = torch.autograd.grad(-log_post[0, 4], comp.kernel_potential[-1].weight)
+            self.assertTrue(grad.isfinite().all())
+            self.assertGreater(grad[2].norm().item(), 0)
+            # The only Same candidate has conditional probability one. Cross is absent.
+            torch.testing.assert_close(grad[:2], torch.zeros_like(grad[:2]))
 
     def test_facet_potential_aligns_third_key_slot_with_subject_prototype(self):
         ns = notebook_model()
