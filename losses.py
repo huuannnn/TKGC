@@ -154,8 +154,8 @@ class TKGLossComposer(nn.Module):
                  end-to-end differentiable, `L_post` trains the temporal lag kernels directly from predictive
                  likelihood without intermediate KL regularizers. Note that when `E_i != E`, `grad_theta L_post`
                  includes the normalization gradient `grad_theta log P_post(E_i | q_i)`.
-    - `L_base` : Complementary NLL over entities excluding other true answers and other Same
-                 objects in the window. Every target stays in its own domain.
+    - `L_base` : B1 keeps historical objects in competition unless they are other true answers
+                 at the current snapshot. Explicit complementary mode retains the P7.1 mask.
                  Base utilization and base_resp_nll are separate diagnostics.
     - `L_rel`  : Filtered relation prediction NLL (`ConvTransR`), weighted by `lambda_r` (`rel_weight = 0.2`).
     """
@@ -166,7 +166,7 @@ class TKGLossComposer(nn.Module):
         base_weight: float = 0.5,
         auxiliary_weights: Optional[dict[str, float]] = None,
         mask_true_answers: bool = True,
-        complementary_base_loss: bool = True,
+        complementary_base_loss: bool = False,
     ):
         super().__init__()
         self.rel_weight = max(float(rel_weight), 0.0)
@@ -194,7 +194,7 @@ class TKGLossComposer(nn.Module):
             base_weight=gamma,
             auxiliary_weights=aux_weights,
             mask_true_answers=bool(train_config.get("mask_true_answers", True)),
-            complementary_base_loss=bool(train_config.get("complementary_base_loss", True)),
+            complementary_base_loss=bool(train_config.get("complementary_base_loss", False)),
         )
 
     @staticmethod
@@ -530,38 +530,24 @@ class TKGLossComposer(nn.Module):
             log_ppost_tgt = pair_scores[q_to_pair, target_ent]
 
         win_rep = aux.get("window_repeat_pairs")
-        use_comp_rep = (
-            self.complementary_base_loss and torch.is_tensor(win_rep)
+        has_window_pairs = (
+            torch.is_tensor(win_rep)
             and win_rep.ndim == 2 and win_rep.size(0) > 0 and torch.is_tensor(q_to_pair)
         )
+        use_comp_rep = self.complementary_base_loss and has_window_pairs
         per_q_base = None
         if use_sparse_fast or use_pair_fast:
             if torch.is_tensor(comp_pair_scores):
                 lse_p0 = torch.logsumexp(comp_pair_scores, dim=-1)
                 log_p0_tgt = comp_pair_scores[q_to_pair, target_ent] - lse_p0[q_to_pair]
-                if use_comp_rep:
-                    per_q_base_std = -log_p0_tgt.detach()
-                else:
-                    per_q_base_std = (
-                        self._pair_masked_nll(
-                            comp_pair_scores,
-                            q_to_pair,
-                            target_ent,
-                            p_ans,
-                            o_ans,
-                            lse_all=lse_p0,
-                            assume_unique_mask=True,
-                        )
-                        if self.mask_true_answers
-                        else -log_p0_tgt
-                    )
-                # P7.1. The mask removes negatives, never query rows. The pair
-                # partition excludes each positive before adding it back once.
-                if use_comp_rep and self.mask_true_answers:
+                if self.mask_true_answers:
+                    mask_p, mask_o = p_ans, o_ans
+                    if use_comp_rep:
+                        mask_p = torch.cat((p_ans, win_rep[:, 0]))
+                        mask_o = torch.cat((o_ans, win_rep[:, 1]))
                     per_q_base = self._pair_masked_nll(
-                        comp_pair_scores, q_to_pair, target_ent,
-                        torch.cat((p_ans, win_rep[:, 0])), torch.cat((o_ans, win_rep[:, 1])),
-                        lse_all=lse_p0,
+                        comp_pair_scores, q_to_pair, target_ent, mask_p, mask_o,
+                        lse_all=lse_p0, assume_unique_mask=not use_comp_rep,
                     )
                 elif use_comp_rep:
                     rows, idx = torch.where(q_to_pair[:, None] == win_rep[None, :, 0])
@@ -570,7 +556,7 @@ class TKGLossComposer(nn.Module):
                     masked = TrueAnswerMasker.exclude(comp_pair_scores[q_to_pair], rows[other], ids[other])
                     per_q_base = F.cross_entropy(masked, target_ent, reduction="none")
                 else:
-                    per_q_base = per_q_base_std
+                    per_q_base = -log_p0_tgt
         else:
             comp_ent_score = aux.get("comp_ent_score")
             if comp_ent_score is None and torch.is_tensor(comp_pair_scores) and torch.is_tensor(q_to_pair):
@@ -608,9 +594,10 @@ class TKGLossComposer(nn.Module):
                     log_ppost_tgt = ent_score[rows, target_ent]
                     if not decoded:
                         log_ppost_tgt = log_ppost_tgt - torch.logsumexp(ent_score, dim=1)
-                    per_q_base_std = -log_p0_tgt if use_comp_rep else per_q_base
 
         if per_q_base is not None:
+            # Preserve the P9.2 monitoring convention independently of the optimizer mask.
+            per_q_base_std = -log_p0_tgt.detach() if has_window_pairs else per_q_base.detach()
             standalone_base_nll = per_q_base_std.mean().detach()
             resp_base_nll, base_util = self._responsibility_weighted_base_nll(
                 per_q_base_std.detach(), log_p0_tgt, log_ppost_tgt, comp_log_alpha=comp_log_alpha, mix_w=mix_w

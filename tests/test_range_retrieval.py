@@ -372,7 +372,7 @@ class SnapshotReuseTests(unittest.TestCase):
         aux = dict(q_to_pair=pairs, pair_ent_score=post, comp_pair_ent_score=base,
                    window_repeat_pairs=torch.tensor([[0, 2], [0, 3], [1, 0]]))
         for filtered in (True, False):
-            loss_fn = TKGLossComposer(rel_weight=0., mask_true_answers=filtered)
+            loss_fn = TKGLossComposer(rel_weight=0., mask_true_answers=filtered, complementary_base_loss=True)
             loss, parts = loss_fn(None, base.new_zeros(4, 2), q, aux)
             domains = ([0, 1, 4], [0, 1, 2] if filtered else [0, 1, 2, 4], [0, 1, 4], [1, 2, 3, 4])
             ref = torch.stack([base[i, ids].logsumexp(0) - base[i, o]
@@ -383,6 +383,43 @@ class SnapshotReuseTests(unittest.TestCase):
             torch.testing.assert_close(actual, expected)
             self.assertLess(actual[0, 2].item(), 0)
             torch.testing.assert_close(actual[0, 3], base.new_zeros(()))
+
+    def test_b1_only_filters_other_current_answers_in_all_paths(self):
+        cfg = notebook_model()['train_config']
+        for loss_fn in (TKGLossComposer(), TKGLossComposer.from_config({}), TKGLossComposer.from_config(cfg)):
+            self.assertFalse(loss_fn.complementary_base_loss)
+            self.assertTrue(loss_fn.mask_true_answers)
+        # Historical {1, 2}, current {1, 3}. Keep expired 2 and count duplicate 3 twice.
+        q = torch.tensor([[0, 0, 3, 5], [0, 0, 1, 5], [0, 0, 3, 5], [4, 1, 0, 5]])
+        pairs = torch.tensor([0, 0, 0, 1])
+        p, o = torch.tensor([0, 0, 1]), torch.tensor([1, 3, 0])
+        post = torch.tensor([[1., 0., 2., 3., 1.], [0., 1., 1., 2., 4.]], dtype=torch.double).log_softmax(1)
+        rel = post.new_zeros((len(q), 2))
+        for path in ('dense', 'pair', 'sparse'):
+            base = torch.tensor([[1., 2., 3., 4., 5.], [4., 3., 2., 1., 0.]],
+                                dtype=torch.double, requires_grad=True)
+            aux = dict(q_to_pair=pairs, window_repeat_pairs=torch.tensor([[0, 1], [0, 2]]))
+            ent = None
+            if path == 'dense':
+                ent = post[pairs]
+                aux.update(comp_ent_score=base[pairs], entity_scores_are_log_probs=True)
+            elif path == 'pair':
+                aux.update(comp_pair_ent_score=base, pair_ent_score=post)
+            else:
+                aux.update(comp_pair_ent_score=base, ans_pair_idx=p, ans_ent_idx=o,
+                           ans_post_log_prob=post[p, o], num_unique_pairs=2)
+            total, parts = loss_fn(ent, rel, q, aux)
+            domains = ([0, 2, 3, 4], [0, 1, 2, 4], [0, 2, 3, 4], [0, 1, 2, 3, 4])
+            ref = torch.stack([base[i, ids].logsumexp(0) - base[i, target]
+                               for i, target, ids in zip(pairs, q[:, 2], domains, strict=True)]).mean()
+            torch.testing.assert_close(parts['base_nll'], ref, rtol=1e-12, atol=1e-12)
+            grad, = torch.autograd.grad(total, base)
+            expected, = torch.autograd.grad(loss_fn.base_weight * ref, base)
+            torch.testing.assert_close(grad, expected, rtol=1e-12, atol=1e-12)
+            self.assertGreater(grad[0, 2].item(), 0.)
+            # Changing only the historical mask cannot change B1.
+            without, _ = loss_fn(ent, rel, q, dict(aux, window_repeat_pairs=None))
+            torch.testing.assert_close(total, without, rtol=0, atol=0)
 
     def test_missing_base_is_not_reported_as_post(self):
         logits = torch.tensor([[1., 3., 2.]])
@@ -454,7 +491,7 @@ class SnapshotReuseTests(unittest.TestCase):
                          ['in_L', 'in_L', 'K_only', 'outside_K', 'K_only'])
         self.assertEqual(_subject_history([0], [], []), ['outside_K'])
 
-    def test_p71_base_loss_and_gradients_agree_across_decoder_paths(self):
+    def test_b1_base_loss_and_gradients_agree_across_decoder_paths(self):
         ns = notebook_model()
         ds = TKGDataset(**self.cfg)
         batch = ds.collate_fn([ds[1]])
@@ -476,6 +513,13 @@ class SnapshotReuseTests(unittest.TestCase):
                 self.assertNotIn('ans_same_log_prob', aux)
                 self.assertNotIn('same_facet_terms', aux)
                 loss, parts = trainer.loss_composer(ent, rel, q, aux)
+                legacy = TKGLossComposer.from_config(dict(ns['train_config'], complementary_base_loss=True))
+                old_loss, old = legacy(ent, rel, q, aux)
+                self.assertGreater(parts['base_nll'], old['base_nll'])
+                torch.testing.assert_close(loss - old_loss, legacy.base_weight * (parts['base_nll'] - old['base_nll']))
+                for key in ('entity_nll', 'relation_nll', 'eval_nll', 'range_objective', 'range_nll',
+                            'standalone_base_nll', 'base_resp_nll', 'base_utilization'):
+                    torch.testing.assert_close(parts[key], old[key], rtol=0, atol=0, equal_nan=True)
                 grads = torch.autograd.grad(loss, (model.ent_decoder.eta_proj.weight,
                                                    model.inductive_composer.kernel_potential[0].weight))
                 results.append((parts['base_nll'], parts['eval_nll'], parts['standalone_base_nll'],
