@@ -136,8 +136,6 @@ class TKGDataset(Dataset):
         self.joint_times = self.msg_graph.snapshot_times
         self.graph = self.msg_graph
         self.num_rels = self.msg_graph.num_rels
-        if mode == "train":
-            self._index_training_novelty()
         self.target_indices = list(range(target_start + warmup, target_start + target_count))
         self.times = self.target_indices
         self._cached_time_interval: float | None = None
@@ -147,17 +145,36 @@ class TKGDataset(Dataset):
                 f"No usable samples for mode={mode}. "
                 f"Check history_len={history_len}, dilate_len={dilate_len}, and split sizes."
             )
+        if mode == "train":
+            self._index_training_novelty()
 
     def _index_training_novelty(self) -> None:
-        """Loss labels only. First timestamp includes simultaneous duplicates and inverses."""
+        """Index P5 first occurrences and the train-only P8.1 denominator."""
         graph = self.msg_graph
         s, r, o, t = graph.quadruples.numpy().T  # sorted chronologically
         keys = (s * self.num_rels + r) * self.num_nodes + o
         _, first, inverse = np.unique(keys, return_index=True, return_inverse=True)
         novel = torch.from_numpy(t == t[first[inverse.reshape(-1)]])
         sizes = [snapshot.edge_attr.numel() for snapshot in graph.snapshots]
-        for snapshot, labels in zip(graph.snapshots, novel.split(sizes)):
+        # Sort distinct (r, o, snapshot) keys. The preceding distinct key must
+        # have the same (r, o) and fall inside the K snapshots strictly before t.
+        # Duplicates at t all use the same history and still count as separate rows.
+        steps = len(sizes)
+        step = np.repeat(np.arange(steps), sizes)
+        events, inverse = np.unique((r * self.num_nodes + o) * steps + step, return_inverse=True)
+        previous = events[:-1]
+        current = events[1:]
+        present = np.concatenate(([False], (current // steps == previous // steps)
+                                  & (current - previous <= self.max_global_len)))
+        # A novel triple cannot be in Same. Range also masks the subject itself.
+        eligible = novel & torch.from_numpy((s != o) & present[inverse.reshape(-1)])
+        counts = eligible.split(sizes)
+        self.range_train_count = sum(int(counts[i].sum()) for i in self.target_indices)
+        self.range_train_mean = self.range_train_count / len(self.target_indices)
+        for snapshot, labels, mask in zip(graph.snapshots, novel.split(sizes), counts, strict=True):
             snapshot.retrieval_novel = labels
+            snapshot.range_eligible = mask
+            snapshot.range_train_mean = self.range_train_mean
 
     def _load_split(self, split: str, required: bool = True) -> list[Quadruple]:
         split_file = os.path.join(self.data_path, f"{split}.txt")

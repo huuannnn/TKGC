@@ -12,7 +12,9 @@ from unittest.mock import patch
 
 import torch
 
-from diagnose_retrieval import report_retrieval, summarize_retrieval
+from diagnose_retrieval import (
+    _gate_context, _gradient_batch, _range, audit_gradients, report_retrieval, summarize_retrieval,
+)
 from dataset import TKGDataset
 from evaluation import HistoricalRegimeEvaluator, build_filter_answers_from_quads
 from history_ops import RangeScores, WindowDiffusionIndex
@@ -203,6 +205,92 @@ class SnapshotReuseTests(unittest.TestCase):
         (path / 'test.txt').write_text('0 0 5 90\n')
         self.cfg = dict(dataset='toy', data_root=self.root, history_len=2, max_global_len=3)
 
+    def test_p81_train_only_population_includes_empty_steps_and_distinct_past_snapshots(self):
+        path = Path(self.root) / 'toy'
+        (path / 'train.txt').write_text(
+            '0 0 2 10\n1 0 3 10\n'
+            '3 0 3 40\n4 0 6 40\n4 0 6 40\n'
+            '5 0 2 90\n5 0 2 90\n1 0 3 90\n')
+        for inverse in (False, True):
+            for window in (1, 2):
+                cfg = dict(self.cfg, max_global_len=window, add_inverse=inverse)
+                ds, val, test = TKGDataset.build_splits_and_update_config(cfg)
+                self.assertFalse(hasattr(val, 'range_train_mean'))
+                self.assertFalse(hasattr(test, 'range_train_mean'))
+                expected = []
+                for i in range(len(ds)):
+                    _, snap, quads, _, _, t, _, _ = ds[i]
+                    history = [ds.msg_graph.get_quadruples_at(j).tolist() for j in range(i + 1)]
+                    seen = {(s, r, o) for step in history for s, r, o, stamp in step if stamp < t}
+                    support = {(r, o) for step in history[-window:] for _, r, o, _ in step}
+                    labels = [s != o and (s, r, o) not in seen and (r, o) in support
+                              for s, r, o, _ in quads.tolist()]
+                    self.assertEqual(snap.range_eligible.tolist(), labels)
+                    expected.append(sum(labels))
+                self.assertEqual(expected, [0, 2 if window == 2 else 0])
+                self.assertEqual(ds.range_train_count, sum(expected))
+                self.assertEqual(ds.range_train_mean, sum(expected) / 2)
+
+    def test_p81_fixed_gradient_probe_preserves_state_and_uses_train_denominator(self):
+        ns = notebook_model()
+        ds = TKGDataset(**self.cfg)
+        logger = SimpleNamespace(get_log_dir=lambda: self.root, log=lambda *args: None)
+        with torch.random.fork_rng(), redirect_stdout(io.StringIO()):
+            torch.manual_seed(17)
+            model = ns['Model'].from_config(ns['model_config'], self.cfg, ds.num_nodes, ds.num_rels).eval()
+            trainer = Trainer(model, logger, ns['model_config'], dict(ns['train_config'], device='cpu'), self.cfg)
+            before = {k: v.clone() for k, v in model.state_dict().items()}
+            original = trainer._last_auxiliary = model.last_auxiliary = {}
+            rng = torch.get_rng_state()
+            report = audit_gradients(trainer, ds.get_loader(), folder=self.root)
+            self.assertTrue(report['coverage']['full'])
+            self.assertEqual(report['coverage']['supported'], ds.range_train_count)
+            self.assertEqual(len(report['batches']), len(ds))
+            self.assertEqual(len(report['gradients']), 3 * report['coverage']['range_batches'])
+            for step in report['batches']:
+                self.assertTrue(math.isfinite(step['total_grad_norm']))
+                self.assertEqual(step['range_scale'], step['supported'] / ds.range_train_mean)
+                if step['supported']:
+                    self.assertAlmostEqual(step['range_objective'], step['range_scale'] * step['range_nll'], places=5)
+                    self.assertTrue(math.isfinite(step['range_grad_norm']))
+            self.assertTrue(torch.equal(torch.get_rng_state(), rng))
+            self.assertIs(trainer._last_auxiliary, original)
+            self.assertIs(model.last_auxiliary, original)
+            self.assertFalse(model.training)
+            self.assertTrue(all(p.grad is None for p in model.parameters()))
+            torch.testing.assert_close(model.state_dict(), before, rtol=0, atol=0)
+
+    def test_p81_probe_norms_match_actual_backward_before_clipping(self):
+        ns = notebook_model()
+        ds = TKGDataset(**self.cfg)
+        batch = ds.collate_fn([ds[1]])
+        logger = SimpleNamespace(get_log_dir=lambda: self.root, log=lambda *args: None)
+        with torch.random.fork_rng():
+            torch.manual_seed(17)
+            model = ns['Model'].from_config(ns['model_config'], self.cfg, ds.num_nodes, ds.num_rels).double().train()
+            trainer = Trainer(model, logger, ns['model_config'], dict(ns['train_config'], device='cpu'), self.cfg)
+            kernel = tuple(model.inductive_composer.kernel_potential.parameters())
+            torch.manual_seed(31)
+            observed, blocks = _gradient_batch(trainer, batch, batch[5][0], kernel, 4 * model.embedding_dim)
+            torch.manual_seed(31)
+            _, rel, q = trainer._forward_batch(batch, return_pair_only=True, sparse_loss_targets=True)
+            aux = trainer._last_auxiliary
+            total, parts = trainer.loss_composer(None, rel, q, aux)
+            p5, n = trainer.loss_composer._range_nll(
+                aux['range_scores'], aux['q_to_pair'], q[:, 2], aux['retrieval_novel'])
+            (p5 * (n / ds.range_train_mean)).backward(retain_graph=True)
+
+            def norm(params):
+                return torch.cat([x.grad.flatten() for x in params if x.grad is not None]).norm().item()
+
+            self.assertAlmostEqual(observed['range_grad_norm'], norm(model.parameters()), places=10)
+            self.assertAlmostEqual(next(x['range_norm'] for x in blocks if x['block'] == 'kernel'),
+                                   norm(kernel), places=10)
+            self.assertEqual(observed['range_objective'], parts['range_objective'].item())
+            model.zero_grad(set_to_none=True)
+            total.backward()
+            self.assertAlmostEqual(observed['total_grad_norm'], norm(model.parameters()), places=10)
+
     def test_single_graph_per_split_and_stable_chronological_views(self):
         for inverse in (False, True):
             cfg = dict(self.cfg, add_inverse=inverse, dilate_len=2)
@@ -327,6 +415,26 @@ class SnapshotReuseTests(unittest.TestCase):
                 self.assertEqual(forward.call_count, 2)
                 self.assertEqual(rank.call_count, 2)
             self.assertTrue((Path(self.root) / 'queries.csv').is_file())
+            for key in ('range_metrics', 'by_relation', 'facet_context'):
+                self.assertTrue((Path(self.root) / (key + '.csv')).is_file())
+            eligible = [r for r in audit['queries'] if r['eligible']]
+            self.assertTrue(eligible)
+            rr = next(r for r in audit['range_metrics'] if r['group'] == 'micro')
+            self.assertEqual(rr['eligible'], len(eligible))
+            self.assertAlmostEqual(rr['range_mrr'], sum(1 / r['range_rank'] for r in eligible) / len(eligible))
+            for k in (1, 3, 10, 24):
+                self.assertEqual(rr[f'recall@{k}'], sum(r['range_rank'] <= k for r in eligible) / len(eligible))
+            rel = [r for r in audit['by_relation'] if r['group'] == 'micro']
+            self.assertEqual({r['direction'] for r in rel}, {'forward', 'inverse'})
+            self.assertEqual(sum(r['eligible'] for r in rel), len(eligible))
+            self.assertEqual(sum(r['selected'] for r in rel), rr['selected'])
+            for context in audit['facet_context']:
+                if context['group'] == 'micro' and context['n']:
+                    subset = [r for r in audit['queries'] if r['facet'] == (context['subset'] == 'facet_hit')]
+                    self.assertEqual(len(subset), context['n'])
+                    for key in ('alpha_base', 'base_rank'):
+                        ref = sum(r[key] if key == 'alpha_base' else 1 / r[key] for r in subset) / len(subset)
+                        self.assertAlmostEqual(context['alpha_base' if key == 'alpha_base' else 'base'], ref)
             report = metrics['regime_report']
             self.assertIs(audit['coverage'], report['coverage'])
             self.assertTrue(audit['coverage']['full'])
@@ -339,7 +447,7 @@ class SnapshotReuseTests(unittest.TestCase):
             self.assertEqual(micro['post_se'], metrics['entity']['filter']['mrr_se'])
             self.assertAlmostEqual(micro['delta'], micro['post'] - micro['base'])
             with self.assertRaisesRegex(ValueError, 'out of order'):
-                summarize_retrieval(audit['queries'][::-1], report)
+                summarize_retrieval(audit['queries'][::-1], report, ds.raw_num_rels)
             with self.assertRaisesRegex(ValueError, 'Incomplete ent_answers'):
                 trainer.test(batches, ent_answers={}, regime_dataset=ds, retrieval_audit=True)
             self.assertNotIn('_range_scores', vars(model.inductive_composer))
@@ -352,6 +460,7 @@ class SnapshotReuseTests(unittest.TestCase):
             self.assertIn('Partial Test Evaluation', empty['text'])
             self.assertEqual(empty['coverage']['batches_skipped'], 2)
             self.assertTrue(all(math.isnan(item['post']) for item in empty['paired']))
+            self.assertTrue(all(math.isnan(item['range_mrr']) for item in empty['range_metrics']))
 
     def test_cached_forward_loss_and_gradients_match_rebuilt_targets(self):
         ns = notebook_model()
@@ -548,6 +657,91 @@ class RangeTests(unittest.TestCase):
         ordered = torch.zeros(3).scatter(0, indices[rows == 1], weights[rows == 1])
         torch.testing.assert_close(ordered, expected)
         self.assertTrue(weights.requires_grad)
+
+    def test_p81_average_matches_query_objective_and_gradient_with_empty_step(self):
+        # Three train snapshots with 1, 3 and 0 supported rows. Duplicates and a
+        # singleton without negatives still count. P5 masks the simultaneous repeat.
+        batches = [
+            ([2], [2], [True], [True]),
+            ([1, 1, 1, 4], [3, 3, 2, 3], [True, True, False, True], [True, True, False, True]),
+            ([0], [4], [True], [False]),
+        ]
+        terms = []
+        for pairs, targets, novel, eligible in batches:
+            aux = dict(range_scores=self.scores, q_to_pair=torch.tensor(pairs), retrieval_novel=torch.tensor(novel),
+                       range_eligible=torch.tensor(eligible), range_train_mean=4 / 3)
+            term, conditional, n = TKGLossComposer.range_objective(aux, torch.tensor(targets))
+            self.assertEqual(n, sum(eligible))
+            if n:
+                torch.testing.assert_close(term, conditional * (n / (4 / 3)))
+                terms.append(term)
+            else:
+                self.assertIsNone(term)
+                self.assertIsNone(conditional)
+        value = sum(terms) / len(batches)
+        logits = self.query @ self.keys[:3].T
+        reference = ((logits[2].logsumexp(0) - logits[2, 1])
+                     + 2 * (logits[1, [0, 2]].logsumexp(0) - logits[1, 2])) / 4
+        torch.testing.assert_close(value, reference)
+        params = (self.query, self.keys)
+        torch.testing.assert_close(torch.autograd.grad(value, params), torch.autograd.grad(reference, params))
+
+    def test_p81_checks_native_support_by_row_and_all_empty_training(self):
+        aux = dict(range_scores=self.scores, q_to_pair=torch.tensor([1, 0]),
+                   retrieval_novel=torch.tensor([True, True]), range_train_mean=1.,
+                   range_eligible=torch.tensor([False, True]))
+        with self.assertRaisesRegex(ValueError, 'support differs'):
+            TKGLossComposer.range_objective(aux, torch.tensor([2, 4]))
+        empty = dict(aux, range_eligible=torch.tensor([False, False]), range_train_mean=0.)
+        self.assertEqual(TKGLossComposer.range_objective(empty, torch.tensor([5, 4])), (None, None, 0))
+        with self.assertRaisesRegex(ValueError, 'Invalid P8.1'):
+            TKGLossComposer.range_objective(dict(empty, range_eligible=torch.tensor([True, False])),
+                                           torch.tensor([2, 4]))
+
+    def test_range_audit_distinguishes_raw_rank_cap_and_prefix_without_rescoring(self):
+        self.scores.selection_trace = []
+        rows, idx, _, _ = self.scores.select(2, 0.05)
+        selected = rows, self.role['u_dst'][idx]
+        # Query 1 has logits [-5, 5, 0]. Object 3 is in top-2, lost to the mass cut.
+        # Query 2 reverses their order. Relations are packed in a different order.
+        features = _range(dict(scores=self.scores, pool=selected), dict(range_selected_pairs=selected),
+                          torch.tensor([1, 1, 1, 1, 2, 3, 4]), torch.tensor([2, 3, 1, 3, 1, 5, 2]))
+        self.assertEqual(features['range_rank'][:5].tolist(), [1, 2, 3, 2, 1])
+        self.assertTrue(features['range_rank'][5:].isnan().all())
+        self.assertEqual(features['cap_hit'].tolist(), [True, True, False, True, True, False, False])
+        self.assertEqual(features['selected'].tolist(), [True, False, False, False, True, False, False])
+        expected = torch.tensor([-5., 5., 0.]).softmax(0)
+        torch.testing.assert_close(features['range_entropy'][0], -(expected * expected.log()).sum())
+        torch.testing.assert_close(features['retained_mass'][0], expected[1])
+
+    def test_range_audit_ties_keep_native_cap_and_id_order_for_raw_ranks(self):
+        role = dict(u_rel=torch.zeros(30, dtype=torch.long), u_dst=torch.arange(1, 31),
+                    avail_rel_mask=torch.tensor([True]))
+        empty = torch.empty(0, dtype=torch.long)
+        scores = RangeScores(torch.tensor([[0, 0]]), role, 31, torch.zeros(1, 1),
+                             torch.ones(30, 1), torch.ones(30), dict(row_s=empty, dst_s=empty))
+        scores.selection_trace = []
+        rows, indices, _, _ = scores.select(24, 0.)
+        selected = (rows, role['u_dst'][indices])
+        ids = torch.arange(1, 31)
+        features = _range(dict(scores=scores, pool=selected), dict(range_selected_pairs=selected),
+                          torch.zeros_like(ids), ids)
+        torch.testing.assert_close(features['range_rank'], ids.float())
+        torch.testing.assert_close(features['cap_hit'], torch.isin(ids, selected[1]))
+        self.assertEqual(features['selected'].sum().item(), 24)
+        torch.testing.assert_close(features['retained_mass'], torch.full((30,), 24 / 30))
+
+    def test_native_gate_and_concentration_use_sorted_active_pairs_and_exclude_absent_channels(self):
+        bundle = dict(active_pairs=torch.tensor([2, 0]),
+                      tier_weights=torch.tensor([[.6, 0., 0., 0., .4], [.3, .7, 0., 0., 0.]]),
+                      channel_valid=torch.tensor([[False, False, False, True], [True, False, False, False]]),
+                      channel_kappa=torch.tensor([[1., 2., 3., 4.], [5., 6., 7., 8.]]))
+        features = _gate_context(bundle, torch.tensor([1, 0, 2, 2]), torch.zeros(3, 9))
+        torch.testing.assert_close(features['alpha_base'], torch.tensor([1., .3, .6, .6]))
+        self.assertTrue(features['kappa_range'][:2].isnan().all())
+        self.assertEqual(features['kappa_range'][2:].tolist(), [4., 4.])
+        self.assertEqual(features['kappa_same'][1].item(), 5.)
+        self.assertTrue(features['kappa_peer'].isnan().all())
 
     def test_filtered_loss_before_cut_and_missing_targets(self):
         # Object 3 is outside top-1, 2 is another true answer (repeat outside K),
@@ -1438,8 +1632,10 @@ class RangeTests(unittest.TestCase):
             loss, components = trainer.loss_composer(None, rel, q, aux)
             self.assertEqual(components['range_novel_count'].item(), 6)
             self.assertEqual(components['range_supported_count'].item(), 2)
-            torch.testing.assert_close(loss.detach(), components['predictive'] + components['range_nll'])
-            no_novel = dict(aux, retrieval_novel=torch.zeros_like(aux['retrieval_novel']))
+            torch.testing.assert_close(loss.detach(), components['predictive'] + components['range_objective'])
+            torch.testing.assert_close(components['range_objective'], components['range_nll'] * (2 / ds.range_train_mean))
+            no_novel = dict(aux, retrieval_novel=torch.zeros_like(aux['retrieval_novel']),
+                            range_eligible=torch.zeros_like(aux['range_eligible']))
             skipped, skipped_parts = trainer.loss_composer(None, rel, q, no_novel)
             self.assertEqual(skipped_parts['range_supported_count'].item(), 0)
             self.assertTrue(skipped_parts['range_nll'].isnan())

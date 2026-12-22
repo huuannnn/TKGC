@@ -125,6 +125,7 @@ class RangeScores:
 
     def __init__(self, pairs, role, num_entities, query, keys, mass, local):
         self.num_entities = num_entities
+        self.selection_trace = None  # Enabled only during a retrieval audit.
         self.relations = pairs[:, 1]
         rel, dst = role["u_rel"], role["u_dst"]
         self.rd_keys = rel * num_entities + dst  # sorted by get_window
@@ -198,6 +199,12 @@ class RangeScores:
                 # Sum the actual omitted mass to avoid 1 - p cancellation.
                 omitted = full.scatter(1, pos, ranked.masked_fill(keep, 0))
                 fraction = omitted.sum(1) / total[:, 0].masked_fill(~available, torch.nan)
+                if self.selection_trace is not None:
+                    # Capture actual top-k IDs before prefix pruning, including native tie choices.
+                    z = total[:, 0].masked_fill(~available, torch.nan)
+                    entropy = z.log() - torch.xlogy(full, full).sum(1) / z
+                    retained = ranked.masked_fill(~keep, 0).sum(1) / z
+                    self.selection_trace.append((rows, pos + first, valid, entropy, retained))
                 tail_rows.append(rows)
                 tail_values.append(fraction)
                 del full, omitted

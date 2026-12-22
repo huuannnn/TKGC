@@ -247,6 +247,8 @@ class Trainer:
             labels = getattr(batch[1][0], "retrieval_novel", None)
             if labels is not None:
                 self._last_auxiliary["retrieval_novel"] = labels.to(target_quads.device)
+                self._last_auxiliary["range_eligible"] = batch[1][0].range_eligible.to(target_quads.device)
+                self._last_auxiliary["range_train_mean"] = batch[1][0].range_train_mean
         return ent_score, rel_score, target_quads
 
     @torch.no_grad()
@@ -288,9 +290,7 @@ class Trainer:
                 self._clip_gradients()
             self.optimizer.step()
 
-        # Report true inference predictive NLL (`L_post + lambda_r * L_rel`, excluding base and Range
-        # M-step regularization) so Train & Validation curves share the exact same scale and LR scheduling /
-        # early stopping track true mixture generalization rather than cold-entity standalone P_0 noise.
+        # Keep train and validation reporting on L_post + lambda_r * L_rel.
         eval_metric = components.get("eval_nll", loss)
         reported = eval_metric.detach()
         return reported if _return_tensor else reported.item()
@@ -300,6 +300,7 @@ class Trainer:
         total_loss = torch.zeros((), device=self.device, dtype=torch.float64)
         range_counts = torch.zeros(2, device=self.device, dtype=torch.long)
         range_batches = 0
+        range_mean = None
         num_batches = 0
         iterator = tqdm(loader, desc=desc, leave=False, file=sys.stdout) if train else loader
         grad_context = torch.enable_grad() if train else torch.no_grad()
@@ -309,6 +310,7 @@ class Trainer:
                 total_loss = total_loss + batch_loss
                 parts = self._loss_component_values
                 if train and "range_supported_count" in parts:
+                    range_mean = self._last_auxiliary["range_train_mean"]
                     range_counts = range_counts + torch.stack((
                         parts["range_supported_count"], parts["range_novel_count"]
                     ))
@@ -318,7 +320,8 @@ class Trainer:
             supported, novel = range_counts.tolist()
             self.logger.log(
                 "TRAIN", f"Range before truncation | supported novel {supported}/{novel} "
-                f"| outside support {novel - supported} | batches {range_batches}/{num_batches}",
+                f"| outside support {novel - supported} | batches {range_batches}/{num_batches} "
+                f"| P8.1 train mean {range_mean:.6f}",
             )
         mean_loss = total_loss.item() / max(num_batches, 1)
         if not (mean_loss == mean_loss and abs(mean_loss) != float("inf")):
@@ -789,7 +792,7 @@ class Trainer:
             report = regimes.summarize_filtered(ranks["ent_filter"], snapshots, coverage)
             metrics["regime_report"] = report
             if retrieval_audit:
-                metrics["retrieval_report"] = summarize_retrieval(observations, report)
+                metrics["retrieval_report"] = summarize_retrieval(observations, report, regime_dataset.raw_num_rels)
             self._log_regime_report(report)
         return metrics
 
