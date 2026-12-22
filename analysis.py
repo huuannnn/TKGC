@@ -1462,15 +1462,6 @@ def prepare_posterior_component_terms(
         ) * inv_sqrt_d
         log_z_facet = torch.logsumexp(raw_all, dim=-1)
 
-    win_rep = facet_bundle.get("window_repeat_pairs")
-    base_scores_f = base_pair_scores.float()
-    if torch.is_tensor(win_rep) and win_rep.ndim == 2 and win_rep.size(0) > 0:
-        masked_base = TrueAnswerMasker.exclude(base_scores_f, win_rep[:, 0], win_rep[:, 1])
-        has_innov = torch.isfinite(masked_base).any(dim=-1, keepdim=True)
-        base_innov = torch.where(has_innov, masked_base, base_scores_f)
-    else:
-        base_innov = base_scores_f
-
     return {
         "has_active": True,
         "active_pairs": act_pairs,
@@ -1480,7 +1471,7 @@ def prepare_posterior_component_terms(
         "facet_valid": facet_valid,
         "facet_kappa_2d": facet_kappa_2d,
         "log_z_facet": log_z_facet,
-        "log_p_comp": F.log_softmax(base_innov, dim=-1),
+        "log_p_comp": F.log_softmax(base_pair_scores.float(), dim=-1),
     }
 
 

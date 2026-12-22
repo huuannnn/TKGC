@@ -431,20 +431,24 @@ def _gradient_batch(trainer, batch, t, params, q_dim):
     if not np.isfinite(mean) or mean < 0 or (count and mean == 0):
         raise ValueError("Invalid P8.1 train mean for the observed Range support")
     # Counterfactual P8.1 values use detached scalars from the same forward.
-    p81_scale = count / mean if mean else np.nan
+    n_q = max(len(q), 1)
+    range_scale = (count / n_q) if count else np.nan
+    p81_scale = (count / mean) if mean else np.nan
+    p81_from_obj = (n_q / mean) if (count and mean) else np.nan
+    cond_nll = parts["range_nll"].item()
     objective = parts["range_objective"].item()
     item = dict(t=t, queries=len(q), novel=int(parts["range_novel_count"]), supported=count,
-                train_mean=mean, range_scale=1.0 if count else np.nan,
-                range_nll=parts["range_nll"].item(), range_objective=objective,
+                train_mean=mean, range_scale=range_scale,
+                range_nll=cond_nll, range_objective=objective,
                 range_grad_norm=np.nan, p81_scale=p81_scale,
-                p81_range_objective=p81_scale * objective if count else 0.0,
+                p81_range_objective=p81_scale * cond_nll if count else 0.0,
                 p81_range_grad_norm=np.nan)
     trainable = tuple(x for x in trainer.model.parameters() if x.requires_grad)
     if ran is not None:
         pg = _vectors(torch.autograd.grad(post, params, retain_graph=True, allow_unused=True), params, q_dim)
         grads = torch.autograd.grad(ran, trainable, retain_graph=True, allow_unused=True)
         item["range_grad_norm"] = _grad_norm(grads)
-        item["p81_range_grad_norm"] = p81_scale * item["range_grad_norm"]
+        item["p81_range_grad_norm"] = p81_from_obj * item["range_grad_norm"]
         by_id = {id(x): g for x, g in zip(trainable, grads, strict=True)}
         rg = _vectors([by_id[id(x)] for x in params], params, q_dim)
         del by_id, grads
@@ -464,7 +468,7 @@ def _gradient_batch(trainer, batch, t, params, q_dim):
             raise FloatingPointError(f"Invalid gradient at {t} in {name}")
         eps = 1e-12
         result.append(dict(**item, block=name, post_nll=post.item(),
-                           range_norm=nr, p81_range_norm=p81_scale * nr, post_norm=npst,
+                           range_norm=nr, p81_range_norm=p81_from_obj * nr, post_norm=npst,
                            ratio=nr/npst if npst > eps else np.nan,
                            cosine=dot/(nr*npst) if min(nr, npst) > eps else np.nan))
     return item, result

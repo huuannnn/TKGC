@@ -143,9 +143,9 @@ class TrueAnswerMasker:
 class TKGLossComposer(nn.Module):
     """Pure Predictive NLL Objective (Zero Auxiliary Temporal KL Losses):
         `L_RELATE(theta) = L_post + gamma * L_base + lambda_r * L_rel + L_range`
-    P7 adds the P5 mean over eligible Range rows in the current snapshot.
-    Orthogonal Persistence-Innovation Base supervision trains `P_0^ind` strictly on
-    non-repeat innovation targets `o_i not in O_{s,r}^{win}(< t)` over `E \\ O_{s,r}^{win}(< t)`.
+    `L_range` normalizes the pre-cut unified-subgraph Range NLL by full snapshot batch size `1 / N`
+    (matching `L_post` and `L_base` so rare novel events do not amplify retrieval gradients by `N / |I|`).
+    P7.1 supervises Base on every row over `E \\ ((True_t(q_i) U O_{s_i,r_i}^{win}(< t)) \\ {o_i})` with `1 / N`.
 
     Components & Exact Gradient Scope:
     - `L_post` : Filtered mixture NLL `-log P_post(o_i | q_i, E_i) = -log P_post(o_i | q_i) + log P_post(E_i | q_i)`
@@ -155,9 +155,8 @@ class TKGLossComposer(nn.Module):
                  end-to-end differentiable, `L_post` trains the temporal lag kernels directly from predictive
                  likelihood without intermediate KL regularizers. Note that when `E_i != E`, `grad_theta L_post`
                  includes the normalization gradient `grad_theta log P_post(E_i | q_i)`.
-    - `L_base` : Orthogonal Innovation NLL over `E \\ O_{s,r}^{win}(< t)` excluding other true answers,
-                 evaluated strictly on non-repeat innovation queries (`o_i not in O_{s,r}^{win}(< t)`) with a
-                 fixed `1 / N` denominator so persistence copies contribute zero gradient to `P_0^ind`.
+    - `L_base` : Complementary NLL over entities excluding other true answers and other Same
+                 objects in the window. Every target stays in its own domain.
                  Base utilization and base_resp_nll are separate diagnostics.
     - `L_rel`  : Filtered relation prediction NLL (`ConvTransR`), weighted by `lambda_r` (`rel_weight = 0.2`).
     """
@@ -536,33 +535,13 @@ class TKGLossComposer(nn.Module):
             self.complementary_base_loss and torch.is_tensor(win_rep)
             and win_rep.ndim == 2 and win_rep.size(0) > 0 and torch.is_tensor(q_to_pair)
         )
-        is_win_rep_q = None
-        if use_comp_rep and target_ent.numel() > 0:
-            num_ent_b = (
-                int(comp_pair_scores.size(1))
-                if torch.is_tensor(comp_pair_scores)
-                else int(ent_score.size(1)) if torch.is_tensor(ent_score)
-                else int(torch.maximum(win_rep[:, 1].max(), target_ent.max()).item()) + 1
-            )
-            rep_keys = torch.unique(win_rep[:, 0] * num_ent_b + win_rep[:, 1])
-            q_rep_keys = q_to_pair * num_ent_b + target_ent
-            rep_pos = torch.searchsorted(rep_keys, q_rep_keys).clamp(max=rep_keys.numel() - 1)
-            is_win_rep_q = rep_keys[rep_pos] == q_rep_keys
-
         per_q_base = None
         if use_sparse_fast or use_pair_fast:
             if torch.is_tensor(comp_pair_scores):
+                lse_p0 = torch.logsumexp(comp_pair_scores, dim=-1)
+                log_p0_tgt = comp_pair_scores[q_to_pair, target_ent] - lse_p0[q_to_pair]
                 if use_comp_rep:
-                    masked_p0 = TrueAnswerMasker.exclude(comp_pair_scores, win_rep[:, 0], win_rep[:, 1])
-                    has_innov_p0 = torch.isfinite(masked_p0).any(dim=-1, keepdim=True)
-                    innov_pair_scores = torch.where(has_innov_p0, masked_p0, comp_pair_scores)
-                else:
-                    innov_pair_scores = comp_pair_scores
-                lse_raw_p0 = torch.logsumexp(comp_pair_scores, dim=-1)
-                lse_p0 = torch.logsumexp(innov_pair_scores, dim=-1)
-                log_p0_tgt = innov_pair_scores[q_to_pair, target_ent] - lse_p0[q_to_pair]
-                if use_comp_rep:
-                    per_q_base_std = -(comp_pair_scores[q_to_pair, target_ent] - lse_raw_p0[q_to_pair]).detach()
+                    per_q_base_std = -log_p0_tgt.detach()
                 else:
                     per_q_base_std = (
                         self._pair_masked_nll(
@@ -571,28 +550,26 @@ class TKGLossComposer(nn.Module):
                             target_ent,
                             p_ans,
                             o_ans,
-                            lse_all=lse_raw_p0,
+                            lse_all=lse_p0,
                             assume_unique_mask=True,
                         )
                         if self.mask_true_answers
                         else -log_p0_tgt
                     )
-                # Orthogonal Persistence-Innovation Base supervision: in-window persistence rows
-                # are masked out of P_0^ind and contribute zero gradient to Base.
+                # P7.1. The mask removes negatives, never query rows. The pair
+                # partition excludes each positive before adding it back once.
                 if use_comp_rep and self.mask_true_answers:
-                    raw_innov_nll = self._pair_masked_nll(
+                    per_q_base = self._pair_masked_nll(
                         comp_pair_scores, q_to_pair, target_ent,
                         torch.cat((p_ans, win_rep[:, 0])), torch.cat((o_ans, win_rep[:, 1])),
-                        lse_all=lse_raw_p0,
+                        lse_all=lse_p0,
                     )
-                    per_q_base = torch.where(is_win_rep_q, raw_innov_nll.new_zeros(raw_innov_nll.shape), raw_innov_nll)
                 elif use_comp_rep:
                     rows, idx = torch.where(q_to_pair[:, None] == win_rep[None, :, 0])
                     ids = win_rep[idx, 1]
                     other = ids != target_ent[rows]
                     masked = TrueAnswerMasker.exclude(comp_pair_scores[q_to_pair], rows[other], ids[other])
-                    raw_innov_nll = F.cross_entropy(masked, target_ent, reduction="none")
-                    per_q_base = torch.where(is_win_rep_q, raw_innov_nll.new_zeros(raw_innov_nll.shape), raw_innov_nll)
+                    per_q_base = F.cross_entropy(masked, target_ent, reduction="none")
                 else:
                     per_q_base = per_q_base_std
         else:
@@ -626,24 +603,13 @@ class TKGLossComposer(nn.Module):
                     ids = win_rep[idx, 1]
                     other = ids != target_ent[q_idx]
                     comp_masked = TrueAnswerMasker.exclude(comp_masked, q_idx[other], ids[other])
-                    raw_innov_nll = F.cross_entropy(comp_masked, target_ent, reduction="none")
-                    per_q_base = torch.where(is_win_rep_q, raw_innov_nll.new_zeros(raw_innov_nll.shape), raw_innov_nll)
-                else:
-                    per_q_base = F.cross_entropy(comp_masked, target_ent, reduction="none")
+                per_q_base = F.cross_entropy(comp_masked, target_ent, reduction="none")
                 with torch.no_grad():
-                    if use_comp_rep:
-                        q_idx_all, idx_all = torch.where(q_to_pair[:, None] == win_rep[None, :, 0])
-                        innov_ent_s = TrueAnswerMasker.exclude(comp_ent_score, q_idx_all, win_rep[idx_all, 1])
-                        has_in_e = torch.isfinite(innov_ent_s).any(dim=-1, keepdim=True)
-                        innov_ent_s = torch.where(has_in_e, innov_ent_s, comp_ent_score)
-                    else:
-                        innov_ent_s = comp_ent_score
-                    log_p0_tgt = innov_ent_s[rows, target_ent] - torch.logsumexp(innov_ent_s, dim=1)
-                    raw_log_p0_tgt = comp_ent_score[rows, target_ent] - torch.logsumexp(comp_ent_score, dim=1)
+                    log_p0_tgt = comp_ent_score[rows, target_ent] - torch.logsumexp(comp_ent_score, dim=1)
                     log_ppost_tgt = ent_score[rows, target_ent]
                     if not decoded:
                         log_ppost_tgt = log_ppost_tgt - torch.logsumexp(ent_score, dim=1)
-                    per_q_base_std = -raw_log_p0_tgt if use_comp_rep else per_q_base
+                    per_q_base_std = -log_p0_tgt if use_comp_rep else per_q_base
 
         if per_q_base is not None:
             standalone_base_nll = per_q_base_std.mean().detach()
@@ -678,20 +644,28 @@ class TKGLossComposer(nn.Module):
                 raise ValueError("Range supervision requires full-history retrieval_novel labels")
             novel = aux["retrieval_novel"]
             trace = aux.get("loss_trace")
-            range_loss, count = self._range_nll(
+            range_mean_nll, count = self._range_nll(
                 aux["range_scores"], q_to_pair, target_ent, novel, trace=trace
+            )
+            # Scale by count / N so L_range uses the exact 1 / N snapshot MLE denominator
+            # alongside L_post and L_base, eliminating N / count gradient amplification!
+            n_batch = max(int(target_ent.numel()), 1)
+            range_obj = (
+                range_mean_nll * (float(count) / float(n_batch))
+                if range_mean_nll is not None
+                else None
             )
             components["range_novel_count"] = novel.sum()
             components["range_supported_count"] = novel.new_tensor(count, dtype=torch.long)
             components["range_nll"] = (
-                range_loss.detach() if range_loss is not None else total_loss.new_full((), torch.nan)
+                range_mean_nll.detach() if range_mean_nll is not None else total_loss.new_full((), torch.nan)
             )
-            components["range_objective"] = range_loss.detach() if range_loss is not None else zero
+            components["range_objective"] = range_obj.detach() if range_obj is not None else zero
             if trace is not None:
                 # Only the fixed-checkpoint gradient probe retains these graph references.
-                trace.update(post=post_nll, range_objective=range_loss)
-            if range_loss is not None:
-                total_loss = total_loss + range_loss
+                trace.update(post=post_nll, range_objective=range_obj)
+            if range_obj is not None:
+                total_loss = total_loss + range_obj
 
         for aux_key, weight in self.auxiliary_weights.items():
             term = aux.get(aux_key, zero)

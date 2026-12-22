@@ -251,10 +251,11 @@ class SnapshotReuseTests(unittest.TestCase):
                 self.assertTrue(math.isfinite(step['total_grad_norm']))
                 self.assertEqual(step['p81_scale'], step['supported'] / ds.range_train_mean)
                 if step['supported']:
-                    self.assertEqual(step['range_scale'], 1.)
-                    self.assertEqual(step['range_objective'], step['range_nll'])
-                    self.assertEqual(step['p81_range_objective'], step['p81_scale'] * step['range_nll'])
-                    self.assertEqual(step['p81_range_grad_norm'], step['p81_scale'] * step['range_grad_norm'])
+                    self.assertAlmostEqual(step['range_scale'], step['supported'] / step['queries'])
+                    self.assertAlmostEqual(step['range_objective'], step['range_scale'] * step['range_nll'])
+                    self.assertAlmostEqual(step['p81_range_objective'], step['p81_scale'] * step['range_nll'])
+                    self.assertAlmostEqual(step['p81_range_grad_norm'],
+                                           (step['queries'] / ds.range_train_mean) * step['range_grad_norm'])
                     self.assertTrue(math.isfinite(step['range_grad_norm']))
             self.assertTrue(torch.equal(torch.get_rng_state(), rng))
             self.assertIs(trainer._last_auxiliary, original)
@@ -282,7 +283,7 @@ class SnapshotReuseTests(unittest.TestCase):
             p5, n = trainer.loss_composer._range_nll(
                 aux['range_scores'], aux['q_to_pair'], q[:, 2], aux['retrieval_novel'])
             self.assertNotEqual(n, ds.range_train_mean)
-            p5.backward(retain_graph=True)
+            (p5 * (n / len(q))).backward(retain_graph=True)
 
             def norm(params):
                 return torch.cat([x.grad.flatten() for x in params if x.grad is not None]).norm().item()
@@ -290,7 +291,7 @@ class SnapshotReuseTests(unittest.TestCase):
             self.assertAlmostEqual(observed['range_grad_norm'], norm(model.parameters()), places=10)
             self.assertAlmostEqual(next(x['range_norm'] for x in blocks if x['block'] == 'kernel'),
                                    norm(kernel), places=10)
-            self.assertEqual(observed['range_objective'], parts['range_objective'].item())
+            self.assertAlmostEqual(observed['range_objective'], parts['range_objective'].item(), places=12)
             model.zero_grad(set_to_none=True)
             (p5 * (n / ds.range_train_mean)).backward(retain_graph=True)
             self.assertAlmostEqual(observed['p81_range_grad_norm'], norm(model.parameters()), places=10)
@@ -363,9 +364,7 @@ class SnapshotReuseTests(unittest.TestCase):
             self.assertEqual(test[0][7], [20, 40, 70])
 
     def test_p71_every_row_supervises_base_with_its_own_target_restored(self):
-        # Orthogonal Persistence-Innovation Base supervision:
-        # In-window repeat object 2 is masked out of P_0^ind and contributes zero Base gradient.
-        # Simultaneous novel object 4 (duplicated) and pair 1's novel object 1 supervise P_0^ind over E \ O_{s,r}^{win}.
+        # Same object 2, novel object 4 (duplicated), and a separate pair.
         q = torch.tensor([[0, 0, 4, 1], [0, 0, 2, 1], [0, 0, 4, 1], [1, 0, 1, 1]])
         pairs = torch.tensor([0, 0, 0, 1])
         base = torch.tensor([[1., 2., 3., 4., 5.], [4., 3., 2., 1., 0.]],
@@ -376,16 +375,14 @@ class SnapshotReuseTests(unittest.TestCase):
         for filtered in (True, False):
             loss_fn = TKGLossComposer(rel_weight=0., mask_true_answers=filtered)
             loss, parts = loss_fn(None, base.new_zeros(4, 2), q, aux)
-            domains = ([0, 1, 4], None, [0, 1, 4], [1, 2, 3, 4])
-            ref = torch.stack([
-                base.new_zeros(()) if ids is None else (base[i, ids].logsumexp(0) - base[i, o])
-                for i, o, ids in zip(pairs, q[:, 2], domains, strict=True)
-            ]).mean()
+            domains = ([0, 1, 4], [0, 1, 2] if filtered else [0, 1, 2, 4], [0, 1, 4], [1, 2, 3, 4])
+            ref = torch.stack([base[i, ids].logsumexp(0) - base[i, o]
+                               for i, o, ids in zip(pairs, q[:, 2], domains, strict=True)]).mean()
             torch.testing.assert_close(parts['base_nll'], ref)
             actual, = torch.autograd.grad(loss, base)
             expected, = torch.autograd.grad(loss_fn.base_weight * ref, base)
             torch.testing.assert_close(actual, expected)
-            torch.testing.assert_close(actual[0, 2], base.new_zeros(()))
+            self.assertLess(actual[0, 2].item(), 0)
             torch.testing.assert_close(actual[0, 3], base.new_zeros(()))
 
     def test_missing_base_is_not_reported_as_post(self):
@@ -730,8 +727,10 @@ class RangeTests(unittest.TestCase):
             traced, _ = loss(None, rel, q, extra)
             torch.testing.assert_close(traced, total, rtol=0, atol=0)
             if count:
-                self.assertEqual(parts['range_objective'].item(), parts['range_nll'].item())
-                torch.testing.assert_close(trace['range_objective'], parts['range_nll'])
+                self.assertAlmostEqual(parts['range_objective'].item(),
+                                       parts['range_nll'].item() * count / len(q), places=6)
+                torch.testing.assert_close(trace['range_objective'],
+                                           parts['range_nll'] * (count / len(q)))
                 terms.append(total - parts['predictive'])
             else:
                 self.assertIsNone(trace['range_objective'])
@@ -739,8 +738,8 @@ class RangeTests(unittest.TestCase):
                 self.assertEqual(parts['range_objective'].item(), 0.)
                 torch.testing.assert_close(total, parts['predictive'], rtol=0, atol=0)
         logits = self.query @ self.keys[:3].T
-        first = logits[2].logsumexp(0) - logits[2, 1]
-        second = 2 * (logits[1, [0, 2]].logsumexp(0) - logits[1, 2]) / 3
+        first = (logits[2].logsumexp(0) - logits[2, 1]) / 1
+        second = 2 * (logits[1, [0, 2]].logsumexp(0) - logits[1, 2]) / 4
         reference = (first + second) / len(batches)
         value = sum(terms) / len(batches)
         torch.testing.assert_close(value, reference)
@@ -1685,7 +1684,9 @@ class RangeTests(unittest.TestCase):
             torch.testing.assert_close(loss.detach(), components['predictive'] + components['range_objective'])
             self.assertNotIn('range_train_mean', aux)
             self.assertNotIn('range_eligible', aux)
-            torch.testing.assert_close(components['range_objective'], components['range_nll'], rtol=0, atol=0)
+            torch.testing.assert_close(
+                components['range_objective'], components['range_nll'] * (2.0 / len(q)), rtol=1e-6, atol=1e-6
+            )
             no_novel = dict(aux, retrieval_novel=torch.zeros_like(aux['retrieval_novel']))
             skipped, skipped_parts = trainer.loss_composer(None, rel, q, no_novel)
             self.assertEqual(skipped_parts['range_supported_count'].item(), 0)
@@ -1765,7 +1766,7 @@ class RangeTests(unittest.TestCase):
             self.assertGreater(head_grad[2].norm().item(), 0.)
             torch.testing.assert_close(head_grad[0], torch.zeros_like(head_grad[0]))
 
-            # 3. Verify Orthogonal Persistence-Innovation support in ConvTransE (dense == sparse)
+            # 3. Verify full-sphere Base + Facet mixture decoding consistency (dense == sparse, sum_o P == 1)
             dense_post, comp_logits = decoder.forward_facets(q_sub, q_rel, ent, bundle)
             p_ans = torch.zeros(7, dtype=torch.long)
             o_ans = torch.arange(7, dtype=torch.long)
@@ -1774,18 +1775,6 @@ class RangeTests(unittest.TestCase):
             )
             torch.testing.assert_close(sparse_post, dense_post[0])
             torch.testing.assert_close(dense_post[0].exp().sum(), ent.new_tensor(1.0))
-
-            # Repeat target 1 receives ZERO probability mass from Base P_0^ind (strictly Persistence-only):
-            # When facet contributions are zeroed (comp_log_alpha = 0, no facets), P_0^ind(o=1) == 0 (-inf log-prob)
-            base_only_bundle = {
-                'active_pairs': torch.empty(0, dtype=torch.long),
-                'eff_list': [],
-                'precomputed_eta_comp': bundle['precomputed_eta_comp'],
-                'window_repeat_pairs': bundle['window_repeat_pairs'],
-            }
-            innov_only_logp, _ = decoder.forward_facets(q_sub, q_rel, ent, base_only_bundle)
-            self.assertTrue(torch.isneginf(innov_only_logp[0, 1]))
-            torch.testing.assert_close(innov_only_logp[0, [0, 2, 3, 4, 5, 6]].exp().sum(), ent.new_tensor(1.0))
 
 
 if __name__ == '__main__':
