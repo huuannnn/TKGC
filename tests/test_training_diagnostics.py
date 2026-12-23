@@ -55,6 +55,8 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertAlmostEqual(row['post_all_mrr'], mrr)
             self.assertTrue(row['train_full'] and row['val_full'] and row['online_full'])
             self.assertGreater(row['norm_range_batches'], 0)
+            self.assertEqual(row['norm_range'], 0.)
+            self.assertEqual(row['cos_post_range_batches'], 0)
             self.assertLess(row['norm_range_batches'], row['online_batches_expected'])
             self.assertEqual(row['base_all_count'], row['val_expected'])
         trainer.load_checkpoint(str(Path(trainer.chkpt_dir) / 'final.pt'))

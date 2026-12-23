@@ -48,11 +48,12 @@ from history_ops import WindowDiffusionIndex
 def p3_reference(comp, rel, dyn, subject):
     """Independent row-wise exponential map for nonzero P3 velocities."""
     layer = comp.history_proj
-    wr, wc, wh, wz, we, wa, _ = layer.weight.split(comp.dim, dim=1)
+    wr, _, wh, wz, we, wa, _ = layer.weight.split(comp.dim, dim=1)
     result = []
     for r, p, h in zip(rel, dyn, subject, strict=True):
         z = (we @ h) * torch.tanh(wa @ r)
-        u = torch.nn.functional.gelu(wr @ r + wc @ p + wh @ h + wz @ z + layer.bias)
+        role = (wh @ h) * torch.tanh(wr @ r)
+        u = torch.nn.functional.gelu(wz @ (role + z) + layer.bias)
         v = u - (u @ p) * p / comp.dim
         theta = v.norm() / math.sqrt(comp.dim)
         result.append(theta.cos() * p + (theta.sin() / theta) * v)
@@ -99,11 +100,11 @@ class FunctionalModelTests(unittest.TestCase):
             self.assertIsInstance(layer.weight, torch.nn.Parameter)
             self.assertEqual(set(dict(layer.named_parameters())), {'weight', 'bias'})
             self.assertEqual(layer.weight.shape, (8, 56))
-            q = torch.randn(5, 32, dtype=torch.double, requires_grad=True)
+            q = torch.randn(5, 8, dtype=torch.double, requires_grad=True)
             k = torch.randn(5, 24, dtype=torch.double, requires_grad=True)
-            full = layer(torch.cat((q, k), dim=1))
+            full = layer(torch.cat((q.new_zeros(5, 24), q, k), dim=1))
             e, a, m = k.chunk(3, dim=1)
-            split = layer.query(q) + layer.entity(e) + layer.time(a) + layer.subject(m)
+            split = layer.transition(q) + layer.entity(e) + layer.time(a) + layer.subject(m)
             torch.testing.assert_close(split, full)
             inputs = (q, k, layer.weight, layer.bias)
             for actual, expected in zip(torch.autograd.grad(split.square().sum(), inputs),
@@ -1330,7 +1331,7 @@ class RangeTests(unittest.TestCase):
             ent = torch.ones(4, 8)
             lag_step = torch.zeros(3, dtype=torch.long)
             args = (torch.tensor([[0, 0]]), role, local, torch.tensor([100., 0.5, 0.]),
-                    lag_step, ent, ent[:2], ent[:2], ent[:1], ent[:1])
+                    lag_step, ent, ent[:2], ent[:2], ent[:1], comp.history_proj.role_query(ent[:1], ent[:1]))
             src = torch.tensor([2, 2, 1])
             scores = comp._range_scores(*args, src=src)
             # Identical entities, lags, and subject prototypes yield identical neural logits regardless of mass ratio 100 vs 0.5.
@@ -1357,7 +1358,8 @@ class RangeTests(unittest.TestCase):
             with patch.object(ns['history_ops'], 'RangeScores', wraps=RangeScores) as pack:
                 scores = comp._range_scores(
                     torch.tensor([[0, 0], [3, 1]]), role, dict(row_s=empty, dst_s=empty),
-                    weights, torch.tensor([1, 1, 0, 0, 0]), ent, rel, rel, ent[[0, 3]], rel,
+                    weights, torch.tensor([1, 1, 0, 0, 0]), ent, rel, rel, ent[[0, 3]],
+                    comp.history_proj.role_query(ent[[0, 3]], rel),
                     src=src)
             packed_q, packed_k = pack.call_args.args[3:5]
             self.assertEqual(packed_q.shape, (2, comp.dim))
@@ -1379,8 +1381,8 @@ class RangeTests(unittest.TestCase):
                 key = (base + tangent) / (1 + tangent.square().mean(1, keepdim=True)).sqrt()
                 radius = math.sqrt(comp.dim)
                 direction = p3_reference(comp, rel, rel, ent[[0, 3]])
-                w_eta, w_dir = comp.range_query.weight.split(comp.dim, dim=1)
-                query = rel @ w_eta.T + direction @ w_dir.T + comp.range_query.bias
+                self.assertEqual(comp.range_query.weight.shape, (comp.dim, comp.dim))
+                query = direction @ comp.range_query.weight.T + comp.range_query.bias
                 torch.testing.assert_close(packed_q, query)
                 torch.testing.assert_close(packed_k, key)
                 rows = torch.tensor([0, 0, 1])
@@ -1647,7 +1649,7 @@ class RangeTests(unittest.TestCase):
             torch.testing.assert_close(bundle['channel_kappa'][0], torch.nn.functional.softplus(params[1:, 1]))
 
     @torch.no_grad()
-    def test_range_keeps_base_eta_while_peer_and_gate_use_projection(self):
+    def test_range_uses_shared_role_while_peer_and_gate_use_projected_base(self):
         ns = notebook_model()
         with torch.random.fork_rng():
             torch.manual_seed(17)
@@ -1666,10 +1668,11 @@ class RangeTests(unittest.TestCase):
                 sub, _, bundle, _ = comp(ent, rel, rel, torch.zeros(2, 1), [snapshot],
                                          torch.tensor([[0, 0]]), lambda sub, relation: eta)
             wr, _, wh, _, we, _, _ = comp.history_proj.weight.split(8, dim=1)
-            expected = eta + ((sub @ wh.T) * (rel[:1] @ wr.T).tanh()) @ we
+            role = (sub @ wh.T) * (rel[:1] @ wr.T).tanh()
+            expected = eta + role @ we
             projected = expected - expected[:, 1:2] * torch.eye(8)[1:2]
-            torch.testing.assert_close(score.call_args.args[-1], expected)
-            self.assertIs(score.call_args.args[-1], bundle['precomputed_eta_comp'])
+            torch.testing.assert_close(score.call_args.args[-1], role)
+            torch.testing.assert_close(bundle['precomputed_eta_comp'], expected)
             torch.testing.assert_close(compose.call_args.kwargs['eta_perp'], projected)
             torch.testing.assert_close(compose.call_args.kwargs['eta_tilt'],
                                        projected / (1 + projected.square().sum(-1, keepdim=True)).sqrt())
@@ -1704,7 +1707,7 @@ class RangeTests(unittest.TestCase):
                              [0, 2, 4])  # W_r, W_h and W_e only
             self.assertGreater(actual[1].norm().item(), 0.)
 
-    def test_p92_range_reuses_role_and_receives_base_gradient_path(self):
+    def test_range_reuses_role_and_bypasses_base_decoder(self):
         ns = notebook_model()
         with torch.random.fork_rng():
             torch.manual_seed(41)
@@ -1724,7 +1727,8 @@ class RangeTests(unittest.TestCase):
             role.assert_called_once()
             eta = bundle['precomputed_eta_comp']
             shared = linear.role_query(sub, rel[:1])
-            self.assertIs(eta, retrieve.call_args.args[-1])
+            role_input = retrieve.call_args.args[-1]
+            torch.testing.assert_close(role_input, shared)
             self.assertEqual(pack.call_args.args[3].shape, eta.shape)
             torch.testing.assert_close(eta, decoder.encode_pair_representations(sub, relation)
                                        + shared @ linear.weight[:, 32:40])
@@ -1733,11 +1737,32 @@ class RangeTests(unittest.TestCase):
             loss, count = TKGLossComposer._range_nll(scores, torch.tensor([0]), torch.tensor([2]),
                                                       torch.tensor([True]))
             self.assertEqual(count, 1)
-            grad, = torch.autograd.grad(loss, eta, retain_graph=True)
-            # Isolate the Range -> eta -> W_e path from direct key and role gradients.
-            via_eta, = torch.autograd.grad(eta, linear.weight, grad)
-            torch.testing.assert_close(via_eta[:, 32:40], shared.T @ grad)
-            self.assertGreater(via_eta[:, 32:40].norm().item(), 0.)
+            role_grad, base_grad, *decoder_grads = torch.autograd.grad(
+                loss, (role_input, eta, *decoder.parameters()), allow_unused=True, retain_graph=True)
+            self.assertIsNone(base_grad)
+            self.assertTrue(all(g is None for g in decoder_grads))
+            self.assertTrue(role_grad.isfinite().all() and role_grad.norm() > 0)
+            # Base consumes that same tensor through the tied entity transpose.
+            base_role_grad, = torch.autograd.grad(eta.sum(), role_input)
+            torch.testing.assert_close(base_role_grad, torch.ones_like(eta) @ linear.weight[:, 32:40].T)
+
+    def test_range_logits_independent_of_pair_encoder_for_both_poles(self):
+        ns = notebook_model()
+        with torch.random.fork_rng():
+            torch.manual_seed(17)
+            comp = ns['InductiveRepresentationComposer'](2, 8, dropout=0.).train()
+            ent = torch.eye(8) * math.sqrt(8)
+            hist = [SimpleNamespace(edge_index=torch.tensor([[0, 5, 6], [1, 3, 4]]),
+                                    edge_attr=torch.zeros(3, dtype=torch.long))]
+            pairs = torch.tensor([[0, 0], [7, 0]])  # Same pole and dynamics pole
+            args = (ent, ent[:2], ent[:2], ent.new_zeros(2, 1), hist, pairs)
+            _, _, first, a = comp(*args, lambda h, r: h + r)
+            _, _, second, b = comp(*args, lambda h, r: h - r)
+            self.assertFalse(torch.equal(first['precomputed_eta_comp'], second['precomputed_eta_comp']))
+            logits = a['range_scores'].logits
+            self.assertEqual(logits.isfinite().sum().item(), 5)
+            torch.testing.assert_close(logits, b['range_scores'].logits, rtol=0, atol=0)
+            torch.testing.assert_close(a['range_selected_pairs'], b['range_selected_pairs'])
 
     def test_transition_geometry_and_exponential_map(self):
         ns = notebook_model()
@@ -1756,10 +1781,9 @@ class RangeTests(unittest.TestCase):
             pole = (ent[1] + 3 * ent[2]) / math.sqrt(10)
             torch.testing.assert_close(geo['pole'][0], pole)
             lag_tbl = comp.lag_emb.weight
-            torch.testing.assert_close(geo['lag_mean'][0], 0.25 * lag_tbl[1] + 0.75 * lag_tbl[0])
-            torch.testing.assert_close(geo['lag_mean'][3], torch.zeros_like(ent[0]))
             rel, dyn, sub = ent[:4], ent[2:6], ent[4:8]
-            out = comp._range_transition(rel, dyn, sub, geo)
+            shared = comp.history_proj.role_query(sub, rel)
+            out = comp._range_transition(rel, dyn, sub, geo, shared)
             p3 = p3_reference(comp, rel, dyn, sub)
             torch.testing.assert_close(out[[1, 3]], p3[[1, 3]])
             torch.testing.assert_close(out.square().sum(1), ent.new_full((4,), 8))
@@ -1769,17 +1793,18 @@ class RangeTests(unittest.TestCase):
                         + 0.75 * (we @ ent[2]) * (wa @ lag_tbl[0]).tanh())
             torch.testing.assert_close(geo['transition_context'][0], expected)
             torch.testing.assert_close(geo['transition_context'][3], torch.zeros_like(expected))
-            x = torch.cat((rel[0], dyn[0], sub[0], expected))
-            raw = torch.nn.functional.gelu(linear.weight[:, :32] @ x + linear.bias)
+            wr, _, wh, wt, *_ = linear.weight.split(8, dim=1)
+            role = (wh @ sub[0]) * (wr @ rel[0]).tanh()
+            raw = torch.nn.functional.gelu(wt @ (role + expected) + linear.bias)
             v = raw - (raw @ pole) * pole / 8
             angle = v.norm() / math.sqrt(8)
             torch.testing.assert_close(out[0], pole * angle.cos() + v * angle.sin() / angle)
             grad, = torch.autograd.grad(out[0, 0], kernel)
             self.assertTrue(grad.isfinite().all() and grad.norm() > 0)
-            torch.testing.assert_close(comp._range_transition(rel, dyn, sub, None), p3)
+            torch.testing.assert_close(comp._range_transition(rel, dyn, sub, None, shared), p3)
             comp.spherical_manifold = False
-            self.assertIs(comp._range_transition(rel, dyn, sub, geo), dyn)
-            self.assertIs(comp._range_transition(rel, dyn, sub, None), dyn)
+            self.assertIs(comp._range_transition(rel, dyn, sub, geo, shared), dyn)
+            self.assertIs(comp._range_transition(rel, dyn, sub, None, shared), dyn)
 
     def test_p3_without_same_uses_subject_relation_and_shared_weights(self):
         ns = notebook_model()
@@ -1790,7 +1815,7 @@ class RangeTests(unittest.TestCase):
             rel = torch.nn.Parameter(ent[[0, 0, 0]])
             dyn = torch.nn.Parameter(ent[[1, 1, 1]])
             subject = torch.nn.Parameter(ent[[2, 3, 2]])
-            out = comp._range_transition(rel, dyn, subject, None)
+            out = comp._range_transition(rel, dyn, subject, None, comp.history_proj.role_query(subject, rel))
             torch.testing.assert_close(out, p3_reference(comp, rel, dyn, subject))
             torch.testing.assert_close(out[0], out[2])
             self.assertFalse(torch.allclose(out[0], out[1]))
@@ -1802,8 +1827,7 @@ class RangeTests(unittest.TestCase):
                 torch.testing.assert_close(g[1:], torch.zeros_like(g[1:]))
             self.assertTrue(gw.isfinite().all())
             blocks = gw.split(comp.dim, dim=1)
-            self.assertTrue(all(block.norm() > 0 for block in blocks[:6]))
-            self.assertEqual(blocks[6].count_nonzero().item(), 0)
+            self.assertEqual([i for i, block in enumerate(blocks) if block.count_nonzero()], [0, 2, 3, 4, 5])
 
     def test_mixed_transition_routes_gradients_by_same_validity(self):
         ns = notebook_model()
@@ -1815,7 +1839,8 @@ class RangeTests(unittest.TestCase):
             # Independent context leaves isolate the P3 path from P2's own W_e, W_a.
             z = torch.nn.Parameter(ent[[4, 5]])
             geo = dict(valid=torch.tensor([True, False]), pole=ent[[3, 6]], transition_context=z)
-            out = comp._range_transition(rel, dyn, sub, geo)
+            shared = comp.history_proj.role_query(sub, rel)
+            out = comp._range_transition(rel, dyn, sub, geo, shared)
             weight = comp.history_proj.weight
             p2_w, p2_z = torch.autograd.grad(out[0, 7], (weight, z), retain_graph=True)
             p3_w, p3_z = torch.autograd.grad(out[1, 7], (weight, z))
@@ -1824,7 +1849,7 @@ class RangeTests(unittest.TestCase):
             self.assertEqual(p2_w[:, 4 * comp.dim:].count_nonzero().item(), 0)
             self.assertEqual(p3_z.count_nonzero().item(), 0)
             self.assertGreater(p3_w[:, 4 * comp.dim:6 * comp.dim].norm().item(), 0)
-            torch.testing.assert_close(out[1], comp._range_transition(rel, dyn, sub, None)[1])
+            torch.testing.assert_close(out[1], comp._range_transition(rel, dyn, sub, None, shared)[1])
 
     def test_transition_distinguishes_swapped_destinations_with_equal_marginals(self):
         ns = notebook_model()
@@ -1838,12 +1863,12 @@ class RangeTests(unittest.TestCase):
                          lag_s=torch.tensor([1, 0, 1, 0]))
             kernel = ent.new_tensor([[0.5, 0.5]], requires_grad=True)
             geo = comp._same_geometry(local, kernel, ent, 2)
-            for key in ('mean', 'lag_mean', 'sojourn', 'pole'):
+            for key in ('mean', 'pole'):
                 torch.testing.assert_close(geo[key][0], geo[key][1])
             z = geo['transition_context']
             self.assertFalse(torch.allclose(z[0], z[1]))
             rel, dyn, sub = (ent[i].expand(2, -1) for i in (3, 4, 5))
-            direction = comp._range_transition(rel, dyn, sub, geo)
+            direction = comp._range_transition(rel, dyn, sub, geo, comp.history_proj.role_query(sub, rel))
             self.assertFalse(torch.allclose(direction[0], direction[1]))
 
             # Differentiate the joint context alone to isolate the tied key blocks.
@@ -1878,7 +1903,7 @@ class RangeTests(unittest.TestCase):
             shuffled = comp._same_geometry({k: v[perm] for k, v in local.items()}, kernel, ent, 2)
             torch.testing.assert_close(shuffled['transition_context'], geo['transition_context'])
             dyn = ent[2:4]
-            out = comp._range_transition(ent[:2], dyn, ent[4:6], geo)
+            out = comp._range_transition(ent[:2], dyn, ent[4:6], geo, comp.history_proj.role_query(ent[4:6], ent[:2]))
             torch.testing.assert_close(out[1], p3_reference(comp, ent[:2], dyn, ent[4:6])[1])
             self.assertIsNone(comp._same_geometry({k: v[:0] for k, v in local.items()}, kernel, ent, 2))
 
@@ -1895,8 +1920,8 @@ class RangeTests(unittest.TestCase):
             pairs = torch.tensor([[0, 0], [7, 0]])
             transitions = []
             predict = comp._range_transition
-            def capture(r, dyn, subject, geo):
-                out = predict(r, dyn, subject, geo)
+            def capture(r, dyn, subject, geo, role_query):
+                out = predict(r, dyn, subject, geo, role_query)
                 transitions.append((out, geo, r, dyn, subject))
                 return out
             log_kernel = torch.zeros(2, 2, requires_grad=True).log_softmax(1)
@@ -1915,10 +1940,7 @@ class RangeTests(unittest.TestCase):
             loss, count = TKGLossComposer._range_nll(
                 diag['range_scores'], torch.tensor([0]), torch.tensor([3]), torch.tensor([True]))
             self.assertEqual(count, 1)
-            grad_dir, grad_joint, grad_lag = torch.autograd.grad(
-                loss, (direction, geo['transition_context'], geo['lag_mean']), allow_unused=True)
-            # Only P0 retains the marginal lag mean. Range consumes P2 directly.
-            self.assertIsNone(grad_lag)
+            grad_dir, grad_joint = torch.autograd.grad(loss, (direction, geo['transition_context']))
             for grad in (grad_dir, grad_joint):
                 self.assertIsNotNone(grad)
                 self.assertTrue(grad.isfinite().all() and grad[0].norm() > 0)
@@ -1926,7 +1948,8 @@ class RangeTests(unittest.TestCase):
             with torch.no_grad():
                 layer = comp.history_proj
                 layer.load_state_dict({k: torch.zeros_like(v) for k, v in layer.state_dict().items()})
-            zero = predict(rel, rel, ent[:2], {k: v.detach() for k, v in geo.items()})
+            zero = predict(rel, rel, ent[:2], {k: v.detach() for k, v in geo.items()},
+                           layer.role_query(ent[:2], rel))
             torch.testing.assert_close(zero[0], geo['pole'][0])
             torch.testing.assert_close(zero[1], rel[1])
             p3_bias, = torch.autograd.grad(zero[1, 0], comp.history_proj.bias, retain_graph=True)
@@ -2377,8 +2400,7 @@ class RangeTests(unittest.TestCase):
             for grad in grads:
                 self.assertTrue(grad.isfinite().all() and grad.norm() > 0)
 
-            for block in grads[0].split(comp.dim, dim=1):
-                self.assertGreater(block.norm().item(), 0)
+            self.assertEqual(grads[0].shape, (comp.dim, comp.dim))
 
             # 3. Verify full-sphere Base + Facet mixture decoding consistency (dense == sparse, sum_o P == 1)
             evolved = diag['entity_state']

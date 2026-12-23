@@ -21,7 +21,10 @@ def eta_metrics(trace, eta):
         elif term is None:
             grad = None
         else:
-            grad, = torch.autograd.grad(term, eta, retain_graph=True)
+            # A supported independent Range objective has zero derivative at eta.
+            # An absent objective stays unavailable above. Zero norms have no cosine.
+            grad, = torch.autograd.grad(term, eta, retain_graph=True,
+                                        materialize_grads=(name == "range"))
             grad = grad.detach().flatten().double()
         gradients[name] = grad
         norms[name] = (torch.linalg.vector_norm(grad) if grad is not None
