@@ -7,6 +7,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from history_ops import group_counts
+
 
 class TrueAnswerMasker:
     """Sparse masking of other true answers sharing the same query within a snapshot."""
@@ -105,7 +107,7 @@ class TrueAnswerMasker:
         group_answers = torch.unique(
             torch.stack((group_ids, answers), dim=1), dim=0, sorted=True
         )
-        counts = torch.bincount(group_answers[:, 0], minlength=groups.size(0))
+        counts = group_counts(group_answers[:, 0], groups.size(0))
         offsets = counts.cumsum(0) - counts
         row_counts = counts[group_ids]
         row_counts = torch.where(row_counts > 1, row_counts, torch.zeros_like(row_counts))
@@ -231,8 +233,8 @@ class TKGLossComposer(nn.Module):
             has_mask = has_mask.index_fill(0, mask_rows, True)
             need_fb = has_mask & (rem_ratio64.detach() <= 1e-11)
 
-        if (rem_ratio64.detach().min() <= 1e-11) and bool(need_fb.any()):
-            fb_rows = torch.nonzero(need_fb, as_tuple=False).squeeze(-1)
+        fb_rows = torch.where(need_fb)[0]
+        if fb_rows.numel():
             row_to_fb = torch.full((n_rows,), -1, device=scores.device, dtype=torch.long)
             row_to_fb = row_to_fb.index_copy(0, fb_rows, torch.arange(fb_rows.numel(), device=scores.device))
             sub_scores = scores[fb_rows]  # Advanced indexing creates a tiny `[n_fb, |C|]` copy ONLY for saturated rows
@@ -300,8 +302,8 @@ class TKGLossComposer(nn.Module):
             has_mask = has_mask.index_fill(0, u_p, True)
             need_fb = has_mask & (rem_ratio64.detach() <= 1e-11)
 
-        if (rem_ratio64.detach().min() <= 1e-11) and bool(need_fb.any()):
-            fb_pids = torch.nonzero(need_fb, as_tuple=False).squeeze(-1)
+        fb_pids = torch.where(need_fb)[0]
+        if fb_pids.numel():
             p_to_fb = torch.full((num_pairs,), -1, device=pair_scores.device, dtype=torch.long)
             p_to_fb = p_to_fb.index_copy(0, fb_pids, torch.arange(fb_pids.numel(), device=pair_scores.device))
             sub_ps = pair_scores[fb_pids]
@@ -358,7 +360,7 @@ class TKGLossComposer(nn.Module):
             return -log_ppost_tgt, log_ppost_tgt
 
         # Compute `1 - sum_{o' in A_p \ {o_i}} P_post(o' | p)` purely on device in float64 (N_ans ~ 10^3, <0.02ms, 0 sync)
-        ans_cnt = torch.bincount(p_ans, minlength=num_pairs)
+        ans_cnt = group_counts(p_ans, num_pairs)
         q_cnt = ans_cnt[q_to_pair]
         p_post_ans_f64 = ans_log_post.to(torch.float64).exp()
         pair_true_sum_f64 = p_post_ans_f64.new_zeros(num_pairs).index_add(0, p_ans, p_post_ans_f64)
@@ -439,7 +441,8 @@ class TKGLossComposer(nn.Module):
             raise ValueError("Expected one full-history novelty label per training query")
         found, positions = scores.locate(q_to_pair, targets)
         eligible = novel[found] & torch.isfinite(scores.logits[positions])
-        selected = found[eligible]
+        active = torch.where(eligible)[0]
+        selected = found[active]
         if trace is not None:
             trace["range_indices"] = selected
         if selected.numel() == 0:
@@ -447,16 +450,8 @@ class TKGLossComposer(nn.Module):
         # Mask every simultaneous true answer, including out-of-window repeats.
         # Each positive is restored separately by softplus(log Z_neg - score_pos).
         negatives = scores.logits.index_fill(0, positions.unique(), -torch.inf)
-        partitions = []
-        for rows, _, block in scores.blocks(negatives):
-            if not block.size(1):
-                partitions.append(negatives.new_full(rows.shape, -torch.inf))
-                continue
-            has_neg = torch.isfinite(block).any(dim=1)
-            safe = block.masked_fill(~has_neg[:, None], 0)
-            partitions.append(torch.logsumexp(safe, 1).masked_fill(~has_neg, -torch.inf))
-        log_z = negatives.new_empty(scores.order.shape).scatter(0, scores.order, torch.cat(partitions))
-        positive = scores.logits[positions[eligible]]
+        log_z = scores.log_partitions(negatives)
+        positive = scores.logits[positions[active]]
         per_query = F.softplus(log_z[q_to_pair[selected]] - positive)
         return per_query.mean(), selected.numel()
 
@@ -494,7 +489,10 @@ class TKGLossComposer(nn.Module):
             o_ans = aux["ans_ent_idx"]
             rel_rows = aux.get("ans_rel_rows", None)
             rel_cols = aux.get("ans_rel_cols", None)
-            num_pairs_sp = int(aux.get("num_unique_pairs", int(q_to_pair.max().item()) + 1 if q_to_pair.numel() > 0 else 0))
+            if "num_unique_pairs" in aux:
+                num_pairs_sp = int(aux["num_unique_pairs"])
+            else:
+                num_pairs_sp = int(q_to_pair.max().item()) + 1 if q_to_pair.numel() else 0
             per_q_post, log_ppost_tgt = self._sparse_ans_masked_nll(
                 ans_post_log_prob,
                 p_ans,

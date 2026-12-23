@@ -20,29 +20,7 @@ from evaluation import HistoricalRegimeEvaluator, build_filter_answers_from_quad
 from history_ops import RangeScores, WindowDiffusionIndex
 from losses import TKGLossComposer, TrueAnswerMasker
 from trainer import Trainer
-
-
-def notebook_model():
-    """Load actual classes without running training, plotting or notebook reloads."""
-    cells = json.loads((Path(__file__).resolve().parents[1] / 'main.ipynb').read_text())['cells']
-    namespace = {}
-    exec("""
-import math, weakref, bisect
-from collections import OrderedDict
-from typing import Any, Optional
-import torch
-from torch import nn
-import torch.nn.functional as F
-import history_ops, losses
-from history_ops import WindowDiffusionIndex
-""", namespace)
-    for cell in cells:
-        src = ''.join(cell['source'])
-        if src.startswith(('class BaseRelationEmbedding', 'def _as_dtype', 'class GlobalRelationDynamics',
-                           'class InductiveRepresentationComposer', 'class _ChunkedFlatLogSumExp',
-                           'class Model(', 'model_config =')):
-            exec(src, namespace)
-    return namespace
+from profiling.notebook import notebook_model
 
 
 def p3_reference(comp, rel, dyn, subject):
@@ -1166,6 +1144,41 @@ class RangeTests(unittest.TestCase):
         local = dict(row_s=torch.tensor([4, 4]), dst_s=torch.tensor([2, 2]))
         self.scores = RangeScores(pairs, self.role, 6, self.query, self.keys,
                                   self.mass, local)
+
+    def test_range_layout_reuses_only_shapes_and_invalidates_changed_pairs(self):
+        pairs = torch.tensor([[0, 0], [0, 1]])
+        local = dict(row_s=torch.empty(0, dtype=torch.long), dst_s=torch.empty(0, dtype=torch.long))
+        layout = {}
+        role = dict(self.role, _range_layout=layout)
+
+        def score(query):
+            return RangeScores(pairs, role, 6, query, self.keys, self.mass, local)
+
+        first = score(self.query[:2])
+        sizes = layout['sizes']
+        second = score(self.query[1:3])
+        self.assertIs(sizes, layout['sizes'])
+        self.assertFalse(torch.equal(first.logits, second.logits))
+        pairs[0, 1] = 1
+        changed = score(self.query[:2])
+        self.assertIsNot(sizes, layout['sizes'])
+        self.assertEqual(changed.logits.numel(), 2)
+
+    def test_packed_range_partitions_and_gradients(self):
+        for device in (['cpu', 'cuda'] if torch.cuda.is_available() else ['cpu']):
+            pairs = torch.tensor([[0, 1], [0, 0], [0, 2], [0, 0]], device=device)
+            role = {k: v.to(device) for k, v in self.role.items()}
+            empty = torch.empty(0, device=device, dtype=torch.long)
+            scores = RangeScores(pairs, role, 6, self.query[:4].to(device), self.keys.to(device),
+                                 self.mass.to(device), dict(row_s=empty, dst_s=empty))
+            # Empty relation, a fully filtered row and high dynamic range.
+            v = torch.tensor([300., -300., 299., -torch.inf, -torch.inf, -torch.inf, 2.],
+                             device=device, dtype=torch.double, requires_grad=True)
+            actual = scores.log_partitions(v)
+            expected = torch.stack((v[6], v[:3].logsumexp(0), v[3], v[3]))
+            torch.testing.assert_close(actual, expected)
+            g, = torch.autograd.grad(actual[:2].sum(), v)
+            torch.testing.assert_close(g, torch.autograd.grad(expected[:2].sum(), v)[0])
 
     def test_selection_precedes_truncation(self):
         rows, indices, weights, tail = self.scores.select(1, 0.05)

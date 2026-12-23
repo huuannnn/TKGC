@@ -251,7 +251,7 @@ class Trainer:
         if self._last_auxiliary is not None and "range_scores" in self._last_auxiliary:
             labels = getattr(batch[1][0], "retrieval_novel", None)
             if labels is not None:
-                self._last_auxiliary["retrieval_novel"] = labels.to(target_quads.device)
+                self._last_auxiliary["retrieval_novel"] = labels.to(target_quads.device, non_blocking=True)
         return ent_score, rel_score, target_quads
 
     @torch.no_grad()
@@ -260,11 +260,12 @@ class Trainer:
         params = [p for p in self.model.parameters() if p.grad is not None]
         if not params:
             return
-        norms = torch.stack([torch.linalg.vector_norm(p.grad) for p in params])
+        grads = [p.grad for p in params]
+        norms = torch.stack(torch._foreach_norm(grads, 2.0))
         total_norm = torch.linalg.vector_norm(norms)
         scale = (self.grad_norm / (total_norm + 1e-6)).clamp(max=1.0)
-        for p in params:
-            p.grad = p.grad * scale
+        for p, clipped in zip(params, torch._foreach_mul(grads, scale), strict=True):
+            p.grad = clipped
 
     def _step(self, batch, train: bool, _return_tensor: bool = False):
         if train:
@@ -438,21 +439,14 @@ class Trainer:
                 else:
                     masked_ps = pair_scores
 
-                col_ids = None
+                col_ids = torch.arange(num_cand, device=pair_scores.device)
                 rank_chunks = []
                 for st in range(0, n_q, 2048):
                     ed = min(st + 2048, n_q)
                     ps_c = masked_ps[q_to_pair[st:ed]]
                     ts_c = target_scores[st:ed].unsqueeze(1)
-                    gt_c = (ps_c > ts_c).sum(dim=1)
-                    ties_c = ps_c == ts_c
-                    if bool(ties_c.any()):
-                        if col_ids is None:
-                            col_ids = torch.arange(num_cand, device=pair_scores.device).unsqueeze(0)
-                        ties_before = (ties_c & (col_ids < targets[st:ed].unsqueeze(1))).sum(dim=1)
-                        rk_c = gt_c + ties_before + 1
-                    else:
-                        rk_c = gt_c + 1
+                    ties_before = (ps_c == ts_c) & (col_ids < targets[st:ed, None])
+                    rk_c = ((ps_c > ts_c) | ties_before).sum(dim=1) + 1
                     rank_chunks.append(1.0 / rk_c.to(torch.float64))
                 return torch.cat(rank_chunks)
 

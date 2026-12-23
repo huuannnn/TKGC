@@ -95,6 +95,11 @@ def _as_dtype(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     return x if x.dtype == dtype else x.to(dtype)
 
 
+def group_counts(ids: torch.Tensor, size: int) -> torch.Tensor:
+    """Histogram for IDs already known to be in [0, size). No device max to size the output."""
+    return ids.new_zeros(size, dtype=torch.long).index_add(0, ids, torch.ones_like(ids, dtype=torch.long))
+
+
 def expand_ranges(sorted_prefix: torch.Tensor, query_prefix: torch.Tensor):
     """For each query `u`, enumerate every index `i` where `sorted_prefix[i] == query_prefix[u]`."""
     sorted_prefix = sorted_prefix.contiguous()
@@ -138,32 +143,48 @@ class RangeScores:
         rel, dst = role["u_rel"], role["u_dst"]
         self.rd_keys = rel * num_entities + dst  # sorted by get_window
         n_rel = role["avail_rel_mask"].numel()
-        counts = torch.bincount(rel, minlength=n_rel)
+        # The history index owns one layout per cached window. Reuse only structure,
+        # never logits, learned temporal mass, or anything depending on target objects.
+        layout = role.get("_range_layout")
+        cacheable = (layout is not None and not torch.is_inference_mode_enabled()
+                     and not torch.is_inference(pairs) and not torch.is_inference(rel))
+        signature = (pairs._version, rel._version, n_rel) if cacheable else None
+        counts = group_counts(rel, n_rel)
         self.starts = counts.cumsum(0) - counts
         self.order = self.relations.argsort()
-        widths = counts[self.relations[self.order]]
-        self.offsets = torch.empty_like(widths).scatter(0, self.order, widths.cumsum(0) - widths)
-        sizes = torch.stack((torch.bincount(self.relations, minlength=n_rel), counts), dim=1)
-        # One host transfer for all block shapes. No per-query loops or padded vocabulary.
+        self.widths = counts[self.relations[self.order]]
+        self.offsets = torch.empty_like(self.widths).scatter(
+            0, self.order, self.widths.cumsum(0) - self.widths)
+        if (cacheable and layout.get("signature") == signature
+                and layout["pairs"]() is pairs and layout["rel"]() is rel):
+            nq, nk = layout["sizes"]
+        else:
+            nq, nk = torch.stack((group_counts(self.relations, n_rel), counts)).tolist()
+            if cacheable:
+                layout.update(signature=signature, pairs=weakref.ref(pairs), rel=weakref.ref(rel),
+                              sizes=(nq, nk))
+        # Split once so backward concatenates gradients instead of allocating
+        # a full zero-filled gradient for every slice.
         self.shapes = []
         blocks = []
-        q_start = rd_start = 0
         supported = mass > 0
         prior_only = query is None and keys is None
-        log_prior = mass.masked_fill(~supported, 1).log() if prior_only else None
-        for nq, width in sizes.tolist():
-            if nq:
-                self.shapes.append((nq, width, rd_start))
-                rows = self.order[q_start:q_start + nq]
-                cols = slice(rd_start, rd_start + width)
-                if prior_only:
-                    logits = log_prior[cols].expand(nq, -1)
-                else:
-                    logits = (query[rows] @ keys[cols].T) / math.sqrt(query.size(-1))
-                blocks.append(logits.masked_fill(~supported[cols], -torch.inf).flatten())
-            q_start = q_start + nq
-            rd_start = rd_start + width
+        if prior_only:
+            key_parts = mass.masked_fill(~supported, 1).log().split(nk)
+            queries = self.order.split(nq)
+        else:
+            key_parts = keys.split(nk)
+            queries = query.index_select(0, self.order).split(nq)
+        rd_start = 0
+        for q, k, valid in zip(queries, key_parts, supported.split(nk), strict=True):
+            if len(q):
+                self.shapes.append((len(q), len(k), rd_start))
+                block = k.expand(len(q), -1) if prior_only else q @ k.T
+                blocks.append(block.masked_fill(~valid, -torch.inf).flatten())
+            rd_start = rd_start + len(k)
         scores = torch.cat(blocks) if blocks else mass.new_empty(0)
+        if not prior_only:
+            scores = scores / math.sqrt(query.size(-1))
         rows = torch.cat((torch.arange(len(pairs), device=pairs.device), local["row_s"]))
         objects = torch.cat((pairs[:, 0], local["dst_s"]))
         _, excluded = self.locate(rows, objects)
@@ -173,59 +194,78 @@ class RangeScores:
         """Return matching input indices and packed positions. Never insert missing objects."""
         ids = self.relations[rows] * self.num_entities + objects
         pos = torch.searchsorted(self.rd_keys, ids)
-        matched = torch.where(pos < self.rd_keys.numel())[0]
-        matched = matched[self.rd_keys[pos[matched]] == ids[matched]]
+        if not self.rd_keys.numel():
+            return rows[:0], rows[:0]
+        matched = torch.where((pos < self.rd_keys.numel()) &
+                              (self.rd_keys[pos.clamp_max(self.rd_keys.numel() - 1)] == ids))[0]
         p = rows[matched]
         return matched, self.offsets[p] + pos[matched] - self.starts[self.relations[p]]
 
     def blocks(self, values):
-        start = q_start = 0
-        for nq, width, rd_start in self.shapes:
-            end = start + nq * width
-            yield self.order[q_start:q_start + nq], rd_start, values[start:end].view(nq, width)
-            q_start = q_start + nq
-            start = end
+        pieces = values.split([n * w for n, w, _ in self.shapes])
+        rows = self.order.split([n for n, _, _ in self.shapes])
+        for ids, flat, (n, width, first) in zip(rows, pieces, self.shapes, strict=True):
+            yield ids, first, flat.view(n, width)
+
+    def _sum_rows(self, values):
+        # widths are constructed from the exact packed layout, including empty rows.
+        return torch.segment_reduce(values, "sum", lengths=self.widths, unsafe=True)
+
+    def log_partitions(self, values):
+        """One stable reduction over the packed rows. All-masked rows have zero gradient."""
+        peak = torch.segment_reduce(values.detach(), "max", lengths=self.widths, unsafe=True,
+                                    initial=-torch.inf)
+        valid = torch.isfinite(peak)
+        shift = peak.masked_fill(~valid, 0)
+        expanded = shift.repeat_interleave(self.widths, output_size=values.numel())
+        total = self._sum_rows((values - expanded).exp())
+        log_z = shift + total.masked_fill(~valid, 1).log()
+        return log_z.new_empty(log_z.shape).scatter(0, self.order, log_z.masked_fill(~valid, -torch.inf))
 
     def select(self, cap, mass_eps):
-        """Rank first, then retain the existing mass prefix subject to the Range budget."""
+        """Keep native topk tie choices, then process all mass prefixes and gradients together."""
         tail = self.logits.new_full(self.relations.shape, torch.nan)
-        selected = []
-        tail_rows, tail_values = [], []
-        for rows, first, block in self.blocks(self.logits):
-            if not block.size(1):
-                continue
-            with torch.no_grad():
-                best, pos = block.topk(min(cap, block.size(1)), dim=1)
-                valid = torch.isfinite(best)
-                available = valid[:, 0]
-                shift = best[:, :1].masked_fill(~available[:, None], 0)
-                full = (block - shift).exp()
-                total = full.sum(1, keepdim=True)
-                ranked = full.gather(1, pos)
-                previous = torch.cat((torch.zeros_like(best[:, :1]), ranked[:, :-1].cumsum(1)), dim=1)
-                keep = valid & (previous < (1.0 - mass_eps) * total)
-                # Sum the actual omitted mass to avoid 1 - p cancellation.
-                omitted = full.scatter(1, pos, ranked.masked_fill(keep, 0))
-                fraction = omitted.sum(1) / total[:, 0].masked_fill(~available, torch.nan)
-                if self.selection_trace is not None:
-                    # Capture actual top-k IDs before prefix pruning, including native tie choices.
-                    z = total[:, 0].masked_fill(~available, torch.nan)
-                    entropy = z.log() - torch.xlogy(full, full).sum(1) / z
-                    retained = ranked.masked_fill(~keep, 0).sum(1) / z
-                    self.selection_trace.append((rows, pos + first, valid, entropy, retained))
-                tail_rows.append(rows)
-                tail_values.append(fraction)
-                del full, omitted
-            # One normalization over retained scores, with gradients through both query and key.
-            kept = (block.gather(1, pos) - shift).masked_fill(~keep, -torch.inf).exp()
-            weights = kept / kept.sum(1, keepdim=True).masked_fill(~available[:, None], 1)
-            selected.append((rows[:, None].expand_as(pos), pos + first, weights, keep))
-        if not selected:
+        if not self.logits.numel() or not cap:
             empty = self.order[:0]
             return empty, empty, self.logits[:0], tail
-        tail = tail.index_copy(0, torch.cat(tail_rows), torch.cat(tail_values))
-        row, idx, weight, keep = (torch.cat([x.flatten() for x in parts]) for parts in zip(*selected))
-        return row[keep], idx[keep], weight[keep], tail
+        with torch.no_grad():
+            # Only topk depends on the exact relation width. No per-block mask compaction.
+            cap = min(cap, max(w for _, w, _ in self.shapes))
+            parts = []
+            for _, _, block in self.blocks(self.logits):
+                k = min(cap, block.size(1))
+                pos = block.topk(k, dim=1).indices
+                parts.append(torch.nn.functional.pad(pos, (0, cap - k)) if k < cap else pos)
+            pos = torch.cat(parts)
+            rows = self.order
+            in_bounds = torch.arange(cap, device=rows.device) < self.widths[:, None]
+            packed = (self.offsets[rows, None] + pos).masked_fill(~in_bounds, 0)
+            best = self.logits[packed].masked_fill(~in_bounds, -torch.inf)
+            valid = torch.isfinite(best)
+            available = valid[:, 0]
+            shift = best[:, 0].masked_fill(~available, 0)
+            full = (self.logits - shift.repeat_interleave(self.widths, output_size=self.logits.numel())).exp()
+            total = self._sum_rows(full)
+            ranked = full[packed].masked_fill(~valid, 0)
+            previous = torch.nn.functional.pad(ranked[:, :-1].cumsum(1), (1, 0))
+            keep = valid & (previous < (1.0 - mass_eps) * total[:, None])
+            # The extra sentinel prevents padded entries from overwriting a real omitted score.
+            omitted = torch.nn.functional.pad(full, (0, 1)).index_fill(
+                0, packed.masked_fill(~keep, full.numel()).flatten(), 0)[:-1]
+            z = total.masked_fill(~available, torch.nan)
+            tail = tail.index_copy(0, rows, self._sum_rows(omitted) / z)
+            indices = pos + self.starts[self.relations[rows], None]
+            if self.selection_trace is not None:
+                entropy = z.log() - self._sum_rows(torch.xlogy(full, full)) / z
+                retained = ranked.masked_fill(~keep, 0).sum(1) / z
+                sizes = [n for n, _, _ in self.shapes]
+                fields = (rows, indices, valid, entropy, retained)
+                parts = zip(*(v.split(sizes) for v in fields), strict=True)
+                self.selection_trace.extend(data for data, (_, w, _) in zip(parts, self.shapes, strict=True) if w)
+        kept = (self.logits[packed] - shift[:, None]).masked_fill(~keep, -torch.inf).exp()
+        weights = kept / kept.sum(1, keepdim=True).masked_fill(~available[:, None], 1)
+        row, col = torch.where(keep)
+        return rows[row], indices[row, col], weights[row, col], tail
 
 
 class WindowDiffusionIndex:
@@ -307,7 +347,7 @@ class WindowDiffusionIndex:
         g = group_ids[perm].contiguous()
         m = masses[perm]
 
-        cnt = torch.bincount(g, minlength=num_groups)
+        cnt = group_counts(g, num_groups)
         grp_offsets = cnt.cumsum(0) - cnt
         rank = torch.arange(g.numel(), device=g.device) - grp_offsets[g]
 
@@ -324,13 +364,14 @@ class WindowDiffusionIndex:
         threshold = max(0.0, min(1.0 - float(mass_eps), 1.0))
         keep = (rank == 0) | ((prev_csum < threshold) & (rank < int(max_k)))
 
-        g_keep = g[keep].contiguous()
-        selected = pos[perm[keep]]
+        kept_idx = torch.where(keep)[0]
+        g_keep = g[kept_idx]
+        selected = pos[perm[kept_idx]]
         if support_only:
             # Peer needs indices only. Its live logits are normalized on retained objects.
-            discarded = p.new_zeros(num_groups).index_add(0, g[~keep], p[~keep])
+            discarded = p.new_zeros(num_groups).index_add(0, g, p.masked_fill(keep, 0))
             return selected, discarded
-        p_raw_keep = p[keep]
+        p_raw_keep = p[kept_idx]
         kept_prob = p.new_zeros(num_groups).index_add(0, g_keep, p_raw_keep)
         # Renormalize strictly over B_g so sum_{o in B_g} P_tilde_g(o) == 1.0 identically
         p_tilde_keep = p_raw_keep / kept_prob[g_keep]
@@ -400,13 +441,10 @@ class WindowDiffusionIndex:
                 src_order = torch.argsort(src)
                 src_sorted = src[src_order].contiguous()
 
-            srd_key = (
-                torch.unique((src * num_rels + rel) * num_entities + dst)
-                if src.numel() > 0
-                else torch.empty(0, device=device, dtype=torch.long)
-            )
+            sro_each = (src * num_rels + rel) * num_entities + dst
+            srd_key, sro_inv = torch.unique(sro_each, return_inverse=True)
             avail_rel_mask_static = (
-                torch.bincount(rel, minlength=num_rels) > 0
+                group_counts(rel, num_rels) > 0
                 if rel.numel() > 0
                 else torch.zeros(num_rels, device=device, dtype=torch.bool)
             )
@@ -429,9 +467,7 @@ class WindowDiffusionIndex:
 
                 # Unique (s, r, o) bipartite edges within window K for 3-hop peer co-action:
                 #   (s, r) --[anchor x]--> (r, x) --[peer s' != s]--> (s', r) --[novel o]--> o
-                sr_each = src * num_rels + rel
-                sro_each = sr_each * num_entities + dst
-                u_sro, sro_inv = torch.unique(sro_each, return_inverse=True)
+                u_sro = srd_key
                 n_sro = u_sro.numel()
                 u_sr = u_sro // num_entities
                 u_s = u_sr // num_rels
@@ -439,8 +475,8 @@ class WindowDiffusionIndex:
                 u_o = u_sro % num_entities
                 u_ro = u_r * num_entities + u_o
                 u_rd_idx = torch.searchsorted(rd_key, u_ro).clamp(max=max(n_u - 1, 0))
-                _, u_ro_grp = torch.unique(u_ro, return_inverse=True)
-                _, u_sr_grp = torch.unique(u_sr, return_inverse=True)
+                u_ro_grp = u_rd_idx
+                sr_groups, u_sr_grp = torch.unique_consecutive(u_sr, return_inverse=True)
                 peer_struct = {
                     "n_sro": n_sro,
                     "sro_inv": sro_inv,
@@ -451,8 +487,8 @@ class WindowDiffusionIndex:
                     "u_rd_idx": u_rd_idx,
                     "u_ro_grp": u_ro_grp,
                     "u_sr_grp": u_sr_grp,
-                    "n_ro_grp": int(u_ro_grp.max().item()) + 1 if n_sro > 0 else 0,
-                    "n_sr_grp": int(u_sr_grp.max().item()) + 1 if n_sro > 0 else 0,
+                    "n_ro_grp": n_u,
+                    "n_sr_grp": sr_groups.numel(),
                 }
 
             # A relation is adjacent to itself and to relations sharing either
@@ -466,6 +502,7 @@ class WindowDiffusionIndex:
                 neighbors = (incidence @ incidence.T) > 0
 
             topo = {
+                "_range_layout": {},
                 "relation_neighbors": neighbors,
                 "events": events,
                 "has_any_rel": bool(rel.numel() > 0),
@@ -526,10 +563,10 @@ class WindowDiffusionIndex:
                 u_dst,
                 torch.arange(n_u, device=device),
             )
-            cnt_top = torch.bincount(top_rel, minlength=num_rels)
+            cnt_top = group_counts(top_rel, num_rels)
             avail_rel_mask = (cnt_top > 0) & (rel_total_mass > 0)
-            max_cnt_top = int(cnt_top.max().item()) if top_rel.numel() > 0 else 0
             role_topo = {
+                "_range_layout": topo["_range_layout"],
                 "n_u": n_u,
                 "rd_inv": rd_inv,
                 "u_rel": u_rel,
@@ -543,7 +580,6 @@ class WindowDiffusionIndex:
                 "top_prob": top_prob,
                 "top_dst": top_dst,
                 "top_idx": top_idx,
-                "max_cnt_top": max_cnt_top,
             }
 
         # 4. Build Kernel-Weighted Bipartite Peer Co-Transition Tables for 3-hop Collaborative Induction
@@ -692,13 +728,14 @@ class WindowDiffusionIndex:
                 rq, re, te, de, le = q_relation[row], rel[ev], tau[ev], dst[ev], lag_step[ev]
                 same = re == rq
                 if use_same:
+                    same_idx = torch.where(same)[0]
                     row_s, dst_s, te_s, rq_s, lag_s = (
-                        row[same], de[same], te[same], rq[same], le[same]
+                        row[same_idx], de[same_idx], te[same_idx], rq[same_idx], le[same_idx]
                     )
                     if row_s.numel() > 0:
                         mass_s = k_mat[rq_s, te_s]
                 if use_cross:
-                    cm = ~same
+                    cm = torch.where(~same)[0]
                     row_c, rq_c, re_c, te_c, dst_c, lag_c = (
                         row[cm], rq[cm], re[cm], te[cm], de[cm], le[cm]
                     )
@@ -734,7 +771,7 @@ class WindowDiffusionIndex:
                 support_only=True,
             )
             keep_mask_c = torch.zeros(n_poc, device=device, dtype=torch.bool)
-            ev_keep_c = keep_mask_c.index_fill(0, keep_grp_c, True)[po_inv_c]
+            ev_keep_c = torch.where(keep_mask_c.index_fill(0, keep_grp_c, True)[po_inv_c])[0]
             row_cf, dst_cf, te_cf, rq_cf, re_cf, lag_cf, mass_cf = (
                 v[ev_keep_c] for v in (row_c, dst_c, te_c, rq_c, re_c, lag_c, mass_c)
             )
@@ -806,11 +843,11 @@ class WindowDiffusionIndex:
                             if r2_idx.numel() > 0:
                                 p_pair = kp_row[r2_idx]
                                 peer_s = peer_topo["ro_peer_s"][p2_pos]
-                                valid_peer = peer_s != q_subject[p_pair]
+                                valid_peer = torch.where(peer_s != q_subject[p_pair])[0]
                                 p_pair = p_pair[valid_peer]
                                 if p_pair.numel() > 0:
                                     peer_s = peer_s[valid_peer]
-                                    w_peer = kp_prob[r2_idx][valid_peer] * peer_topo["ro_peer_prob"][p2_pos][valid_peer]
+                                    w_peer = kp_prob[r2_idx[valid_peer]] * peer_topo["ro_peer_prob"][p2_pos[valid_peer]]
 
                                     # Deduplicate `(query_pair, peer_s)` across shared anchors
                                     # and apply conditional (1 - mass_eps) truncation within max_facets budget
@@ -844,13 +881,14 @@ class WindowDiffusionIndex:
                                             ).clamp(max=srd_key.numel() - 1)
                                             nov_p = nov_p & (srd_key[idx_srd_p] != c_srd)
 
-                                        c_pair = c_pair[nov_p]
+                                        nov_idx = torch.where(nov_p)[0]
+                                        c_pair = c_pair[nov_idx]
                                         if c_pair.numel() > 0:
                                             row_b = c_pair
-                                            dst_b = c_obj[nov_p]
-                                            rd_idx_b = c_rd[nov_p]
-                                            prior_b = c_w[nov_p]
-                                            peer_source = sp_s[r3_idx[nov_p]]
+                                            dst_b = c_obj[nov_idx]
+                                            rd_idx_b = c_rd[nov_idx]
+                                            prior_b = c_w[nov_idx]
+                                            peer_source = sp_s[r3_idx[nov_idx]]
                                             has_peer_cands = has_peer_cands.index_fill(0, row_b, True)
 
                     has_same = torch.zeros_like(has_peer_cands).index_fill(0, row_s, True)
@@ -865,17 +903,17 @@ class WindowDiffusionIndex:
                         foot_mat = k_mat.new_zeros(n_loc, num_rels)
                         if row_s.numel() > 0:
                             loc_s = pair_to_loc[row_s]
-                            ms_fb = loc_s >= 0
+                            ms_fb = torch.where(loc_s >= 0)[0]
                             foot_mat = foot_mat.index_put((loc_s[ms_fb], rq_s[ms_fb]), mass_s[ms_fb], accumulate=True)
                         if row_c.numel() > 0:
                             loc_c = pair_to_loc[row_c]
-                            mc_fb = loc_c >= 0
+                            mc_fb = torch.where(loc_c >= 0)[0]
                             rc_fb = re_c[mc_fb]
                             foot_mat = foot_mat.index_put(
                                 (loc_c[mc_fb], rc_fb), k_mat[rc_fb, te_c[mc_fb]], accumulate=True
                             )
                         foot_sum = foot_mat.sum(dim=-1)
-                        pos_loc = foot_sum > 0
+                        pos_loc = torch.where(foot_sum > 0)[0]
                         local_pairs = local_pairs[pos_loc]
                         if local_pairs.numel() > 0:
                             n_loc_pos = local_pairs.numel()
@@ -889,10 +927,7 @@ class WindowDiffusionIndex:
                             aff_vals, aff_rels = torch.topk(coupled_affinity, k=m_rel, dim=-1)
                             row_aff_sum = aff_vals.sum(dim=-1, keepdim=True)
                             valid_aff = (aff_vals > 0) & (row_aff_sum > 0)
-                            loc_idx_grid = (
-                                torch.arange(n_loc_pos, device=device)[:, None]
-                                .expand(n_loc_pos, m_rel)[valid_aff]
-                            )
+                            loc_idx_grid, col_idx = torch.where(valid_aff)
                             if loc_idx_grid.numel() > 0:
                                 aff_prob = torch.where(
                                     row_aff_sum > 0,
@@ -900,8 +935,8 @@ class WindowDiffusionIndex:
                                     torch.zeros_like(aff_vals),
                                 )
                                 q_bridge_pairs = local_pairs[loc_idx_grid]
-                                q_bridge_rels = aff_rels[valid_aff]
-                                q_bridge_w = aff_prob[valid_aff]
+                                q_bridge_rels = aff_rels[loc_idx_grid, col_idx]
+                                q_bridge_w = aff_prob[loc_idx_grid, col_idx]
 
                                 # Enumerate the historical relation basis. Exclude self and Same
                                 # before ranking. A shared object can have several bridge relations.
@@ -913,10 +948,11 @@ class WindowDiffusionIndex:
                                     keys = (q_subject[rows] * num_rels + q_relation[rows]) * num_entities + objects
                                     idx = torch.searchsorted(srd_key, keys).clamp_max(srd_key.numel() - 1)
                                     valid = valid & (srd_key[idx] != keys)
-                                row_b = torch.cat((row_b, rows[valid]))
-                                dst_b = torch.cat((dst_b, objects[valid]))
-                                rd_idx_b = torch.cat((rd_idx_b, top_idx[pos[valid]]))
-                                prior_b = torch.cat((prior_b, weights[valid]))
+                                valid_idx = torch.where(valid)[0]
+                                row_b = torch.cat((row_b, rows[valid_idx]))
+                                dst_b = torch.cat((dst_b, objects[valid_idx]))
+                                rd_idx_b = torch.cat((rd_idx_b, top_idx[pos[valid_idx]]))
+                                prior_b = torch.cat((prior_b, weights[valid_idx]))
 
         if use_role and role_facets > 0 and role_topo is not None:
             if range_selection is None:
