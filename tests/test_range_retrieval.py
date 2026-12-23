@@ -643,7 +643,7 @@ class SnapshotReuseTests(unittest.TestCase):
                 else:
                     self.assertIs(shared, weight)
 
-    def test_ratk_depends_on_evolved_table_but_local_updates_ignore_older_snapshots(self):
+    def test_ratk_backpropagates_through_local_and_historical_roles(self):
         ns = notebook_model()
         ds = TKGDataset(**dict(self.cfg, mode='valid'))
         _, _, _, _, _, t, graphs, times = ds[0]
@@ -654,13 +654,18 @@ class SnapshotReuseTests(unittest.TestCase):
             table, rel, _, aux = model.encode_history(graphs, times, t, graphs, times)
             self.assertEqual(aux['evidence_log_kernel'].shape[1], 3)
             gradients = torch.autograd.grad(rel[:, 0].sum(),
-                                            (table, *model.evolution.entity_time_gate.parameters()))
+                                            (table, *model.evolution.entity_time_gate.parameters(),
+                                             *model.evolution.roles.parameters()))
             for grad in gradients:
                 self.assertTrue(torch.isfinite(grad).all() and grad.norm() > 0)
             with torch.no_grad():
                 local, _, _, short = model.encode_history(graphs[-2:], times[-2:], t)
             self.assertEqual(short['evidence_log_kernel'].shape[1], 2)
-            torch.testing.assert_close(local, table, atol=0, rtol=0)
+            self.assertFalse(torch.equal(local, table))
+            # Repeating the same historical memberships cannot increase their weight.
+            with torch.no_grad():
+                repeated, *_ = model.encode_history(graphs, times, t, [graphs[0], *graphs[:2]], [5, 10, 20])
+            torch.testing.assert_close(repeated, table, atol=0, rtol=0)
 
     @torch.no_grad()
     def test_single_transition_gate_only_on_last_two_snapshots(self):
@@ -699,7 +704,45 @@ class SnapshotReuseTests(unittest.TestCase):
                     inactive = ~torch.isin(torch.arange(len(table)), nodes)
                     self.assertTrue(inactive[6] and (history[0].edge_index == 6).any())
                     initial = ns['spherical_project'](model.ent_embedding)
-                    torch.testing.assert_close(table[inactive], initial[inactive], rtol=0, atol=0)
+                    self.assertFalse(torch.equal(table[6], initial[6]))
+                    unseen = inactive & ~torch.isin(torch.arange(len(table)), history[0].edge_index)
+                    self.assertTrue(unseen[5])
+                    torch.testing.assert_close(table[unseen], initial[unseen], rtol=0, atol=0)
+
+    def test_new_tail_role_reads_only_visible_membership_and_preserves_zero_motion(self):
+        ns = notebook_model()
+        with torch.random.fork_rng():
+            torch.manual_seed(23)
+            module = ns['EvolutionModule'](6, 4, 8).double().eval()
+            project = ns['spherical_project']
+            initial = project(torch.randn(6, 8, dtype=torch.double))
+            poles = project(torch.randn(4, 8, dtype=torch.double))
+            def fact(s, o):
+                return SimpleNamespace(edge_index=torch.tensor([[s, o], [o, s]]),
+                                       edge_attr=torch.tensor([0, 2]))
+
+            # (0, r, 3) is a new tail. Only (2, r, 3) establishes its object role.
+            local = [fact(0, 1), fact(0, 4)]
+            bridge = fact(2, 3)
+            def evolve(when):
+                return module(local, initial, poles, [10, 30], 40, 1.,
+                              role_history=[bridge], role_times=[when])[2]
+            early, late, absent = evolve(5), evolve(20), evolve(35)
+            torch.testing.assert_close(late[0], absent[0], atol=0, rtol=0)
+            self.assertFalse(torch.equal(early[0][3], absent[0][3]))
+            self.assertFalse(torch.equal(late[1][3], absent[1][3]))
+            torch.testing.assert_close(late[1][5], absent[1][5], atol=0, rtol=0)
+            roles = module.roles
+            current = roles.incidence(local[0], 4, initial.device)
+            self.assertEqual(current.tolist(), [0, 6])
+            history = torch.cat((current, roles.incidence(bridge, 4, initial.device)))
+            end = initial.clone().requires_grad_()
+            output = roles(initial, end, poles, current, history)
+            torch.testing.assert_close(output, initial, atol=0, rtol=0)
+            grad, = torch.autograd.grad(output[3, 0], end)
+            self.assertTrue(torch.isfinite(grad).all())
+            # Both the subject and object paths reach the cold candidate.
+            self.assertTrue((grad[:2].norm(dim=-1) > 0).all())
 
     def test_local_table_shared_by_range_facets_and_both_decoders(self):
         ns = notebook_model()
