@@ -692,3 +692,53 @@ class TKGLossComposer(nn.Module):
 
         components["total"] = total_loss.detach()
         return total_loss, components
+
+
+class PredictionNLL(nn.Module):
+    """One full-domain prediction per distinct pair, filtered independently per answer."""
+
+    def __init__(self, config: dict):
+        super().__init__()
+        self.mask_true_answers = config.get("mask_true_answers", True)
+        self.rel_weight = float(config.get("rel_weight", 0.0))
+        for name in ("base_weight", "comp_ent_ratio", "range_weight", "complementary_base_loss"):
+            if config.get(name):
+                raise ValueError(f"{name} belongs to the retired facet objective")
+
+    def forward(self, ent_score, rel_score, target_quads, auxiliary=None):
+        aux = auxiliary if auxiliary is not None else {}
+        target = target_quads[:, 2]
+        if ent_score is None:
+            scores, inverse = aux["pair_ent_score"], aux["q_to_pair"]
+            if self.mask_true_answers:
+                rows, cols, _, _ = TrueAnswerMasker.cached_pair_answer_masks(
+                    target_quads, inverse, include_relations=False)
+                per_query = TKGLossComposer._pair_masked_nll(
+                    scores, inverse, target, rows, cols, assume_unique_mask=True)
+            else:
+                per_query = -scores[inverse, target]
+        elif self.mask_true_answers:
+            rows, cols, _, _ = TrueAnswerMasker.cached_snapshot_masks(target_quads, include_relations=False)
+            masked = TrueAnswerMasker.exclude(ent_score, rows, cols)
+            per_query = F.cross_entropy(masked, target, reduction="none")
+        else:
+            per_query = F.nll_loss(ent_score, target, reduction="none")
+
+        prediction = per_query.mean()
+        trace = aux.get("loss_trace")
+        if trace is not None:
+            trace["filtered"] = prediction
+        parts = dict(entity_nll=prediction.detach(), post_objective=prediction.detach())
+        total = prediction
+        # Optional relation-prediction control. The default model only predicts entities.
+        if self.rel_weight > 0:
+            if rel_score is None:
+                raise ValueError("Positive rel_weight requires ConvTransR scores")
+            if self.mask_true_answers:
+                rows, cols = TrueAnswerMasker.relation_mask(target_quads, True)
+                rel_score = TrueAnswerMasker.exclude(rel_score, rows, cols)
+            relation = F.cross_entropy(rel_score, target_quads[:, 1])
+            total = prediction + self.rel_weight * relation
+            parts["relation_nll"] = relation.detach()
+        parts.update(predictive=total.detach(), eval_nll=total.detach(), total=total.detach())
+        return total, parts

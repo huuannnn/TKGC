@@ -18,7 +18,7 @@ from evaluation import (
     compute_filtered_ranks,
     compute_raw_ranks,
 )
-from losses import TKGLossComposer, TrueAnswerMasker
+from losses import PredictionNLL, TKGLossComposer, TrueAnswerMasker
 from profiling import EfficiencyProfiler
 from training_diagnostics import EpochDiagnostics
 
@@ -63,11 +63,12 @@ class Trainer:
             raise ValueError(f"Unsupported val_monitor={val_monitor!r}; expected 'val_mrr' or 'val_loss'.")
         self.val_monitor = val_monitor
 
-        self.loss_composer = (
-            loss_composer
-            if loss_composer is not None
-            else TKGLossComposer.from_config(train_config)
-        )
+        if loss_composer is not None:
+            self.loss_composer = loss_composer
+        elif getattr(model, "_prediction_only", False):
+            self.loss_composer = PredictionNLL(train_config)
+        else:
+            self.loss_composer = TKGLossComposer.from_config(train_config)
         self.evaluator = evaluator if evaluator is not None else RankingEvaluator()
 
         self._last_auxiliary: Optional[dict] = None
@@ -777,6 +778,8 @@ class Trainer:
     ) -> dict:
         """Collect optional regimes and retrieval diagnostics in the same ranking pass."""
         if retrieval_audit:
+            if getattr(self.model, "_prediction_only", False):
+                raise ValueError("The facet retrieval audit requires a mixture decoder. Use regime_dataset for prediction reports.")
             from diagnose_retrieval import capture_retrieval, summarize_retrieval
 
             if regime_dataset is None or ent_answers is None:

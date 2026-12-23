@@ -9,7 +9,7 @@ def diagnose_same(trainer, test_loader, ent_answers):
 
     model = trainer.model
     comp = model.inductive_composer
-    if not (comp and comp.use_memory_facets and comp.use_same_channel):
+    if not (comp and getattr(comp, "use_memory_facets", False) and comp.use_same_channel):
         raise ValueError("Full requires memory facets and Same enabled")
     if comp.single_composed_vector_decoder:
         raise ValueError("Expected the mixture decoder")

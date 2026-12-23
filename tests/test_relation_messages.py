@@ -1,137 +1,161 @@
-"""Relation transfer uses native historical topology and differentiable vector messages."""
+"""Numerical contracts for the three historical embeddings and prediction-only decoder."""
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
+
 import torch
+from torch.nn import functional as F
 
-from test_range_retrieval import notebook_model
+import history_ops
+from losses import PredictionNLL
+from profiling.notebook import notebook_model
 
 
-class RelationMessageTests(unittest.TestCase):
+def snapshot(rows):
+    edges = torch.tensor(rows, dtype=torch.long).reshape(-1, 3)
+    return SimpleNamespace(edge_index=edges[:, [0, 2]].T, edge_attr=edges[:, 1])
+
+
+class EmbeddingTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.ns = notebook_model()
+
     def setUp(self):
         self.enterContext(torch.random.fork_rng())
         torch.manual_seed(29)
-        ns = notebook_model()
-        self.comp = ns['InductiveRepresentationComposer'](4, 8).double().eval()
-        self.ent = ns['spherical_project'](torch.randn(8, 8, dtype=torch.double))
-        self.rel = self.ent[:4]
-        self.snap = SimpleNamespace(edge_attr=torch.tensor([0, 0, 1, 2]),
-                                    edge_index=torch.tensor([[0, 0, 1, 4], [1, 1, 2, 5]]))
+        self.comp = self.ns["InductiveRepresentationComposer"](4, 8).double().eval()
+        self.ent = self.ns["spherical_project"](torch.randn(10, 8, dtype=torch.double))
+        self.rel = self.ns["spherical_project"](torch.randn(4, 8, dtype=torch.double))
+        self.snap = snapshot([(0, 0, 1), (0, 0, 1), (2, 0, 1), (2, 0, 3), (1, 2, 5)])
+        self.pairs = torch.tensor([[0, 0], [0, 2], [0, 3], [6, 0], [7, 0], [7, 3]])
+        self.kernel = self.ent.new_ones(4, 1)
 
-    def topology(self):
-        return self.comp.graph_index.get_window(
-            [self.snap], 8, 4, 1, 16, self.ent.device, self.ent.dtype,
-            kernel=self.ent.new_ones(4, 1), use_basis=False)
+    def contexts(self, graphs=None, kernel=None):
+        events = history_ops.collect_window_events(graphs or [self.snap], self.ent.device)
+        return self.comp._contexts(self.ent, self.rel, self.kernel if kernel is None else kernel,
+                                   events, self.pairs)
 
-    def test_binary_neighbors_and_cache_invalidation(self):
-        adj = self.topology()['relation_neighbors']
-        expected = torch.tensor([[1, 1, 0, 0], [1, 1, 0, 0],
-                                 [0, 0, 1, 0], [0, 0, 0, 0]], dtype=torch.bool)
-        torch.testing.assert_close(adj, expected)
-        self.snap.edge_index = torch.tensor([[0, 0, 3, 4], [1, 1, 2, 5]])
-        changed = self.topology()
-        self.assertFalse(changed['relation_neighbors'][0, 1])
-        self.assertEqual(changed['events'][0][2].item(), 3)
-        self.snap.edge_index[0, 2] = 1
-        torch.testing.assert_close(self.topology()['relation_neighbors'], expected)
+    def test_cache_tracks_mutated_edges(self):
+        old = self.contexts()["role"]
+        self.snap.edge_index[0, 4] = 8
+        self.assertFalse(torch.allclose(old, self.contexts()["role"]))
+        self.snap.edge_index[0, 4] = 1
+        torch.testing.assert_close(old, self.contexts()["role"])
         with torch.inference_mode():
-            self.snap.edge_index = self.snap.edge_index.clone()
-            torch.testing.assert_close(self.topology()['relation_neighbors'], expected)
+            torch.testing.assert_close(old, self.contexts()["role"])
 
-    def test_directed_messages_and_role_sum(self):
+    def test_directed_messages_joint_endpoints_and_distinct_roles(self):
         m = self.comp
-        topo = self.topology()
-        senders, msg, a = m._relation_messages(self.rel, topo['avail_rel_mask_static'])
-        self.assertEqual(senders.tolist(), [0, 1, 2])
-        self.assertFalse(a[:, 3].any())
-        self.assertTrue((a[3, :3] > 0).all())
-        x = self.rel
-        for layer in (m.relation_sender, m.relation_receiver, m.relation_message, m.relation_readout):
-            self.assertIsNotNone(layer.bias)
-            self.assertGreater(layer.in_features, 1)
-        for i in range(4):
-            for j in range(3):
-                ref = m.relation_message(m.relation_sender(x[j]) * m.relation_receiver(x[i]).sigmoid())
-                torch.testing.assert_close(msg[i, j], ref)
-                torch.testing.assert_close(a[i, j], torch.nn.functional.softplus(m.relation_readout(ref)[0]))
-        edge_w = self.ent.new_tensor([.2, .3, .7, .9])
-        pairs = torch.tensor([[0, 0], [0, 2], [6, 3]])
-        local = m.graph_index.match_queries(topo, pairs, 1, 96, 8, 0, 0, 8, 4, self.ent.dtype,
-            kernel=x.new_ones(4, 1), relation_strength=a, use_basis=False, use_role=False)
-        gs, go, local_hist = m._historical_context(
-            self.ent, x, topo, edge_w, senders, msg, pairs, local)
-        def squash(v):
-            return v / (1 + v.square().mean()).sqrt()
-        for role, nodes, layer in zip((gs, go), self.snap.edge_index, (m.event_subject, m.event_object)):
-            def event(k, j, receiver):
-                z = m.event_relation(x[j]) + m.lag_emb.weight[0]
-                payload = torch.nn.functional.gelu(layer(self.ent[nodes[k]]) + z)
-                return edge_w[k] * payload * msg[receiver, j]
-            ref = sum(event(k, j, 0) for k, j in enumerate([0, 0, 1]))
-            torch.testing.assert_close(role[0], squash(ref))
-            torch.testing.assert_close(role[1], squash(event(3, 2, 2)))
-            self.assertFalse(role[2].any())
-        # Local history is independent of global adjacency and includes duplicate events.
-        for i, receiver in enumerate([0, 2]):
-            torch.testing.assert_close(local_hist[i], squash(event(0, 0, receiver) + event(1, 0, receiver)))
-        self.assertFalse(local_hist[2].any())
-        empty = m._relation_messages(self.rel, torch.zeros(4, dtype=torch.bool))
-        self.assertFalse(empty[2].any())
+        c = self.contexts()
+        for row, r in enumerate([0, 2]):
+            terms = []
+            for k, j in enumerate(self.snap.edge_attr):
+                u, v = self.snap.edge_index[:, k]
+                z = m.event_relation(self.rel[j]) + m.lag_emb.weight[0]
+                x = F.gelu(m.event_subject(self.ent[u]) + z)
+                y = F.gelu(m.event_object(self.ent[v]) + z)
+                msg = m.relation_message(m.relation_sender(self.rel[j])
+                                         * m.relation_receiver(self.rel[r]).sigmoid())
+                terms.append(msg * x * y)
+            torch.testing.assert_close(c["role"][row], sum(terms))
+        self.assertFalse(c["role"][2].any())
+        self.assertFalse(torch.allclose(c["local"][0], c["local"][1]))
 
-    def test_native_cross_gradients_and_no_target_dependency(self):
+    def test_out_of_phase_cross_and_same_use_source_kernel(self):
         m = self.comp
-        pairs = torch.tensor([[0, 3], [1, 0]])
-        args = (self.ent, self.rel, self.ent.new_zeros(4, 1), [self.snap], pairs)
-        sub, rel, _, diag = m(*args)
-        self.assertTrue((diag['cross_evidence_mass'] > 0).all())
-        torch.testing.assert_close(rel, self.rel[pairs[:, 1]], rtol=0, atol=0)
-        self.assertIsNone(torch.autograd.grad(sub.sum(), m.relation_readout.weight,
-                                              retain_graph=True, allow_unused=True)[0])
-        layers = (m.relation_sender, m.relation_receiver, m.relation_message, m.event_object)
-        grads = torch.autograd.grad(sub[:, 0].sum() + rel[:, 1].sum(), [l.weight for l in layers])
-        for g in grads:
-            self.assertTrue(g.isfinite().all() and g.norm() > 0)
-        # A different query in the batch cannot change the first query's inputs.
-        single = m(*args[:-1], pairs[:1])
-        torch.testing.assert_close(single[0][0], sub[0])
-        torch.testing.assert_close(single[1][0], rel[0])
+        past = snapshot([(0, 2, 4)])
+        now = snapshot([(1, 0, 3)])
+        k = self.ent.new_tensor([[0, 1], [.5, .5], [1, 0], [.5, .5]])
+        c = self.contexts([past, now], k)
+        z = m.event_relation(self.rel[2]) + m.lag_emb.weight[1]
+        x = F.gelu(F.gelu(m.event_object(self.ent[4]) + z))
+        for i, r in enumerate([0, 2]):
+            msg = m.relation_message(m.relation_sender(self.rel[2])
+                                     * m.relation_receiver(self.rel[r]).sigmoid())
+            torch.testing.assert_close(c["local"][i], msg * x)
+        self.assertFalse(c["peer"].any())
 
-    def test_cold_subjects_keep_their_own_origins_and_zero_context_is_identity(self):
-        m = self.comp
-        pairs = torch.tensor([[6, 0], [7, 0], [7, 3]])
-        self.snap.seen_entities_through = torch.zeros(8, dtype=torch.bool)
-        query, relation, bundle, _ = m(self.ent, self.rel, self.ent.new_zeros(4, 1),
-                                      [self.snap], pairs, lambda s, r: s + r)
-        base = self.ent[pairs[:, 0]]
-        torch.testing.assert_close(relation, self.rel[pairs[:, 1]], rtol=0, atol=0)
-        torch.testing.assert_close(query.norm(dim=1), base.norm(dim=1))
-        self.assertTrue(((base * query).sum(dim=1) > 0).all())
-        self.assertFalse(torch.allclose(query[0], query[1]))
-        eta = bundle['precomputed_eta_comp']
-        self.assertFalse(torch.allclose(eta[0], eta[1]))
-        torch.testing.assert_close(query[2], base[2], rtol=0, atol=0)
-        _, _, empty, _ = m(self.ent, self.rel, self.ent.new_empty(4, 0), [],
-                            pairs[2:], lambda s, r: s + r)
-        torch.testing.assert_close(eta[2:], empty['precomputed_eta_comp'])
+    def test_repeated_triples_retain_lag_and_multiplicity(self):
+        single = snapshot([(0, 0, 1)])
+        twice = snapshot([(0, 0, 1), (0, 0, 1)])
+        k = self.kernel.expand(-1, 2) / 2
+        previous = self.contexts([single, snapshot([])], k)["local"]
+        current = self.contexts([snapshot([]), single], k)["local"]
+        repeated = self.contexts([single, single], k)["local"]
+        duplicate = self.contexts([twice, snapshot([])], k)["local"]
+        for alternative in (previous, current, duplicate):
+            self.assertFalse(torch.allclose(repeated[0], alternative[0]))
 
-    def test_out_of_phase_cross_uses_the_source_for_selection_and_scoring(self):
-        from unittest.mock import patch
-        m = self.comp
-        older = SimpleNamespace(edge_attr=torch.tensor([2, 2]),
-                                edge_index=torch.tensor([[0, 0], [3, 4]]))
-        recent = SimpleNamespace(edge_attr=torch.tensor([0]),
-                                 edge_index=torch.tensor([[1], [2]]))
-        kernel = self.ent.new_tensor([[0, 1], [.5, .5], [1, 0], [.5, .5]])
-        pairs = torch.tensor([[0, 0]])
-        with patch.object(m, '_compose_facets', wraps=m._compose_facets) as compose:
-            _, _, bundle, diag = m(self.ent, self.rel, kernel.log(), [older, recent],
-                                   pairs, lambda s, r: s + r)
-        match, _, weight, cross_message = compose.call_args.args[:4]
-        self.assertEqual(sorted(match['dst_cf'].tolist()), [3, 4])
-        _, msg, strength = m._relation_messages(self.rel, torch.tensor([True, False, True, False]))
-        torch.testing.assert_close(weight, strength[0, 2].expand(2))
-        torch.testing.assert_close(weight, match['mass_cf'])
-        torch.testing.assert_close(cross_message, msg[0, 1].expand(2, -1))
-        torch.testing.assert_close(diag['cross_evidence_mass'][0], 2 * strength[0, 2])
-        self.assertGreater(bundle['tier_weights'][0, 2].item(), 0.)
-        grad, = torch.autograd.grad(weight.sum(), m.relation_readout.weight)
-        self.assertGreater(grad.norm().item(), 0.)
+    def test_peer_matches_explicit_paths_and_gradients(self):
+        # Each tuple is a unique (s, j, a). Include another relation sharing an anchor.
+        triples = [(0, 0, 1), (0, 0, 2), (1, 0, 1), (1, 0, 3), (2, 0, 1),
+                   (2, 0, 3), (2, 0, 4), (2, 1, 1), (3, 1, 4)]
+        x = torch.randn(len(triples), 8, dtype=torch.double, requires_grad=True)
+        pairs, sr = torch.unique(torch.tensor(triples)[:, :2], dim=0, return_inverse=True)
+        ro, inv = torch.unique(torch.tensor(triples)[:, 1:], dim=0, return_inverse=True)
+        result = self.comp._peer_history(x, sr, inv, len(pairs), len(ro))
+        ref = []
+        for s, j in pairs.tolist():
+            paths = [x[i] * x[k] * x[l] for i, (u, r, a) in enumerate(triples) if (u, r) == (s, j)
+                     for k, (p, t, b) in enumerate(triples) if p != s and (t, b) == (j, a)
+                     for l, (q, h, c) in enumerate(triples) if (q, h) == (p, j) and c != a]
+            ref.append(sum(paths, torch.zeros_like(x[0])))
+        expected = torch.stack(ref)
+        torch.testing.assert_close(result, expected)
+        torch.testing.assert_close(torch.autograd.grad(result.square().sum(), x),
+                                   torch.autograd.grad(expected.square().sum(), x))
+
+    def test_cold_subjects_and_absent_history(self):
+        self.snap.seen_entities_through = torch.zeros(10, dtype=torch.bool)
+        qs, qr = self.comp(self.ent, self.rel, self.kernel.log(), [self.snap], self.pairs)
+        base = self.ent[self.pairs[:, 0]]
+        torch.testing.assert_close(qr, self.rel[self.pairs[:, 1]], atol=0, rtol=0)
+        torch.testing.assert_close(qs.norm(dim=1), base.norm(dim=1))
+        self.assertTrue(((qs * base).sum(-1) > 0).all())
+        self.assertFalse(torch.allclose(qs[3], qs[4]))
+        torch.testing.assert_close(qs[-1], base[-1], atol=0, rtol=0)
+        empty, _ = self.comp(self.ent, self.rel, self.kernel[:, :0], [], self.pairs)
+        torch.testing.assert_close(empty, base, atol=0, rtol=0)
+
+    def test_all_three_contexts_receive_prediction_gradients(self):
+        ent, rel = self.ent.requires_grad_(), self.rel.requires_grad_()
+        kernel = self.kernel.log().requires_grad_()
+        h, r = self.comp(ent, rel, kernel, [self.snap], self.pairs)
+        decoder = self.ns["ConvTransE"](8).double().eval()
+        loss = -decoder(h, r, ent)[:, 4].mean()
+        gradients = torch.autograd.grad(loss, (ent, rel, kernel, *self.comp.parameters()))
+        for grad in gradients:
+            self.assertTrue(torch.isfinite(grad).all() and grad.norm() > 0)
+
+    def test_single_decoder_and_filtered_loss_match_dense_reference(self):
+        cfg = dict(self.ns["model_config"], embedding_dim=8)
+        model = self.ns["Model"].from_config(cfg, dict(history_len=1, max_global_len=2), 10, 4).eval()
+        q = torch.tensor([[0, 0, 1, 2], [0, 0, 2, 2], [0, 0, 2, 2], [5, 2, 4, 2]])
+        with patch.object(model.ent_decoder, "forward", wraps=model.ent_decoder.forward) as decode:
+            full, _ = model([self.snap], q, [1], 2)
+            decode.assert_called_once()
+            subject, relation, entities = decode.call_args.args
+        self.assertEqual(len(subject), 2)
+        emb = model.ent_decoder.conv_pipeline(torch.stack((subject, relation), 1), 2)
+        reference = ((emb @ entities.T) / 8**.5).log_softmax(1)[[0, 0, 0, 1]]
+        torch.testing.assert_close(full, reference)
+        altered = q.clone()
+        altered[:, 2] = 9
+        other, _ = model([self.snap], altered, [1], 2)
+        torch.testing.assert_close(other, full, atol=0, rtol=0)
+        model([self.snap], q, [1], 2, _return_pair_only=True)
+        aux = model.last_auxiliary
+        self.assertFalse({"comp_pair_ent_score", "range_scores", "facet_mixture_weights"} & aux.keys())
+        loss, parts = PredictionNLL(self.ns["train_config"])(None, None, q, aux)
+        filtered = reference.clone()
+        filtered[0, 2] = filtered[1:3, 1] = -torch.inf
+        expected = F.cross_entropy(filtered, q[:, 2])
+        torch.testing.assert_close(loss, expected)
+        self.assertNotIn("range_objective", parts)
+        dense, _ = PredictionNLL(self.ns["train_config"])(full, None, q)
+        torch.testing.assert_close(dense, expected)
+        unfiltered, _ = PredictionNLL({"mask_true_answers": False})(None, None, q, aux)
+        torch.testing.assert_close(unfiltered, F.nll_loss(full, q[:, 2]))
+        weights = (model.ent_decoder.fc.weight, model.inductive_composer.local.value.weight)
+        torch.testing.assert_close(torch.autograd.grad(loss, weights), torch.autograd.grad(expected, weights))

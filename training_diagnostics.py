@@ -50,21 +50,13 @@ class EpochDiagnostics:
         self.online = []
         self.nll = {"train": [], "val": []}
         self.snapshots = []
-        self.ranks = {"post": [], "base": []}
+        self.ranks = {"post": []}
 
     def observe_step(self, trainer, batch, parts, eta, trace):
         self.coverage["online"].check(trainer, batch)
-        if "range_objective" not in parts:
-            if batch[1][0].range_eligible.any():
-                raise ValueError("Missing Range scores for eligible targets")
-            # No supported relation in this history. Range contributes nothing.
-            parts = dict(parts, range_objective=eta.new_zeros(()), range_supported_count=eta.new_zeros(()))
-            trace["range_objective"] = None
-        self.online.append(dict(range_supported=parts["range_supported_count"],
-                                total=parts["total"], post=parts["post_objective"],
-                                base=parts["base_objective"], base_nll=parts["base_nll"],
-                                range=parts["range_objective"],
-                                **eta_metrics(trace, eta)))
+        grad, = torch.autograd.grad(trace["filtered"], eta, retain_graph=True)
+        self.online.append(dict(total=parts["total"], post=parts["post_objective"],
+                                norm_post=grad.detach().norm()))
 
     def _coverage(self, split, n, batches):
         counts = self.coverage[split].report(n, batches)
@@ -77,18 +69,14 @@ class EpochDiagnostics:
         _, start = self.coverage[split].check(trainer, batch)
         if not torch.equal(q.cpu(), batch[2][0].cpu()):
             raise ValueError("Query order changed during evaluation")
-        self.nll[split].append((len(q), parts["entity_nll"], parts["base_nll"]))
+        self.nll[split].append((len(q), parts["entity_nll"]))
         if split == "val":
             self.snapshots.append((q.cpu(), start))
 
     def observe_ranks(self, trainer, q, answers, post_rr):
         if answers is None:
             raise ValueError("Filtered ranking requires validation answers")
-        aux = trainer._last_auxiliary
-        base_rr = trainer._compute_batch_filtered_reciprocal_ranks(
-            None, q, dict(pair_ent_score=aux["comp_pair_ent_score"], q_to_pair=aux["q_to_pair"]), answers)
-        for name, rr in (("base", base_rr), ("post", post_rr)):
-            self.ranks[name].append(rr.reciprocal().round().long().cpu())
+        self.ranks["post"].append(post_rr.reciprocal().round().long().cpu())
 
     @torch.no_grad()
     def evaluate_train(self, trainer):
@@ -121,23 +109,16 @@ class EpochDiagnostics:
         self._coverage("online", self.coverage["online"].n, len(self.online))
         values = torch.stack([torch.stack(list(s.values())) for s in self.online]).cpu().numpy()
         for key, x in zip(self.online[0], values.T, strict=True):
-            valid = ~np.isnan(x)
-            if np.isinf(x).any() or (not valid.all() and key != "norm_range" and not key.startswith("cos_")):
+            if not np.isfinite(x).all():
                 raise FloatingPointError(key)
-            if key == "range_supported":
-                row[key] = int(x.sum())
-                row["range_eligible_batches"] = int((x > 0).sum())
-                continue
-            row[key] = float(x[valid].mean()) if valid.any() else float("nan")
-            row[key + "_batches"] = int(valid.sum())
-        if row["norm_range_batches"] != row["range_eligible_batches"]:
-            raise FloatingPointError("Missing Range gradient on a supported snapshot")
+            row[key] = float(x.mean())
+            row[key + "_batches"] = len(x)
         for split, entries in self.nll.items():
             if split not in self.coverage:
                 continue
             n = sum(item[0] for item in entries)
             counts = self._coverage(split, n, len(entries))
-            for i, branch in enumerate(("post", "base"), 1):
+            for i, branch in enumerate(("post",), 1):
                 row[f"{split}_{branch}_nll"] = sum(k[0] * k[i].double() for k in entries).item() / n
                 if not np.isfinite(row[f"{split}_{branch}_nll"]):
                     raise FloatingPointError(f"Non-finite {split} {branch} NLL")
@@ -148,7 +129,7 @@ class EpochDiagnostics:
                 for name, ranks in self.ranks.items():
                     report = evaluator.summarize_filtered(torch.cat(ranks), self.snapshots, counts)
                     for group, data in {**report["by_regime"], **report["groups"]}.items():
-                        prefix = f"{name}_{group.split()[0]}"
+                        prefix = f"{name}_{group.split()[0]}" if not group.startswith("unseen_pair (") else f"{name}_{group.split()[1][1:-1]}"
                         for key in ("count", "mrr", "mrr_se"):
                             row[f"{prefix}_{key}"] = data[key]
                         row[f"{prefix}_small_n"] = 0 < data["count"] < 50
@@ -162,8 +143,7 @@ class EpochDiagnostics:
             writer.writerow(row)
         trainer.logger.log("TRAIN", f"Epoch {row['epoch']} | LR {row['lr']:.5g} | "
                            + " | ".join(f"{k} {row[k]:.5f}" for k in
-                                        ("total", "post", "base", "range", "train_post_nll",
-                                         "train_base_nll", "val_post_nll", "val_base_nll") if k in row))
+                                        ("total", "post", "train_post_nll", "val_post_nll") if k in row))
         return row
 
 
@@ -186,9 +166,9 @@ def plot_diagnostics(rows, folder=None, theme="light"):
     last = rows[-1]
     has_val = "val_post_nll" in last
     with plt.rc_context(style):
-        fig = plt.figure(figsize=(14, 12 if has_val else 9), layout="constrained")
-        grid = fig.add_gridspec(4 if has_val else 3, 2,
-                                height_ratios=[1.15, 1, 1, 1.05] if has_val else [1.15, 1, 1])
+        fig = plt.figure(figsize=(14, 10 if has_val else 7), layout="constrained")
+        grid = fig.add_gridspec(3 if has_val else 2, 2,
+                                height_ratios=[1.15, 1, 1.05] if has_val else [1.15, 1])
         def panel(place, title, ylabel, curves, columns=3):
             ax = fig.add_subplot(place)
             ax.set_title(title, loc="left", weight="bold", pad=9)
@@ -208,23 +188,16 @@ def plot_diagnostics(rows, folder=None, theme="light"):
                       fontsize=9, frameon=False, columnspacing=1.2)
             return ax
 
-        panel(grid[0, 0], "A    Training objective  ·  snapshot mean", "Loss",
-              [("total", "Total"), ("post", "Post (full)"), ("range", "Range (1/N)"), ("base", "Base (opt)")], 4)
-        panel(grid[0, 1], "B    Filtered predictions  ·  end of epoch", "NLL per query",
-              [("train_post_nll", "Train Post"), ("val_post_nll", "Val Post"),
-               ("train_base_nll", "Train Base"), ("val_base_nll", "Val Base")], 4)
-        names = dict(post="Post", base="Base", range="Range", filtered="Filtered")
-        panel(grid[1, 0], r"C    Gradients at $\eta_0$  ·  before clipping", "Mean L2 norm",
-              [(f"norm_{k}", label) for k, label in names.items()], 4)
-        angles = panel(grid[2, 0], "       Gradient alignment  ·  valid snapshots", "Mean cosine",
-                       [(f"cos_{a}_{b}", f"{names[a]} / {names[b]}")
-                        for a, b in itertools.combinations(names, 2)])
-        angles.axhline(0, color=fg, lw=.8, alpha=.5)
+        panel(grid[0, 0], "A    Training objective", "Loss", [("total", "Snapshot mean")])
+        panel(grid[0, 1], "B    Filtered predictions", "NLL per query",
+              [("train_post_nll", "Train"), ("val_post_nll", "Validation")])
+        panel(grid[1, 0], "C    Decoder embedding gradient before clipping", "Mean L2 norm",
+              [("norm_post", "Prediction")])
         if has_val:
             panel(grid[1, 1], "D    Validation  ·  filtered entity ranking", "MRR",
-                  [("post_all_mrr", "Post"), ("base_all_mrr", "Base"), ("post_repeat_all_mrr", "Repeat"),
+                  [("post_all_mrr", "Overall"), ("post_repeat_all_mrr", "Repeat"),
                    ("post_inductive_all_mrr", "Non-repeat"), ("post_macro_mrr", "Macro")])
-            ax = fig.add_subplot(grid[3, :])
+            ax = fig.add_subplot(grid[2, :])
             ax.axis("off")
             ax.set_title(f"Validation at epoch {epochs[-1]}    /    {last['val_evaluated']:,} queries    "
                          "·    query-level SE    ·    * n < 50    ·    — unavailable",
@@ -238,17 +211,17 @@ def plot_diagnostics(rows, folder=None, theme="light"):
                 n = (f"{count:,}" + (" *" if 0 < count < 50 else "") if count is not None
                      else f"{last['post_nonempty_regimes']} groups")
                 data.append([group.replace("_", " "), n] +
-                            [fmt(last[f"{model}_{group}_{metric}"]) for model in ("post", "base")
+                            [fmt(last[f"{model}_{group}_{metric}"]) for model in ("post",)
                              for metric in ("mrr", "mrr_se")])
-            table = ax.table(cellText=data, colLabels=["Regime", "n", "Post MRR", "Post SE", "Base MRR", "Base SE"],
+            table = ax.table(cellText=data, colLabels=["Regime", "n", "MRR", "SE"],
                              bbox=[0, .02, 1, .94], cellLoc="center")
             for (i, j), cell in table.get_celld().items():
                 cell.set_edgecolor(bg)
                 cell.set_facecolor((palette[0] if i == 0 else bg))
                 if i == 0:
                     cell.set_text_props(color=bg, weight="bold")
-        panel(grid[2 if has_val else slice(1, 3), 1], "       Optimizer step size", "Learning rate",
-              [("lr", "LR used during epoch")])
+        if not has_val:
+            panel(grid[1, 1], "D    Optimizer step size", "Learning rate", [("lr", "LR used during epoch")])
         if folder is not None:
             dest = Path(folder)
             dest.mkdir(parents=True, exist_ok=True)

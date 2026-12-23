@@ -66,30 +66,19 @@ class ValidationDiagnostics(unittest.TestCase):
         self.assertNotIn("Full Test Split", result["text"])
         self.assertTrue(result["coverage"]["full"])
         self.assertEqual(result["coverage"]["evaluated"], 14)
-        self.assertLess(result["coverage"]["max_abs_error"], 1e-5)
-        by_group = {row["group"]: row for row in result["transitions"]}
-        self.assertAlmostEqual(by_group["micro"]["post"], native, places=12)
-        self.assertEqual(by_group["mixed"]["queries"], 1)
-        self.assertEqual(result["mixed_hits"][0]["queries"], 1)
-        self.assertEqual(result["mixed_hits"][1]["post_both"], 1.)
-        self.assertEqual(by_group["mixed_new"]["n"], 3)
-        self.assertEqual(by_group["mixed_surviving"]["n"], 1)
-        self.assertEqual(by_group["reappearing"]["n"], 2)
-        # NumPy and Torch reduce the same reciprocal ranks in different orders.
-        self.assertAlmostEqual(by_group["macro"]["post"], result["paired"][-1]["post"], places=14)
-        self.assertEqual(sum(r["n"] for r in result["entity_status"] if r["group"] == "all"), 14)
+        self.assertLess(result["coverage"]["max_abs_log_partition"], 1e-5)
+        self.assertAlmostEqual(result["groups"]["all"]["mrr"], native, places=12)
+        self.assertEqual(result["groups"]["mixed_new"]["count"], 3)
+        self.assertEqual(result["groups"]["mixed_surviving"]["count"], 1)
+        self.assertEqual(sum(row["count"] for row in result["by_regime"].values()), 14)
         for row in result["queries"]:
             self.assertLess(row["previous_t"], row["t"])
-            self.assertAlmostEqual(sum(row["gamma_"+k] for k in ("base", "match", "other", "residual")), 1., places=5)
             if row["t"] == 30 and row["s"] == 8:
                 self.assertFalse(row["subject_seen"] or row["object_seen"])
             if row["t"] == 80 and row["s"] == 0:
                 self.assertTrue(row["surviving"])
                 self.assertEqual(row["previous_t"], 30)
-        comparisons = {r["positive"]: r for r in result["comparison_queries"] if r["mixed"]}
-        self.assertEqual(comparisons["new"]["pairs"], 4)
-        self.assertEqual(comparisons["surviving"]["pairs"], 2)
-        for key in ("coverage", "queries", "transitions", "transfer", "entity_status", "competition"):
+        for key in ("coverage", "queries", "regimes"):
             self.assertTrue((self.root / (key+".csv")).is_file())
 
     def test_partial_empty_and_wrong_split(self):
@@ -102,12 +91,12 @@ class ValidationDiagnostics(unittest.TestCase):
         self.assertIn("Partial Validation Evaluation", partial["text"])
         self.assertEqual(partial["coverage"]["skipped"], 4)
         self.assertEqual(empty["coverage"]["batches_skipped"], 2)
-        self.assertTrue(all(math.isnan(row["base"]) for row in empty["transitions"]))
-        self.assertTrue(all(math.isnan(row["post_win"]) for row in empty["competition"]))
+        self.assertTrue(all(math.isnan(row["mrr"]) for row in empty["groups"].values()))
+        self.assertTrue(math.isnan(empty["macro_mrr"]))
         with patch.object(self.ds, "mode", "test"), self.assertRaisesRegex(ValueError, "Expected valid"):
             audit_validation(self.tr, Loader(), None)
 
-    def test_invalid_history_and_missing_base_restore_probes(self):
+    def test_invalid_history_and_missing_scores_restore_probes(self):
         batch = self.ds.collate_fn([self.ds[0]])
         class Loader(list):
             dataset = self.ds
@@ -117,9 +106,9 @@ class ValidationDiagnostics(unittest.TestCase):
         original = self.tr._forward_batch
         def broken(*args, **kwargs):
             out = original(*args, **kwargs)
-            del self.tr._last_auxiliary["comp_pair_ent_score"]
+            del self.tr._last_auxiliary["pair_ent_score"]
             return out
-        with patch.object(self.tr, "_forward_batch", side_effect=broken), self.assertRaisesRegex(KeyError, "comp_pair"):
+        with patch.object(self.tr, "_forward_batch", side_effect=broken), self.assertRaisesRegex(KeyError, "pair_ent_score"):
             audit_validation(self.tr, Loader([batch]), None)
         comp = self.tr.model.inductive_composer
         self.assertTrue(comp.training)

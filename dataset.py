@@ -145,11 +145,11 @@ class TKGDataset(Dataset):
                 f"No usable samples for mode={mode}. "
                 f"Check history_len={history_len}, dilate_len={dilate_len}, and split sizes."
             )
-        if mode == "train":
-            self._index_training_novelty()
 
     def _index_training_novelty(self) -> None:
-        """Index P5 first occurrences and train-only support for the P8.1 audit."""
+        """Opt-in label indexing for the historical P8.1 retrieval audit only."""
+        if self.mode != "train":
+            raise ValueError("Novelty labels are only defined for the training audit")
         graph = self.msg_graph
         s, r, o, t = graph.quadruples.numpy().T  # sorted chronologically
         keys = (s * self.num_rels + r) * self.num_nodes + o

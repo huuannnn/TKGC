@@ -51,14 +51,12 @@ class DiagnosticsTests(unittest.TestCase):
         with (Path(trainer.save_dir) / 'epoch_diagnostics.csv').open() as f:
             self.assertEqual(len(list(csv.DictReader(f))), 3)
         for row, mrr in zip(h['diagnostics'], h['val_mrr'], strict=True):
-            self.assertAlmostEqual(row['total'], row['post'] + row['base'] + row['range'], places=5)
+            self.assertAlmostEqual(row['total'], row['post'], places=5)
             self.assertAlmostEqual(row['post_all_mrr'], mrr)
             self.assertTrue(row['train_full'] and row['val_full'] and row['online_full'])
-            self.assertGreater(row['norm_range_batches'], 0)
-            self.assertEqual(row['norm_range'], 0.)
-            self.assertEqual(row['cos_post_range_batches'], 0)
-            self.assertLess(row['norm_range_batches'], row['online_batches_expected'])
-            self.assertEqual(row['base_all_count'], row['val_expected'])
+            self.assertGreater(row['norm_post'], 0.)
+            self.assertEqual(row['norm_post_batches'], row['online_batches_expected'])
+            self.assertEqual(row['post_all_count'], row['val_expected'])
         trainer.load_checkpoint(str(Path(trainer.chkpt_dir) / 'final.pt'))
         self.assertEqual(len(trainer.diagnostics), 3)
 
@@ -70,7 +68,7 @@ class DiagnosticsTests(unittest.TestCase):
         train, val, _ = TKGDataset.build_splits_and_update_config(cfg)
         with torch.no_grad():
             for split, ds in (("train", train), ("val", val)):
-                losses = {"post": [], "base": []}
+                losses = {"post": []}
                 for i in range(len(ds)):
                     batch = ds.collate_fn([ds[i]])
                     _, _, q = trainer._forward_batch(batch, return_pair_only=True)
@@ -78,7 +76,7 @@ class DiagnosticsTests(unittest.TestCase):
                     for j, (_, _, target, _) in enumerate(q):
                         pair = aux["q_to_pair"][j]
                         others = q[aux["q_to_pair"] == pair, 2]
-                        for name, key in (("post", "pair_ent_score"), ("base", "comp_pair_ent_score")):
+                        for name, key in (("post", "pair_ent_score"),):
                             scores = aux[key][pair].double().clone()
                             scores[others[others != target]] = -torch.inf
                             losses[name].append(-scores.log_softmax(0)[target])

@@ -15,12 +15,11 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 import history_ops, losses
-from history_ops import WindowDiffusionIndex
 """, namespace)
     for cell in cells:
         src = ''.join(cell['source'])
         if src.startswith(('class BaseRelationEmbedding', 'def _as_dtype', 'class GlobalRelationDynamics',
-                           'class InductiveRepresentationComposer', 'class _ChunkedFlatLogSumExp',
+                           'class InductiveRepresentationComposer', 'class ConvTransBase',
                            'class Model(', 'model_config =')):
             exec(src, namespace)
     return namespace
