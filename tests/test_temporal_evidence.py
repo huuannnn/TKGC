@@ -38,7 +38,8 @@ class TemporalEvidenceTests(unittest.TestCase):
         relation, delta, parts = m._fuse(r, states)
         raw = []
         for layer, state, logits in zip(m.temporal_proj, states, m.relation_gate(r).chunk(4, dim=1)):
-            d = layer(state)
+            projected = layer(state)
+            d = projected / (1 + projected.norm(dim=1, keepdim=True)**2 / m.dim).sqrt()
             raw.append(d * (logits + m.content_gate(d)).sigmoid())
         ref = self.ns["spherical_retract"](r, sum(raw))
         torch.testing.assert_close(relation, ref)
@@ -47,6 +48,37 @@ class TemporalEvidenceTests(unittest.TestCase):
         for g in torch.autograd.grad(relation[:, 0].sum(), states):
             self.assertTrue(g.isfinite().all() and g.norm() > 0)
         self.assertFalse(m._fuse(r, [torch.zeros_like(r)] * 4)[1].any())
+
+    def test_independent_radial_bounds_before_gate(self):
+        from unittest.mock import patch
+        m, r = self.m, self.base
+        states = [torch.randn_like(r) * s for s in (0., .01, 100., 10000.)]
+        with patch.object(m.content_gate, "forward", wraps=m.content_gate.forward) as hook:
+            _, _, parts = m._fuse(r, states)
+        content, = hook.call_args.args
+        self.assertFalse(content[:, 0].any())
+        self.assertTrue((content.norm(dim=-1) < m.dim**.5).all())
+        self.assertTrue((parts.norm(dim=-1) < m.dim**.5).all())
+        for i in (1, 2, 3):
+            projected = m.temporal_proj[i](states[i])
+            torch.testing.assert_close(F.normalize(content[:, i]), F.normalize(projected))
+
+    def test_l1_heatmap_preserves_ratios_and_marks_undefined(self):
+        import numpy as np
+        from unittest.mock import patch
+        from analysis import RelationDynamicsVisualizer
+        viz = RelationDynamicsVisualizer(None)
+        norms = np.array([[0., 1., 2., 7.], [0., 0., 0., 0.]])
+        stats = dict(active_windows=np.array([2, 1]), components=self.m.COMPONENTS,
+                     mean_norm=norms, label="Test fixture")
+        with patch.object(viz, "collect_dynamics", return_value=stats):
+            result = viz.plot_heatmap(None, show=False)
+        shares = result["heatmap_values"]
+        np.testing.assert_allclose(shares[0], [0., .1, .2, .7])
+        self.assertTrue(np.isnan(shares[1]).all())
+        labels = [t.get_text() for t in result["figure"].axes[0].texts]
+        self.assertEqual(labels.count("N/A"), 4)
+        self.assertIn("0.0%", labels)
 
     def test_all_ratk_parameters_receive_finite_gradients(self):
         from types import SimpleNamespace

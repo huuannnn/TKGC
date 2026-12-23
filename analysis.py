@@ -375,32 +375,55 @@ class RelationDynamicsVisualizer:
             self._finish(fig, save_path, dpi, show)
         return ids
 
-    def plot_heatmap(self, loader, max_batches=None, metric="displacement", theme="light",
+    def plot_heatmap(self, loader, max_batches=None, metric="l1", theme="light",
                      dpi=240, save_path=None, show=True):
-        if metric != "displacement":
-            raise ValueError("RATK exposes tangent displacements, not router probabilities")
+        """L1 shares of mean active-window norms. Zero-total rows have no defined shares."""
+        if metric not in ("l1", "displacement"):
+            raise ValueError("Expected l1 or displacement")
         stats = self.collect_dynamics(loader, max_batches)
         eligible = np.flatnonzero(stats["active_windows"])
         ids = eligible[:16]
         if not len(ids):
             print("No active relation-windows")
             return dict(stats, selected_idx=ids, figure=None)
-        dark = theme == "dark"
-        with plt.style.context("dark_background" if dark else "default"):
-            fig, ax = plt.subplots(figsize=(7.2, 2.1 + .35*len(ids)), layout="constrained")
-            values = stats["mean_norm"][ids]
-            img = ax.imshow(values, cmap="Greys_r" if dark else "Greys", aspect="auto", vmin=0)
+        values = stats["mean_norm"][ids]
+        normalized = metric == "l1"
+        if normalized:
+            total = values.sum(axis=1, keepdims=True)
+            values = values / np.where(total > 0, total, np.nan)
+        title = "L1 shares of mean tangent displacement norms" if normalized else "Mean tangent displacement norm"
+        with plt.style.context("dark_background" if theme == "dark" else "default"):
+            fig, ax = plt.subplots(figsize=(8, 2.1 + .43*len(ids)), layout="constrained")
+            img = ax.imshow(values, cmap="Reds" if normalized else "YlGnBu", aspect="auto", vmin=0,
+                            vmax=1 if normalized else None, interpolation="nearest")
             ax.set_xticks(range(len(stats["components"])), stats["components"])
             ax.set_yticks(range(len(ids)), [f"r {r}  (n={stats['active_windows'][r]})" for r in ids])
+            ax.set_xticks(np.arange(.5, values.shape[1]-1), minor=True)
+            ax.set_yticks(np.arange(.5, len(ids)-1), minor=True)
+            ax.grid(which="minor", color="white", linewidth=1.2)
+            ax.tick_params(which="both", length=0, pad=7)
+            for spine in ax.spines.values():
+                spine.set_visible(False)
             for (i, j), value in np.ndenumerate(values):
-                ax.text(j, i, f"{value:.3g}", ha="center", va="center",
-                        color="white" if img.cmap(img.norm(value))[0] < .5 else "black")
-            ax.set_title(f"Mean tangent displacement norm   /   {stats['label']}\n"
+                if not np.isfinite(value):
+                    ax.text(j, i, "N/A", ha="center", va="center")
+                    continue
+                label = f"{value:.3g}"
+                if normalized:
+                    label = "<0.1%" if 0 < value < .001 else f"{value:.1%}"
+                rgb = np.array(img.cmap(img.norm(value))[:3])
+                lum = np.dot(np.where(rgb <= .04045, rgb/12.92, ((rgb+.055)/1.055)**2.4),
+                             [.2126, .7152, .0722])
+                ax.text(j, i, label, ha="center", va="center",
+                        color="white" if lum < .179 else "#101827")
+            ax.set_title(f"{title}   /   {stats['label']}\n"
                          f"{len(ids)} of {len(eligible)} active relations by ascending ID   ·   n = active windows",
-                         fontsize=11, pad=12)
-            fig.colorbar(img, ax=ax, shrink=.85)
+                         fontsize=11, pad=13)
+            bar = fig.colorbar(img, ax=ax, shrink=.88)
+            if normalized:
+                bar.ax.yaxis.set_major_formatter(mpl.ticker.PercentFormatter(1, decimals=0))
             self._finish(fig, save_path, dpi, show)
-        return dict(stats, selected_idx=ids, figure=fig)
+        return dict(stats, selected_idx=ids, figure=fig, heatmap_values=values, metric=metric)
 
 
 # =============================================================================
@@ -2868,11 +2891,11 @@ class CorpusContributionAnalyzer:
             dyn_viz = RelationDynamicsVisualizer(trainer=self.trainer, dataset=self.dataset)
             ratk_stats = dyn_viz.plot_heatmap(
                 loader=data_loader,
-                metric="displacement",
+                metric="l1",
                 theme=theme,
                 dpi=dpi,
                 max_batches=max_batches,
-                save_path=str(out_root / "fig3_ratk_component_norms.png"),
+                save_path=str(out_root / "fig3_ratk_component_l1.png"),
                 show=show,
             )
             ratk_selected_rels = dyn_viz.plot_profiles(
