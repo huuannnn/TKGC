@@ -10,6 +10,57 @@ from spherical_figure import facet_coordinates, paired_coordinates, plot_alignme
 
 
 class TestSphericalMaps(unittest.TestCase):
+    def test_log_span_uses_unique_roles_and_complete_sources(self):
+        from relation_geometry import _measure, plot_relation_geometry
+        trace = dict(src=torch.tensor([2, 1, 2, 2, 1]), edge_type=torch.tensor([0, 0, 0, 1, 1]),
+                     source_log=torch.tensor([[1., 0.], [0., 1.], [1., 0.], [0., 2.], [0., 0.]]),
+                     log_cut=torch.tensor([False, False, False, False, True]), u_pole=torch.eye(2))
+        stats = _measure(trace)
+        self.assertEqual((stats['messages'], stats['pairs'], stats['excluded']), (5, 4, 1))
+        self.assertEqual(stats['multi'], 2)
+        np.testing.assert_allclose(stats['span'], [np.degrees(1/np.sqrt(2))])
+        empty = dict(radius=np.empty(0), span=np.empty(0))
+        fig = plot_relation_geometry(dict(coverage=dict(full=False), layers=[empty, empty]))
+        try:
+            fig.canvas.draw()
+            self.assertIn("Partial Test Evaluation", [t.get_text() for t in fig.texts])
+            self.assertFalse(fig.axes[-1].lines)
+        finally:
+            plt.close(fig)
+
+    def test_log_case_uses_global_ids_and_preserves_pair_geometry(self):
+        from types import SimpleNamespace
+        from relation_geometry import _paired_logs, _case, _coordinates, plot_relation_geometry
+        graph = SimpleNamespace(edge_index=torch.tensor([[80, 80, 80, 5], [1, 2, 3, 1]]),
+                                edge_attr=torch.tensor([0, 0, 1, 2]))
+        trace = dict(src=torch.tensor([4, 4, 4, 0]), edge_type=graph.edge_attr, u_pole=torch.eye(3),
+                     log_cut=torch.zeros(4, dtype=torch.bool))
+        window = {}
+        for i, z in enumerate(([1., 2., 0.], [-2., 0., 3.]), -2):
+            trace['source_log'] = torch.tensor([z, z, [2., 1., 0.], [0., 0., 0.]])
+            record = _paired_logs(graph, trace)
+            self.assertEqual(record[2], 1)
+            window[i] = {0: record, 1: record}
+        case, count, total = _case(window, [11, 15], 19)
+        self.assertEqual((case['entity'], case['roles'], count, total), (80, [0, 1], 1, 2))
+        pair = case['logs'][0, :, 0]
+        xy, angle = _coordinates(pair)
+        self.assertGreater(angle, 90)
+        np.testing.assert_allclose(xy @ xy.T, (pair @ pair.T) * (180/np.pi)**2 / 3)
+        fig = plot_relation_geometry(dict(coverage=dict(full=True), case=case, dataset='toy',
+                                          raw_num_rels=2, matched=count, population=total))
+        try:
+            fig.canvas.draw()
+            self.assertEqual(len(fig.axes), 4)
+            self.assertEqual(fig.get_facecolor(), (1., 1., 1., 1.))
+            for ax in fig.axes:
+                self.assertEqual(ax.get_aspect(), 1.)
+                np.testing.assert_allclose(ax.get_xlim(), fig.axes[0].get_xlim())
+                np.testing.assert_allclose(ax.get_ylim(), fig.axes[0].get_ylim())
+        finally:
+            plt.close(fig)
+        self.assertEqual(_case({-1: window[-1]}, [11, 15], 19), (None, 0, 2))
+
     def test_measured_coordinates_and_matching(self):
         pole = torch.tensor([[0., 2., 0., 0.]]).repeat(4, 1)
         ref = torch.tensor([[3., 2., 0., 0.]]).repeat(4, 1)

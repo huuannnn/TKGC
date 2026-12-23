@@ -133,18 +133,23 @@ class FunctionalModelTests(unittest.TestCase):
             conv = self.ns['RGCNConv'](4, 4, 3).double()
             conv.capture_transport_trace = True
             project = self.ns['spherical_project']
-            x = project(torch.randn(5, 4, dtype=torch.double)).requires_grad_()
+            raw = torch.randn(5, 4, dtype=torch.double, requires_grad=True)
+            x = project(raw)
             r = project(torch.randn(3, 4, dtype=torch.double)).requires_grad_()
             edges = torch.tensor([[0, 0, 1, 2], [1, 2, 2, 3]])
             src, dst = edges
-            types = torch.tensor([1, 1, 2, 0])
+            types = torch.tensor([1, 0, 2, 0])
             out = conv(x, edges, types, r)
-            val = conv.message_value(torch.cat((x[src], r[types]), dim=-1))
+            pole = project(r @ conv.rel_normal_weight.T)[types]
+            theta = ((pole * x[src]).sum(-1, keepdim=True) / 4).acos()
+            log = (x[src] - theta.cos() * pole) * (theta / theta.sin())
+            torch.testing.assert_close(conv.last_transport_trace['source_log'], log)
+            self.assertFalse(torch.allclose(log[0], log[1]))
+            val = conv.message_value(torch.cat((log, r[types]), dim=-1))
             gate = conv.message_gate(torch.cat((val, x[dst]), dim=-1)).sigmoid()
             z = val * gate
             trace = conv.last_transport_trace
             torch.testing.assert_close(trace['x_src_pre_transport'], z)
-            pole = project(r @ conv.rel_normal_weight.T)[types]
             eq = self.ns['tangent_project'](pole, z)
             pt = self.ns['spherical_parallel_transport'](pole, x[dst], eq)
             torch.testing.assert_close(trace['msg_post_transport'], eq)
@@ -153,13 +158,24 @@ class FunctionalModelTests(unittest.TestCase):
             torch.testing.assert_close((pt * x[dst]).sum(-1), x.new_zeros(4))
             expected = torch.stack((x[0]*0, pt[0], (pt[1]+pt[2])/2, pt[3], x[4]*0))
             torch.testing.assert_close(out, expected)
-            inputs = (x, r, *conv.parameters())
-            actual = torch.autograd.grad(out.square().sum(), inputs)
+            inputs = (raw, r, *conv.parameters())
+            actual = torch.autograd.grad(out.square().sum(), inputs, retain_graph=True)
             ref = torch.autograd.grad(expected.square().sum(), inputs)
             for a, b in zip(actual, ref, strict=True):
                 torch.testing.assert_close(a, b)
                 self.assertGreater(a.norm().item(), 0)
             torch.testing.assert_close(conv(x, edges[:, :0], types[:0], r), torch.zeros_like(x))
+
+    def test_relation_log_endpoints_and_near_cut(self):
+        pole = torch.tensor([[2., 0., 0., 0.]], dtype=torch.double)
+        source = self.ns['spherical_project'](torch.tensor(
+            [[2., 0., 0., 0.], [-2., 0., 0., 0.], [-2., 1e-8, 0., 0.]],
+            dtype=torch.double)).requires_grad_()
+        z, cut = self.ns['relation_log_map'](pole, source)
+        self.assertEqual(cut.tolist(), [False, True, False])
+        torch.testing.assert_close(z[:2], torch.zeros_like(z[:2]))
+        self.assertAlmostEqual(z[2, 1].item(), 2 * math.pi - 1e-8)
+        self.assertTrue(torch.autograd.grad(z.sum(), source)[0].isfinite().all())
 
     def test_gradient_clipping_does_not_modify_original_gradient(self):
         model = torch.nn.Linear(2, 1)
@@ -286,6 +302,33 @@ class SnapshotReuseTests(unittest.TestCase):
         (path / 'valid.txt').write_text('3 1 4 70\n')
         (path / 'test.txt').write_text('0 0 5 90\n')
         self.cfg = dict(dataset='toy', data_root=self.root, history_len=2, max_global_len=3)
+
+    def test_log_geometry_history_and_trace_cleanup(self):
+        from relation_geometry import collect_relation_geometry
+        ns = notebook_model()
+        ds = TKGDataset(**dict(self.cfg, mode='test'))
+        logger = SimpleNamespace(get_log_dir=lambda: self.root, log=lambda *args: None)
+        with torch.random.fork_rng(), redirect_stdout(io.StringIO()):
+            model = ns['Model'].from_config(ns['model_config'], self.cfg, ds.num_nodes, ds.num_rels)
+            trainer = Trainer(model, logger, ns['model_config'], dict(ns['train_config'], device='cpu'), self.cfg)
+            model.train()
+            conv = model.evolution.evolution_blocks.local_extractor.rgcn.eval()
+            old = {'previous': True}
+            conv.capture_transport_trace, conv.last_transport_trace = True, old
+            data = collect_relation_geometry(trainer, ds.get_loader())
+            self.assertTrue(data['coverage']['full'])
+            for layer in data['layers']:
+                self.assertGreater(layer['messages'], layer['pairs'])
+                self.assertEqual(len(layer['radius']), layer['pairs'])
+                self.assertEqual(len(layer['span']), layer['multi'])
+            with patch('relation_geometry._measure', side_effect=RuntimeError('trace error')):
+                with self.assertRaisesRegex(RuntimeError, 'trace error'):
+                    collect_relation_geometry(trainer, ds.get_loader())
+            self.assertTrue(model.training)
+            self.assertFalse(conv.training)
+            self.assertTrue(conv.capture_transport_trace)
+            self.assertIs(conv.last_transport_trace, old)
+            self.assertFalse(conv._forward_hooks)
 
     def test_p81_train_only_population_includes_empty_steps_and_distinct_past_snapshots(self):
         path = Path(self.root) / 'toy'
@@ -698,11 +741,19 @@ class SnapshotReuseTests(unittest.TestCase):
                       patch.object(evolution, 'forward', wraps=evolution.forward) as evolve):
                     model(history, q, times, target, global_history=history, global_history_times=times)
                 self.assertEqual(dynamics.call_args.args[2], list(times))
+                self.assertEqual(dynamics.call_args.args[3], target)
                 self.assertEqual(evolve.call_args.args[3], list(times[-2:]))
                 self.assertEqual(transition.call_count, 2)
                 for call, candidate in zip(transition.call_args_list, candidates, strict=True):
                     self.assertIs(call.args[1], candidate)
                 table, = tables
+                # Changing elapsed times alone preserves the ordered role prefixes.
+                shifted = [1, 4, 17]
+                with patch.object(model.ratk, 'forward', wraps=model.ratk.forward) as ratk:
+                    other, *_ = model.encode_history(history, shifted, 30, history, shifted)
+                torch.testing.assert_close(other, table, rtol=0, atol=0)
+                self.assertEqual(ratk.call_args.args[2], shifted)
+                self.assertEqual(ratk.call_args.args[3], 30)
                 torch.testing.assert_close(table.norm(dim=1), table.new_full((len(table),), math.sqrt(table.size(1))))
                 if active:
                     # Entity 6 appears exclusively in the oldest global snapshot.
