@@ -532,7 +532,7 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
         ),
         AblationSpec(
             variant_id="D2_drop_residual_tail",
-            display_name="Tail Triad Arm 1: Drop (1 - eps) Residual Tail & Renormalize",
+            display_name="Tail Triad Arm 1: Drop IDs Beyond the Facet Budget & Renormalize",
             contribution_group="C4: Conjugate vMF & Loss",
             research_hypothesis=(
                 "Discarding F_tail(q) and renormalizing incurs higher total-variation approximation error "
@@ -550,7 +550,7 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
             contribution_group="C4: Conjugate vMF & Loss",
             research_hypothesis=(
                 "Oracle-budget reference keeping all retrieved candidates as individual vMF components without "
-                "(1 - eps) compression, benchmarking D_TV(P_full, P_RELATE), NLL, MRR, and decoding latency."
+                "budget compression, benchmarking D_TV(P_full, P_RELATE), NLL, MRR, and decoding latency."
             ),
             target_regimes=("all", "new_tail"),
             manipulation_check_metric="tail_residual_query_share",
@@ -560,11 +560,11 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
         ),
         AblationSpec(
             variant_id="D2c_pooled_marginal_truncation",
-            display_name="Pooled Marginal (1 - eps) Truncation & Single Merged Tail",
+            display_name="Budget-Only Compression with a Single Merged Tail",
             contribution_group="C4: Conjugate vMF & Loss",
             research_hypothesis=(
-                "Posterior-equibudget channel-conditional truncation (eps_ch = eps / C_act) + per-channel conjugate tails "
-                "retains active inductive support while folding negligible-prior channels into smooth channel tails."
+                "Compare one pooled residual with per-channel residuals on overflow. "
+                "The pooled variant reserves one slot instead of four for the same overall budget."
             ),
             target_regimes=("new_tail", "unseen_pair", "all"),
             manipulation_check_metric="non_copy_inductive_cand_recall",

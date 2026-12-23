@@ -219,6 +219,50 @@ class FunctionalModelTests(unittest.TestCase):
         grad, = torch.autograd.grad(masked[torch.isfinite(masked)].sum(), scores)
         torch.testing.assert_close(grad, torch.tensor([[1., 0., 1.], [1., 1., 0.]]))
 
+    def test_facet_budget_counts_merged_ids_per_query(self):
+        with torch.random.fork_rng():
+            torch.manual_seed(17)
+            counts = (95, 96, 97)
+            # Cross shares four destinations with Same, including on the exact boundary.
+            edges = [(i, r, j + 3) for i, n in enumerate(counts)
+                     for r, width in ((0, n), (1, 4)) for j in range(width)]
+            src, rel_id, dst = torch.tensor(edges).T
+            snap = SimpleNamespace(edge_index=torch.stack((src, dst)), edge_attr=rel_id)
+            ent = self.ns['spherical_project'](torch.randn(100, 8)).requires_grad_()
+            rel = self.ns['spherical_project'](torch.randn(2, 8))
+            pairs = torch.tensor([[0, 0], [1, 0], [2, 0]])
+            comp = self.ns['InductiveRepresentationComposer'](
+                num_rels=2, dim=8, max_facets=96, use_peer_bridge=False, use_range_basis=False,
+            ).eval()
+            args = (ent, rel, rel, torch.zeros(2, 1), [snap], pairs)
+            _, _, budget, _ = comp(*args)
+            with torch.no_grad(), patch.object(comp, 'uncompressed_facets', True):
+                _, _, full, _ = comp(*args)
+
+            def row(bundle, pair):
+                i = (bundle['active_pairs'] == pair).nonzero().item()
+                valid = bundle['facet_valid'][i]
+                return (bundle['facet_ent_id'][i, valid], bundle['facet_log_alpha'][i, valid],
+                        bundle['facet_eta'][i, valid], bundle['trunc_tail_mass'][i])
+
+            for pair, n in enumerate(counts):
+                ids, log_w, eta, fraction = row(budget, pair)
+                all_ids, all_log_w, all_eta, _ = row(full, pair)
+                self.assertEqual(len(all_ids), n)
+                self.assertLessEqual(len(ids), 96)
+                keep = n if n <= 96 else 92
+                torch.testing.assert_close(ids[ids >= 0], all_ids[:keep])
+                torch.testing.assert_close(log_w[:keep], all_log_w[:keep])
+                torch.testing.assert_close(eta[:keep], all_eta[:keep])
+                w, all_w = log_w.exp(), all_log_w.exp()
+                torch.testing.assert_close(w.sum(), all_w.sum())
+                torch.testing.assert_close(w @ eta, all_w @ all_eta)
+                torch.testing.assert_close(fraction, all_w[keep:].sum() / all_w.sum())
+                self.assertEqual(bool((ids < 0).any()), n > 96)
+            loss = (w[ids < 0] @ eta[ids < 0]).sum()
+            for grad in torch.autograd.grad(loss, (ent, comp.scale_gate[-1].weight)):
+                self.assertTrue(grad.isfinite().all() and grad.norm() > 0)
+
     @torch.no_grad()
     def test_packed_facets_match_padding_with_and_without_residuals(self):
         with torch.random.fork_rng():
@@ -782,6 +826,9 @@ class SnapshotReuseTests(unittest.TestCase):
 
     def test_option_c_loss_and_base_diagnostics_agree_across_decoder_paths(self):
         ns = notebook_model()
+        # Six distinct Same IDs exceed the five-slot budget even after merging channels.
+        path = Path(self.root) / 'toy' / 'train.txt'
+        path.write_text(''.join(f'0 0 {o} 10\n' for o in (1, 5, 6, 7, 8)) + path.read_text())
         ds = TKGDataset(**self.cfg)
         batch = ds.collate_fn([ds[1]])
         logger = SimpleNamespace(get_log_dir=lambda: self.root, log=lambda *args: None)
