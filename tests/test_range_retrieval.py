@@ -145,7 +145,7 @@ class FunctionalModelTests(unittest.TestCase):
             log = (x[src] - theta.cos() * pole) * (theta / theta.sin())
             torch.testing.assert_close(conv.last_transport_trace['source_log'], log)
             self.assertFalse(torch.allclose(log[0], log[1]))
-            val = conv.message_value(torch.cat((log, r[types]), dim=-1))
+            val = conv.message_value(log)
             gate = conv.message_gate(torch.cat((val, x[dst]), dim=-1)).sigmoid()
             z = val * gate
             trace = conv.last_transport_trace
@@ -644,6 +644,7 @@ class SnapshotReuseTests(unittest.TestCase):
                 continue
             if isinstance(layer, ns['RGCNConv']):
                 self.assertIsInstance(layer.message_value, torch.nn.Linear)
+                self.assertEqual(layer.message_value.in_features, layer.in_channels)
                 self.assertIsInstance(layer.message_gate, torch.nn.Linear)
             if isinstance(layer, (torch.nn.Linear, torch.nn.Conv1d)):
                 self.assertIsNotNone(layer.bias, name)
