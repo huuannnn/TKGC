@@ -260,7 +260,7 @@ class FunctionalModelTests(unittest.TestCase):
                 torch.testing.assert_close(fraction, all_w[keep:].sum() / all_w.sum())
                 self.assertEqual(bool((ids < 0).any()), n > 96)
             loss = (w[ids < 0] @ eta[ids < 0]).sum()
-            for grad in torch.autograd.grad(loss, (ent, comp.channel_fusion[-1].weight)):
+            for grad in torch.autograd.grad(loss, (ent, comp.channel_out.weight)):
                 self.assertTrue(grad.isfinite().all() and grad.norm() > 0)
 
     @torch.no_grad()
@@ -817,7 +817,9 @@ class SnapshotReuseTests(unittest.TestCase):
                         ids = [c for c in range(ds.num_nodes) if c not in other_true]
                         terms.append(torch.logsumexp(score[ids], 0) - score[o])
                     torch.testing.assert_close(trace['post'], torch.stack(terms).mean())
-                weights = (model.ent_decoder.eta_proj.weight, model.inductive_composer.channel_fusion[0].weight)
+                comp = model.inductive_composer
+                weights = (model.ent_decoder.eta_proj.weight, comp.query_proj.weight,
+                           comp.context_proj.weight, comp.channel_out.weight)
                 grad = torch.autograd.grad(total, weights)
                 self.assertTrue(all(g.isfinite().all() and g.norm() > 0 for g in grad))
                 results.append((total.detach(), metrics['eval_nll'], metrics['range_objective'], grad))
@@ -1490,7 +1492,7 @@ class RangeTests(unittest.TestCase):
                 ids, h = native(*args)
                 states.append(h)
                 return ids, h
-            hook = comp.channel_fusion.register_forward_pre_hook(lambda mod, args: gates.append(args[0]))
+            hook = comp.context_proj.register_forward_pre_hook(lambda mod, args: gates.append(args[0]))
             try:
                 with patch.object(comp, '_same_persistence', new=capture):
                     _, _, bundle, _ = comp(ent, rel, rel, log_k, hist, pairs)
@@ -1506,9 +1508,9 @@ class RangeTests(unittest.TestCase):
             p = bundle['facet_log_alpha'][two, order].exp() / bundle['tier_weights'][two, 1]
             lag = comp.lag_emb.weight
             lag_mean = 0.25 * lag[1] + 0.75 * lag[0]
-            torch.testing.assert_close(gate_in[0, 1, 16:],
+            torch.testing.assert_close(gate_in[0, 1],
                                        p @ (ent[[1, 2]] + lag[[1, 0]] + h[:2]) + comp.scale_emb.weight[0])
-            torch.testing.assert_close(gate_in[1, 1, 16:], ent[4] + lag_mean + h[2] + comp.scale_emb.weight[0])
+            torch.testing.assert_close(gate_in[1, 1], ent[4] + lag_mean + h[2] + comp.scale_emb.weight[0])
             # Gate cancels out of the conditional score. The singleton must
             # still send a gradient to its state via the gate itself.
             log_odds = bundle['facet_log_alpha'][two, 0] - bundle['facet_log_alpha'][two, 1]
@@ -1602,7 +1604,7 @@ class RangeTests(unittest.TestCase):
             torch.testing.assert_close(probs, bundle['tier_weights'][0, 1] * expected)
 
     @torch.no_grad()
-    def test_shared_fusion_uses_native_base_eta_and_masks_missing_channels(self):
+    def test_multiplicative_fusion_uses_native_base_eta_and_masks_missing_channels(self):
         ns = notebook_model()
         with torch.random.fork_rng():
             torch.manual_seed(17)
@@ -1616,7 +1618,7 @@ class RangeTests(unittest.TestCase):
             ent = ns['spherical_project'](torch.randn(3, 8))
             rel = ns['spherical_project'](torch.randn(2, 8))
             inputs = []
-            hook = comp.channel_fusion.register_forward_pre_hook(
+            hook = comp.context_proj.register_forward_pre_hook(
                 lambda module, args: inputs.append(args[0]))
             try:
                 _, _, bundle, _ = comp(
@@ -1631,12 +1633,15 @@ class RangeTests(unittest.TestCase):
             alpha = bundle['tier_weights'][0]
             base = eta + comp.scale_emb.weight[4]
             x, = inputs
-            self.assertEqual(x.shape, (1, 5, 24))
-            torch.testing.assert_close(x[0, :, :8], eta.expand(5, 8))
-            torch.testing.assert_close(x[0, :, 8:16], rel[0].expand(5, 8))
-            torch.testing.assert_close(x[0, 0, 16:], base)
-            torch.testing.assert_close(x[0, 2:, 16:], torch.zeros(3, 8))
-            params = comp.channel_fusion(x)[0]
+            self.assertEqual(x.shape, (1, 5, 8))
+            torch.testing.assert_close(x[0, 0], base)
+            torch.testing.assert_close(x[0, 2:], torch.zeros(3, 8))
+            for layer in (comp.query_proj, comp.context_proj, comp.channel_out):
+                self.assertIsNotNone(layer.bias)
+                self.assertEqual(layer.in_features, 8)
+            q = comp.query_proj(eta)
+            z = comp.context_proj(x[0])
+            params = comp.channel_out(torch.nn.functional.gelu(q * z))
             torch.testing.assert_close(alpha[:2], params[:2, 0].softmax(0))
             torch.testing.assert_close(alpha[2:], torch.zeros(3))
             torch.testing.assert_close(bundle['channel_kappa'][0], torch.nn.functional.softplus(params[1:, 1]))
@@ -1943,7 +1948,7 @@ class RangeTests(unittest.TestCase):
             # Hold the gate and concentrations constant to isolate the direct path
             # from posterior NLL through retained Range probabilities to the history encoder and shared potential.
             with torch.no_grad():
-                layer = comp.channel_fusion[-1]
+                layer = comp.channel_out
                 layer.load_state_dict({k: torch.zeros_like(v) for k, v in layer.state_dict().items()})
             snap = SimpleNamespace(edge_index=torch.tensor([[4, 4, 4, 4], [1, 1, 2, 3]]),
                                    edge_attr=torch.zeros(4, dtype=torch.long))
@@ -2078,7 +2083,7 @@ class RangeTests(unittest.TestCase):
             ).train()
             decoder = ns['ConvTransE'](embedding_dim=8).eval()
             with torch.no_grad():
-                layer = comp.channel_fusion[-1]
+                layer = comp.channel_out
                 layer.load_state_dict({k: torch.zeros_like(v) for k, v in layer.state_dict().items()})
             # Query (0, 0) shares anchor object 1 with peer subjects 2 (twice) and 3 (once);
             # peer 2 reaches target 4 twice, peer 3 reaches target 5 once -> unequal 3-hop walk weights!
@@ -2102,7 +2107,7 @@ class RangeTests(unittest.TestCase):
             hook = comp.kernel_potential.register_forward_hook(
                 lambda module, args, out: calls.append((args[0], out)))
             gates = []
-            gate_hook = comp.channel_fusion.register_forward_pre_hook(lambda module, args: gates.append(args[0]))
+            gate_hook = comp.context_proj.register_forward_pre_hook(lambda module, args: gates.append(args[0]))
             try:
                 sub, relation, bundle, diag = comp(ent, rel, rel, torch.zeros(2, 1), [snap], pairs,
                                                 decoder.encode_pair_representations)
@@ -2122,7 +2127,7 @@ class RangeTests(unittest.TestCase):
             self.assertFalse(torch.isclose(peer[0], peer[1]))
             torch.testing.assert_close(actual, bundle['tier_weights'][0, 3] * peer.softmax(0))
             peer_context = peer.softmax(0) @ ent[[4, 5]] + comp.lag_emb.weight[0] + comp.scale_emb.weight[2]
-            torch.testing.assert_close(gates[0][0, 3, 16:], peer_context)
+            torch.testing.assert_close(gates[0][0, 3], peer_context)
             log_post, _ = decoder.forward_facets(sub, relation, diag['entity_state'], bundle)
             grad, = torch.autograd.grad(-log_post[0, 4], comp.kernel_potential[-1].weight)
             self.assertTrue(grad.isfinite().all())
@@ -2158,7 +2163,8 @@ class RangeTests(unittest.TestCase):
             ent = torch.eye(4, 8) * math.sqrt(8)
             rel = ent[:2]
             log_kernel = torch.tensor([[0.25, 0.75], [0.5, 0.5]]).log()
-            with patch.object(comp.channel_fusion, 'forward', wraps=comp.channel_fusion.forward) as gate:
+            with patch.object(comp.context_proj, 'forward', wraps=comp.context_proj.forward) as gate, \
+                 patch.object(comp.query_proj, 'forward', wraps=comp.query_proj.forward) as query:
                 calls = []
                 hook = comp.kernel_potential.register_forward_hook(
                     lambda module, args, out: calls.append((args[0], out)))
@@ -2171,12 +2177,12 @@ class RangeTests(unittest.TestCase):
             expected_cross = rel[1] * comp.history_proj.relation(rel[0]).tanh() + comp.lag_emb.weight[1]
             torch.testing.assert_close(features[1], expected_cross)
             keys = ns['spherical_retract'](diag['entity_state'][[1, 2]], logits[[0, 2]])
-            eta = gate.call_args.args[0][0, 0, :8]
+            eta = query.call_args.args[0][0]
             prob = ((keys @ eta) / math.sqrt(8)).softmax(0)
             lag, sc = comp.lag_emb.weight, comp.scale_emb.weight
             expected = (prob[0] * (ent[1] + features[0])
                         + prob[1] * (ent[2] + features[2]) + sc[0])
-            ctx = gate.call_args.args[0][0, 1:, 16:]
+            ctx = gate.call_args.args[0][0, 1:]
             torch.testing.assert_close(ctx[0], expected)
             torch.testing.assert_close(ctx[1], ent[1] + lag[1] + sc[1])
             torch.testing.assert_close(ctx[2:], torch.zeros_like(ctx[2:]))
@@ -2200,11 +2206,11 @@ class RangeTests(unittest.TestCase):
             ent = ns['spherical_project'](torch.randn(4, 8))
             rel = ns['spherical_project'](torch.randn(2, 8))
             with patch.object(comp, '_compose_facets', wraps=comp._compose_facets) as compose, \
-                 patch.object(comp.channel_fusion, 'forward', wraps=comp.channel_fusion.forward) as gate_call:
+                 patch.object(comp.context_proj, 'forward', wraps=comp.context_proj.forward) as gate_call:
                 _, _, bundle, _ = comp(ent, rel, rel, torch.zeros(2, 1), [snap],
                                         torch.tensor([[0, 0]]))
             match = compose.call_args.args[0]
-            ctx = gate_call.call_args.args[0][0, 1:, 16:]
+            ctx = gate_call.call_args.args[0][0, 1:]
             mean_ent = match['mass_r'] @ ent[match['dst_r']]
             torch.testing.assert_close(ctx[3], mean_ent + comp.lag_emb.weight[0] + comp.scale_emb.weight[3])
             torch.testing.assert_close(ctx[1], ent[1] + comp.lag_emb.weight[0] + comp.scale_emb.weight[1])
