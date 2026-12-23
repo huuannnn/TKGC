@@ -422,16 +422,13 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
         ),
         AblationSpec(
             variant_id="C7a_ortho_vec_in_gate",
-            display_name="Replace Sojourn Gate Vector with Repeat-Orthogonal Vector eta_perp(q)",
+            display_name="Replace Same persistence with the repeat-orthogonal query",
             contribution_group="C3: Retrieval & Tilting",
-            research_hypothesis=(
-                "Scale-matched persistence-coherence sojourn vector mu_bar_same(q) + mean_{tau in L_same(q)} e_lag[tau] "
-                "provides a cleaner regime-switching signal to scale_gate and conc_head than repeat-deflated residual eta_perp(q)."
-            ),
+            research_hypothesis="Tests whether persistence improves Same weighting and concentration compared with the projected query.",
             target_regimes=("new_tail", "repeat_in_window"),
             manipulation_check_metric="eta_perp_deflation_norm_mean",
             primary_evidence_metric="post_mrr",
-            expected_mechanistic_signature="Feeds eta_perp(q) instead of same_sojourn_emb into scale_gate and conc_head.",
+            expected_mechanistic_signature="Adds eta_perp(q) to the Same context in channel fusion in place of persistence.",
             model_overrides={
                 "inductive_kwargs": {
                     "use_repeat_orthogonal_gate_input": True,
@@ -440,16 +437,13 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
         ),
         AblationSpec(
             variant_id="C7b_no_sojourn_gate_vec",
-            display_name="w/o Pair-Level Persistence Sojourn Vector in Gate & ConcHead",
+            display_name="Remove persistence from Same channel fusion",
             contribution_group="C3: Retrieval & Tilting",
-            research_hypothesis=(
-                "Tests continuous kernel-weighted Same sojourn mu_K + lag_mean in the gate and concentration head. "
-                "Range still receives lag_mean through its spherical transition."
-            ),
+            research_hypothesis="Tests whether Same persistence adds information beyond the lag already present in its event context.",
             target_regimes=("new_tail", "repeat_in_window"),
             manipulation_check_metric="post_mrr",
             primary_evidence_metric="new_tail_mrr",
-            expected_mechanistic_signature="Zeros out the 5th R^d persistence sojourn slot in scale_gate and conc_head.",
+            expected_mechanistic_signature="Omits the persistence term in Same fusion while retaining it in candidate scoring.",
             model_overrides={
                 "inductive_kwargs": {
                     "use_repeat_orthogonal_gate_input": False,
