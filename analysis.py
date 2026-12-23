@@ -6,15 +6,13 @@ import math
 import os
 from pathlib import Path
 import sys
-import textwrap
 from typing import Any, Optional
 
 import matplotlib as mpl
 import matplotlib.pyplot as plt
-from matplotlib.gridspec import GridSpec, GridSpecFromSubplotSpec
+from matplotlib.gridspec import GridSpec
 from matplotlib.lines import Line2D
 from matplotlib.patches import Arc, Circle, FancyArrowPatch, Patch, Wedge
-from matplotlib.ticker import MaxNLocator
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -277,875 +275,132 @@ class PredictionCaseAnalyzer:
 
 
 class RelationDynamicsVisualizer:
-    """Diagnostics and publication-ready plots for Global Relation Dynamics (`GlobalRelationDynamics`, K = 16)."""
+    """Native displacement magnitudes and lag weights on active forward relation-windows."""
 
-    EXPERT_DISPLAY_NAMES = ("Short", "Long", "Periodic", "Burst")
-    EXPERT_SHORT = ("S", "L", "P", "B")
-    EXPERT_COLORS = ("#009E73", "#6A3D9A", "#E69F00", "#CC79A7")
-    EXPERT_COLORS_DARK = ("#2ECC71", "#A78BFA", "#F59E0B", "#F472B6")
-
-    RED_CMAP = mpl.colors.LinearSegmentedColormap.from_list(
-        "ratk_red",
-        ["#FFF5F4", "#FFD1CD", "#FF8A80", "#FF3B30", "#C91C14", "#7F0000"],
-    )
-
-    def __init__(self, trainer: Any, dataset: Optional[Any] = None):
+    def __init__(self, trainer, dataset=None):
         self.trainer = trainer
         self.dataset = dataset
 
-    def _relation_names(self, num_relations: int) -> list[str]:
-        if self.dataset is None:
-            return [f"rel_{i}" for i in range(num_relations)]
-        _, rel_map = build_readable_maps(self.dataset)
-        raw_r = int(getattr(self.dataset, "raw_num_rels", len(rel_map)))
-        out = []
-        for i in range(num_relations):
-            if i in rel_map:
-                out.append(str(rel_map[i]))
-            elif raw_r > 0 and i >= raw_r and (i % raw_r) in rel_map:
-                out.append(f"{rel_map[i % raw_r]} (inv)")
-            else:
-                out.append(f"rel_{i}")
-        return out
+    @torch.no_grad()
+    def collect_dynamics(self, loader, max_batches=None):
+        from evaluation import SnapshotCoverage
+        model = self.trainer.model
+        if model.ratk is None or not model.use_dynamic_rel_state:
+            raise ValueError("Enable dynamic relation states for displacement diagnostics")
+        coverage = SnapshotCoverage(loader.dataset, "test")
+        modes = [(m, m.training) for m in model.modules()]
+        components = model.ratk.COMPONENTS
+        n = model.raw_num_rels
+        norm_sum = np.zeros((n, len(components)))
+        count = np.zeros(n, dtype=int)
+        mass, seen = {}, {}
+        queries = batches = 0
+        try:
+            model.eval()
+            for batch in islice(loader, max_batches):
+                coverage.check(self.trainer, batch)
+                hg, q, _, ht, t, gh, gt = self.trainer._prepare_batch(batch)
+                if not len(q):
+                    continue
+                _, _, _, aux = model.encode_history(hg, ht, t, gh, gt)
+                active = aux["active_relation_mask"].cpu().numpy()
+                parts = aux["component_displacements"][:n]
+                torch.testing.assert_close(parts.sum(1), aux["relation_delta"][:n])
+                norms = _to_numpy(parts.double().norm(dim=-1))
+                kernel = _to_numpy(aux["evidence_log_kernel"][:n].exp())
+                if not np.isfinite(norms).all() or not np.isfinite(kernel).all():
+                    raise FloatingPointError("Invalid RATK trace")
+                norm_sum = norm_sum + norms * active[:, None]
+                count = count + active
+                for lag, weights in zip(_to_numpy(aux["kernel_delta"]), kernel.T, strict=True):
+                    mass[lag] = mass.get(lag, np.zeros(n)) + weights * active
+                    seen[lag] = seen.get(lag, np.zeros(n, dtype=int)) + active
+                queries = queries + len(q)
+                batches = batches + 1
+        finally:
+            for m, mode in modes:
+                m.training = mode
+        report = coverage.report(queries, batches)
+        report["full"] = report["full"] and max_batches is None
+        label = "Full Test Split" if report["full"] else "Partial Test Evaluation"
+        print(f"{label} | expected/seen/evaluated/skipped | "
+              f"queries {report['expected']}/{report['seen']}/{queries}/{report['skipped']} | "
+              f"batches {report['batches_expected']}/{report['batches_seen']}/{batches}/{report['batches_skipped']}")
+        lags = sorted(mass)
+        profile = np.full((n, len(lags)), np.nan)
+        for j, lag in enumerate(lags):
+            profile[:, j] = mass[lag] / np.where(seen[lag] > 0, seen[lag], np.nan)
+        means = norm_sum / np.where(count > 0, count, np.nan)[:, None]
+        return dict(coverage=report, label=label, active_windows=count, mean_norm=means,
+                    components=components, lags=lags, profile=profile, lag_counts=seen)
 
     @staticmethod
-    def _clean_relation_name(name: str, width: int = 52) -> str:
-        parts = [part.strip() for part in str(name).strip().split("/") if part.strip()]
-        return "\n".join(textwrap.wrap(parts[-1] if parts else str(name), width=width))
-
-    @torch.no_grad()
-    def plot_profiles(
-        self,
-        loader: Any,
-        n_relations: int = 4,
-        ncols: int = 2,
-        active_threshold: float = 0.05,
-        mass_threshold: float = 0.80,
-        max_batches: Optional[int] = None,
-        theme: str = "light",
-        use_tex: bool = False,
-        dpi: int = 600,
-        show_relation_name: bool = True,
-        save_path: Optional[str] = None,
-        show: bool = True,
-        *,
-        selection: str = "archetypes",
-        relation_ids: Optional[list[int]] = None,
-        tail_inset: bool = True,
-    ) -> np.ndarray:
-        """Plot publication-grade lag-kernel decomposition & global-scale semantic drift strips.
-
-        Visual & Scientific Guarantees:
-        - **True Relative Lag Axis (`Delta >= 1`)**: Uses actual `kernel_delta = (t - t_tau) / time_interval`
-          ordered strictly by ascending relative lag `Delta` (`1 -> K`, where `Delta = 1` on the left is the
-          most recent snapshot `t - 1` and `Delta = K` on the right is the oldest snapshot `t - K`).
-        - **Full-Split Corpus Evaluation**: Aggregates active-window posterior kernels, effective expert
-          allocations `sum_Delta pi_{r,m} k_{r,m}(Delta | t)`, active edge counts, and spherical semantic
-          drift across all batches in `loader` (saving/restoring `training` states in `finally`).
-        - **Archetype-Diverse Selection (`selection="archetypes"`)**: Round-robin selects the strongest active
-          representative for each dominant process `[S]`, `[L]`, `[P]`, `[B]` (matching `plot_heatmap`).
-        - **Additive Stacked Expert Ribbon + Automatic Tail Zoom**: Renders colorblind-safe stacked expert
-          contributions underneath the mixture envelope `K_r(Delta | t)`, with an automatic tail-zoom inset
-          (`Delta >= 2`) whenever `K_r(1 | t) >= 0.55` compresses older lags, plus a 4-segment proportional
-          allocation bar pill in each panel header.
-        - **Shared Global-Scale Semantic Drift Strip**: Displays spherical semantic drift `Delta theta_{r,tau}`
-          (or legacy Hamming transitions / active edge volume when drift is unavailable) on a shared y-axis
-          across all panels for honest cross-relation comparison without misleading per-panel `twinx` rescaling.
-        """
-        if theme not in {"light", "dark"}:
-            raise ValueError(f"Unsupported theme={theme!r}; expected 'light' or 'dark'.")
-        if selection not in {"archetypes", "all", "variance"}:
-            raise ValueError(f"Unsupported selection={selection!r}; expected 'archetypes', 'all', or 'variance'.")
-
-        is_dark = theme == "dark"
-        fig_bg = "#0E1117" if is_dark else "#FFFFFF"
-        panel_bg = "#141923" if is_dark else "#FFFFFF"
-        fg = "#E6EDF3" if is_dark else "#111827"
-        muted_fg = "#9CA3AF" if is_dark else "#4B5563"
-        grid_col = "#30363D" if is_dark else "#E5E7EB"
-        env_col = "#F8FAFC" if is_dark else "#111827"
-        drift_col = "#38BDF8" if is_dark else "#0C5DA5"
-        bar_bg_col = "#6E7681" if is_dark else "#9CA3AF"
-        exp_colors = self.EXPERT_COLORS_DARK if is_dark else self.EXPERT_COLORS
-        exp_names = self.EXPERT_DISPLAY_NAMES
-        exp_short = self.EXPERT_SHORT
-
-        states = [(m, m.training) for m in self.trainer.model.modules()]
-        try:
-            expected_batches: Optional[int] = len(loader)
-        except TypeError:
-            expected_batches = None
-
-        seen_batches = 0
-        eval_batches = 0
-        skipped_batches = 0
-        joint_sum: Optional[np.ndarray] = None
-        counts_sum: Optional[np.ndarray] = None
-        drift_sum: Optional[np.ndarray] = None
-        drift_valid_cnt: Optional[np.ndarray] = None
-        router_sum: Optional[np.ndarray] = None
-        delta_sum: Optional[np.ndarray] = None
-        active_cnt: Optional[np.ndarray] = None
-        target_rel_cnt: Optional[np.ndarray] = None
-        overlay_mode = "none"
-        target_horizon: Optional[int] = None
-        batches = loader if max_batches is None else islice(loader, max_batches)
-
-        try:
-            self.trainer.model.eval()
-            for batch in batches:
-                seen_batches = seen_batches + 1
-                (
-                    history_graphs,
-                    target_quads,
-                    _,
-                    history_times,
-                    target_time,
-                    global_history,
-                    global_history_times,
-                ) = self.trainer._prepare_batch(batch)
-
-                _, _, _, aux = self.trainer.model.encode_history(
-                    history_graphs, history_times, target_time, global_history, global_history_times
-                )
-                if not isinstance(aux, dict) or "joint_expert_weights" not in aux:
-                    raise RuntimeError("Model did not expose `GlobalRelationDynamics` `joint_expert_weights`.")
-
-                joint_b = _to_numpy(aux["joint_expert_weights"]).astype(np.float64)
-                n_r, h_b, n_e = joint_b.shape
-                if h_b == 0:
-                    skipped_batches = skipped_batches + 1
-                    continue
-                if target_horizon is None:
-                    target_horizon = h_b
-                elif h_b != target_horizon:
-                    skipped_batches = skipped_batches + 1
-                    continue
-
-                if "history_counts" in aux:
-                    hc_b = _to_numpy(aux["history_counts"]).astype(np.float64)
-                    if hc_b.shape == (n_r, h_b):
-                        hc_b = hc_b.T
-                else:
-                    hc_b = np.zeros((h_b, n_r), dtype=np.float64)
-
-                if "semantic_drift_deg" in aux:
-                    dr_b = _to_numpy(aux["semantic_drift_deg"]).astype(np.float64)
-                    if dr_b.shape == (n_r, h_b):
-                        dr_b = dr_b.T
-                    if "semantic_drift_valid_mask" in aux:
-                        dv_b = _to_numpy(aux["semantic_drift_valid_mask"]) > 0
-                        if dv_b.shape == (n_r, h_b):
-                            dv_b = dv_b.T
-                    else:
-                        dv_b = hc_b > 0
-                    overlay_mode = "semantic_drift"
-                elif "innovation_counts" in aux:
-                    dr_b = _to_numpy(aux["innovation_counts"]).astype(np.float64)
-                    if dr_b.shape == (n_r, h_b):
-                        dr_b = dr_b.T
-                    if "innovation_valid_mask" in aux:
-                        dv_b = _to_numpy(aux["innovation_valid_mask"]) > 0
-                        if dv_b.shape == (n_r, h_b):
-                            dv_b = dv_b.T
-                    else:
-                        dv_b = np.broadcast_to((np.arange(h_b) >= int(h_b > 1))[:, None], (h_b, n_r))
-                    if overlay_mode == "none":
-                        overlay_mode = "hamming"
-                else:
-                    dr_b = np.zeros((h_b, n_r), dtype=np.float64)
-                    dv_b = np.zeros((h_b, n_r), dtype=bool)
-
-                delta_b = (
-                    _to_numpy(aux["kernel_delta"]).astype(np.float64).reshape(-1)
-                    if "kernel_delta" in aux
-                    else np.arange(h_b, 0, -1, dtype=np.float64)
-                )
-                if delta_b.size != h_b:
-                    delta_b = np.arange(h_b, 0, -1, dtype=np.float64)
-
-                lag_ord = np.argsort(delta_b)
-                delta_asc = delta_b[lag_ord]
-                joint_asc = joint_b[:, lag_ord, :]
-                hc_asc = hc_b[lag_ord, :]
-                dr_asc = dr_b[lag_ord, :]
-                dv_asc = dv_b[lag_ord, :]
-
-                act_b = (
-                    (_to_numpy(aux["active_relation_mask"]) > 0)
-                    if "active_relation_mask" in aux
-                    else (hc_asc.sum(axis=0) > 0)
-                )
-                act_f = act_b.astype(np.float64)
-                router_b = (
-                    _to_numpy(aux["router_probs"]).astype(np.float64)
-                    if "router_probs" in aux
-                    else joint_asc.sum(axis=1)
-                )
-
-                if joint_sum is None:
-                    joint_sum = np.zeros((n_r, h_b, n_e), dtype=np.float64)
-                    counts_sum = np.zeros((h_b, n_r), dtype=np.float64)
-                    drift_sum = np.zeros((h_b, n_r), dtype=np.float64)
-                    drift_valid_cnt = np.zeros((h_b, n_r), dtype=np.float64)
-                    router_sum = np.zeros((n_r, n_e), dtype=np.float64)
-                    delta_sum = np.zeros(h_b, dtype=np.float64)
-                    active_cnt = np.zeros(n_r, dtype=np.float64)
-                    target_rel_cnt = np.zeros(n_r, dtype=np.float64)
-
-                if target_quads is not None and torch.is_tensor(target_quads) and target_quads.numel() > 0:
-                    q_rels_raw = (target_quads[:, 1].detach().cpu().numpy().astype(np.int64)) % n_r
-                    target_rel_cnt = target_rel_cnt + np.bincount(q_rels_raw, minlength=n_r).astype(np.float64)
-
-                dv_act = dv_asc.astype(np.float64) * act_f[None, :]
-                joint_sum = joint_sum + joint_asc * act_f[:, None, None]
-                counts_sum = counts_sum + hc_asc * act_f[None, :]
-                drift_sum = drift_sum + dr_asc * dv_act
-                drift_valid_cnt = drift_valid_cnt + dv_act
-                router_sum = router_sum + router_b * act_f[:, None]
-                delta_sum = delta_sum + delta_asc
-                active_cnt = active_cnt + act_f
-                eval_batches = eval_batches + 1
-        finally:
-            for module, was_train in states:
-                module.training = was_train
-
-        if (
-            joint_sum is None
-            or counts_sum is None
-            or drift_sum is None
-            or drift_valid_cnt is None
-            or router_sum is None
-            or delta_sum is None
-            or active_cnt is None
-            or target_rel_cnt is None
-            or eval_batches == 0
-        ):
-            raise RuntimeError("No valid non-empty history windows found in `loader` for `plot_profiles`.")
-
-        num_rels, horizon, num_experts = joint_sum.shape
-        denom_r = np.maximum(active_cnt, 1.0)
-        joint_mean = joint_sum / denom_r[:, None, None]
-        joint_norm = np.divide(
-            joint_mean,
-            np.clip(joint_mean.sum(axis=(1, 2), keepdims=True), 1e-12, None),
-        )
-        final_time_weights = joint_norm.sum(axis=-1)
-        alloc_probs = joint_norm.sum(axis=1)  # Exact effective expert mass sum_Delta pi_{r,m} k_{r,m} (matches heatmap)
-        history_counts = counts_sum / denom_r[None, :]
-        drift_series = (
-            drift_sum / np.where(drift_valid_cnt > 0, drift_valid_cnt, np.nan)
-            if overlay_mode != "none"
-            else None
-        )
-        x_lags = delta_sum / float(eval_batches)
-        active_fraction = active_cnt / float(eval_batches)
-
-        is_full_split = (
-            max_batches is None
-            and skipped_batches == 0
-            and (expected_batches is None or eval_batches == expected_batches)
-        )
-        scope_tag = (
-            f"Full Test Split ({eval_batches} snapshots)"
-            if is_full_split
-            else f"Partial Test Evaluation ({eval_batches}/{expected_batches or seen_batches} snapshots, skipped={skipped_batches})"
-        )
-
-        names = self._relation_names(num_rels)
-        eligible = np.flatnonzero((active_cnt > 0) & (active_fraction >= active_threshold))
-        if eligible.size == 0:
-            eligible = np.flatnonzero(active_cnt > 0)
-        if eligible.size == 0:
-            eligible = np.arange(num_rels, dtype=np.int64)
-        dominant = alloc_probs.argmax(axis=1)
-
-        if relation_ids is not None:
-            selected_idx = np.asarray([int(r) for r in relation_ids if 0 <= int(r) < num_rels], dtype=np.int64)
-            if selected_idx.size == 0:
-                raise ValueError("`relation_ids` did not contain any valid relation index.")
-        elif selection == "archetypes":
-            picks: list[int] = []
-            target_n = min(int(n_relations), int(eligible.size))
-            by_exp: list[list[int]] = []
-            for e in range(num_experts):
-                cands = [int(r) for r in eligible if int(dominant[r]) == e]
-                cands.sort(
-                    key=lambda r: (float(alloc_probs[r, e]), float(target_rel_cnt[r]), float(active_fraction[r])),
-                    reverse=True,
-                )
-                by_exp.append(cands)
-            round_idx = 0
-            while len(picks) < target_n and round_idx < int(eligible.size):
-                added = False
-                for e in range(num_experts):
-                    if round_idx < len(by_exp[e]) and len(picks) < target_n:
-                        picks.append(by_exp[e][round_idx])
-                        added = True
-                if not added:
-                    break
-                round_idx = round_idx + 1
-            if len(picks) < target_n:
-                rem = [int(r) for r in eligible if int(r) not in picks]
-                rem.sort(key=lambda r: float(alloc_probs[r].max()), reverse=True)
-                picks.extend(rem[: target_n - len(picks)])
-            selected_idx = np.asarray(picks, dtype=np.int64)
+    def _finish(fig, save_path, dpi, show):
+        if save_path:
+            path = Path(save_path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fig.savefig(path, dpi=dpi, bbox_inches="tight", facecolor=fig.get_facecolor())
+        if show:
+            plt.show()
         else:
-            has_target_ev = (
-                (target_rel_cnt > 0)
-                if np.any(target_rel_cnt > 0)
-                else np.ones(num_rels, dtype=bool)
-            )
-            active_idx = np.flatnonzero((active_cnt > 0) & (active_fraction >= active_threshold) & has_target_ev)
-            t_std = final_time_weights.std(axis=1)
-            if active_idx.size < min(int(n_relations), int(np.sum(active_cnt > 0))):
-                extra_idx = np.flatnonzero((active_cnt > 0) & (active_fraction >= active_threshold) & (~has_target_ev))
-                ord_main = active_idx[np.argsort(t_std[active_idx])[::-1]]
-                ord_extra = extra_idx[np.argsort(t_std[extra_idx])[::-1]]
-                comb = np.concatenate([ord_main, ord_extra])
-                if comb.size == 0:
-                    comb = eligible[np.argsort(t_std[eligible])[::-1]]
-                selected_idx = comb[: min(int(n_relations), int(comb.size))]
-            else:
-                order = active_idx[np.argsort(t_std[active_idx])[::-1]]
-                selected_idx = order[: min(int(n_relations), int(order.size))]
+            plt.close(fig)
 
-        n = int(selected_idx.size)
-        ncols = max(1, min(int(ncols), n))
-        nrows = int(math.ceil(n / ncols))
-        is_int_lags = np.allclose(x_lags, np.round(x_lags), atol=1e-3)
-        x = np.round(x_lags).astype(int) if is_int_lags else x_lags
-        if is_int_lags and horizon == 16 and int(x[0]) == 1 and int(x[-1]) == 16:
-            xticks = np.array([1, 4, 8, 12, 16])
-        else:
-            tick_pos = np.unique(np.linspace(0, horizon - 1, min(horizon, 5), dtype=int))
-            xticks = x[tick_pos]
-        x_pad = 0.52 * (float(np.median(np.diff(x))) if horizon > 1 else 1.0)
-        bar_w = 0.62 * (float(np.min(np.diff(x))) if horizon > 1 else 1.0)
+    def plot_profiles(self, loader, n_relations=4, ncols=2, max_batches=None, theme="light",
+                      dpi=240, save_path=None, show=True, *, selection="id", relation_ids=None):
+        stats = self.collect_dynamics(loader, max_batches)
+        if selection != "id":
+            raise ValueError("Select by relation ID, or pass relation_ids explicitly")
+        available = np.flatnonzero(stats["active_windows"])
+        ids = available[:n_relations] if relation_ids is None else np.asarray(relation_ids, dtype=int)
+        if not len(ids):
+            print("No active relation-windows")
+            return ids
+        if not np.isin(ids, available).all():
+            raise ValueError("Selected relation has no active windows")
+        dark = theme == "dark"
+        with plt.style.context("dark_background" if dark else "default"):
+            fig, axes = plt.subplots(math.ceil(len(ids)/ncols), ncols, squeeze=False,
+                                     figsize=(4*ncols, 2.35*math.ceil(len(ids)/ncols)+.8), layout="constrained")
+            for ax, rid in zip(axes.flat, ids):
+                ax.plot(stats["lags"], stats["profile"][rid], marker="o", markersize=3,
+                        color="white" if dark else "black")
+                ax.set_title(f"Relation {rid}   ·   {stats['active_windows'][rid]} active windows", fontsize=10)
+                ax.set(xlabel="Lag in time intervals", ylabel="Mean weight")
+                ax.set_ylim(bottom=0)
+                ax.grid(axis="y", alpha=.22)
+            for ax in list(axes.flat)[len(ids):]:
+                ax.axis("off")
+            fig.suptitle(f"Lag kernel   /   {stats['label']}\n{len(ids)} of {len(available)} active relations"
+                         + (" by ascending ID" if relation_ids is None else " by explicit ID"))
+            self._finish(fig, save_path, dpi, show)
+        return ids
 
-        global_drift_top = 5.0
-        if drift_series is not None and n > 0:
-            sel_dr = drift_series[:, selected_idx]
-            if np.any(np.isfinite(sel_dr)):
-                global_drift_top = max(float(np.nanmax(sel_dr)) * 1.30, 2.0)
-
-        with scienceplots_style_context(theme=theme, use_tex=use_tex):
-            header_h = 1.08
-            row_h = 2.62
-            fig_w = 3.85 * ncols
-            fig_h = row_h * nrows + header_h
-            fig = plt.figure(figsize=(fig_w, fig_h), facecolor=fig_bg)
-
-            legend_handles: list[Any] = [
-                Line2D(
-                    [],
-                    [],
-                    color=env_col,
-                    lw=1.7,
-                    marker="o",
-                    markersize=3.4,
-                    markerfacecolor=fig_bg,
-                    markeredgecolor=env_col,
-                    label=r"Mixture $K_r(\Delta \mid t)$",
-                ),
-                *(
-                    Patch(
-                        facecolor=exp_colors[e % len(exp_colors)],
-                        edgecolor=exp_colors[e % len(exp_colors)],
-                        alpha=0.72,
-                        lw=0.6,
-                        label=rf"{exp_names[e]} ($\pi_{{r,{exp_short[e]}}}k_{{r,{exp_short[e]}}}$)",
-                    )
-                    for e in range(min(num_experts, len(exp_names)))
-                ),
-            ]
-            if drift_series is not None:
-                drift_lbl = (
-                    r"Spherical drift $\Delta\theta_{r,\tau}$ (deg)"
-                    if overlay_mode == "semantic_drift"
-                    else r"Hamming transitions $|\mathcal{E}_{r,\tau}\triangle\mathcal{E}_{r,\tau-1}|$"
-                )
-                legend_handles.append(
-                    Line2D([], [], color=drift_col, lw=1.3, marker="o", markersize=2.8, label=drift_lbl)
-                )
-                legend_handles.append(
-                    Patch(
-                        facecolor=bar_bg_col,
-                        alpha=0.30,
-                        edgecolor="none",
-                        label=r"Relative edge volume $|\mathcal{E}_{r,\tau}|$",
-                    )
-                )
-            else:
-                legend_handles.append(
-                    Patch(
-                        facecolor=bar_bg_col,
-                        alpha=0.55,
-                        edgecolor="none",
-                        label=r"Active edges $|\mathcal{E}_{r,\tau}|$",
-                    )
-                )
-
-            title_suffix = "Lag Kernel Decomposition & Semantic Drift" if overlay_mode == "semantic_drift" else "Lag Kernel Decomposition"
-            fig.suptitle(
-                f"Global Relation Dynamics — {title_suffix} ({scope_tag})",
-                y=1.0 - 0.14 / fig_h,
-                fontsize=9.5 if ncols >= 2 else 8.6,
-                fontweight="bold",
-                color=fg,
-            )
-            fig.legend(
-                handles=legend_handles,
-                loc="upper center",
-                bbox_to_anchor=(0.5, 1.0 - 0.37 / fig_h),
-                ncol=2 if ncols == 1 else min(len(legend_handles), 4),
-                frameon=False,
-                fontsize=7.3,
-                columnspacing=1.1,
-                handletextpad=0.45,
-            )
-
-            outer = GridSpec(
-                nrows,
-                ncols,
-                figure=fig,
-                top=1.0 - header_h / fig_h,
-                bottom=0.08 / max(nrows, 1) + 0.04,
-                left=0.08 if ncols >= 2 else 0.14,
-                right=0.985,
-                wspace=0.19,
-                hspace=0.34,
-            )
-
-            panel_letters = "abcdefghijklmnopqrstuvwxyz"
-            for i, r in enumerate(selected_idx.tolist()):
-                row_i, col_i = divmod(i, ncols)
-                inner = GridSpecFromSubplotSpec(
-                    2,
-                    1,
-                    subplot_spec=outer[row_i, col_i],
-                    height_ratios=[2.35, 0.85],
-                    hspace=0.10,
-                )
-                ax_top = fig.add_subplot(inner[0])
-                ax_bot = fig.add_subplot(inner[1], sharex=ax_top)
-                ax_top.set_facecolor(panel_bg)
-                ax_bot.set_facecolor(panel_bg)
-
-                y_tot = final_time_weights[r]
-                y_exp = joint_norm[r]
-                probs = alloc_probs[r]
-                dom_e = int(np.argmax(probs))
-                counts_r = history_counts[:, r]
-
-                # 1. Additive Stacked Expert Ribbon + Crisp Mixture Envelope
-                cum_base = np.zeros(horizon, dtype=np.float64)
-                for e in range(num_experts):
-                    col_e = exp_colors[e % len(exp_colors)]
-                    y_next = cum_base + y_exp[:, e]
-                    if float(y_exp[:, e].max()) > 1e-4:
-                        ax_top.fill_between(
-                            x,
-                            cum_base,
-                            y_next,
-                            color=col_e,
-                            alpha=0.58 if is_dark else 0.65,
-                            linewidth=0.0,
-                            zorder=2 + e,
-                        )
-                        ax_top.plot(x, y_next, color=col_e, lw=0.65, alpha=0.85, zorder=2 + e)
-                    cum_base = y_next
-
-                ax_top.plot(
-                    x,
-                    y_tot,
-                    color=env_col,
-                    lw=1.55,
-                    marker="o",
-                    markersize=3.1,
-                    markerfacecolor=fig_bg,
-                    markeredgecolor=env_col,
-                    markeredgewidth=1.1,
-                    zorder=8,
-                )
-
-                has_inset = bool(
-                    tail_inset and horizon >= 4 and float(y_tot[0]) >= 0.55 and float(y_tot[1:].max()) > 1e-3
-                )
-                csum_lag = np.cumsum(y_tot)
-                idx_80 = int(min(np.searchsorted(csum_lag, mass_threshold), horizon - 1))
-                lag_80 = float(x[idx_80])
-                y_top_lim = max(float(y_tot.max()) * 1.16, 0.05)
-                ax_top.axvline(lag_80, color=muted_fg, ls="--", lw=0.75, alpha=0.65, zorder=7)
-                lbl_y = (0.28 * y_top_lim) if (has_inset and lag_80 >= 4.0) else (0.88 * y_top_lim)
-                pct_int = int(round(mass_threshold * 100))
-                ax_top.text(
-                    lag_80 + 0.25 if lag_80 < float(x[-1]) - 3.5 else lag_80 - 0.25,
-                    lbl_y,
-                    rf"${pct_int}\%$ ($\Delta\leq{int(round(lag_80))}$)",
-                    fontsize=6.5,
-                    color=muted_fg,
-                    ha="left" if lag_80 < float(x[-1]) - 3.5 else "right",
-                    va="top",
-                    zorder=9,
-                )
-
-                if has_inset:
-                    ax_ins = ax_top.inset_axes([0.44, 0.44, 0.53, 0.50])
-                    ax_ins.set_facecolor(fig_bg)
-                    c_ins = np.zeros(horizon - 1, dtype=np.float64)
-                    x_tail = x[1:]
-                    for e in range(num_experts):
-                        col_e = exp_colors[e % len(exp_colors)]
-                        yn_i = c_ins + y_exp[1:, e]
-                        if float(y_exp[1:, e].max()) > 1e-5:
-                            ax_ins.fill_between(x_tail, c_ins, yn_i, color=col_e, alpha=0.62, lw=0)
-                        c_ins = yn_i
-                    ax_ins.plot(
-                        x_tail,
-                        y_tot[1:],
-                        color=env_col,
-                        lw=0.95,
-                        marker="o",
-                        markersize=2.1,
-                        markerfacecolor=fig_bg,
-                        markeredgecolor=env_col,
-                        markeredgewidth=0.8,
-                    )
-                    ins_top = max(float(y_tot[1:].max()) * 1.28, 0.01)
-                    ax_ins.set_xlim(float(x_tail[0]) - 0.4, float(x_tail[-1]) + 0.4)
-                    ax_ins.set_ylim(0.0, ins_top)
-                    ax_ins.set_xticks([2, 8, 16] if horizon == 16 else [int(x_tail[0]), int(x_tail[-1])])
-                    ax_ins.yaxis.set_major_locator(MaxNLocator(nbins=2))
-                    ax_ins.tick_params(labelsize=5.8, length=2, colors=muted_fg)
-                    ax_ins.set_title(r"Tail zoom ($\Delta \geq 2$)", fontsize=6.0, color=muted_fg, pad=2.0)
-                    for sp in ax_ins.spines.values():
-                        sp.set_color(grid_col)
-                        sp.set_linewidth(0.65)
-
-                p_let = panel_letters[i] if i < len(panel_letters) else str(i + 1)
-                dom_short = exp_short[dom_e] if dom_e < len(exp_short) else f"E{dom_e}"
-                dom_tag = f"[{dom_short}]"
-                if show_relation_name:
-                    rel_lbl = self._clean_relation_name(names[r], width=28).replace("\n", " ")
-                    header_txt = rf"$\mathbf{{({p_let})}}$ {dom_tag} {rel_lbl}  ($\pi_{{{dom_short}}}={probs[dom_e]:.2f}$)"
-                else:
-                    header_txt = rf"$\mathbf{{({p_let})}}$ {dom_tag}  ($\pi_{{{dom_short}}}={probs[dom_e]:.2f}$)"
-                ax_top.set_title(
-                    header_txt,
-                    loc="left",
-                    fontsize=8.2,
-                    color=fg,
-                    pad=6.5,
-                )
-
-                ax_pill = ax_top.inset_axes([0.64, 1.045, 0.36, 0.058], transform=ax_top.transAxes)
-                left_p = 0.0
-                for e in range(num_experts):
-                    w_e = float(probs[e])
-                    if w_e > 0:
-                        ax_pill.barh(
-                            [0],
-                            [w_e],
-                            left=left_p,
-                            height=1.0,
-                            color=exp_colors[e % len(exp_colors)],
-                            alpha=0.88,
-                            edgecolor=fig_bg,
-                            lw=0.4,
-                        )
-                        left_p = left_p + w_e
-                ax_pill.set_xlim(0.0, 1.0)
-                ax_pill.set_ylim(-0.5, 0.5)
-                ax_pill.set_axis_off()
-
-                ax_top.set_ylim(0.0, y_top_lim)
-                if col_i == 0:
-                    ax_top.set_ylabel(r"Kernel $K_r(\Delta \mid t)$", fontsize=7.8, color=fg)
-                ax_top.spines["top"].set_visible(False)
-                ax_top.spines["right"].set_visible(False)
-                ax_top.tick_params(which="both", top=False, right=False, labelbottom=False, labelsize=7.2, colors=fg)
-                ax_top.grid(True, color=grid_col, lw=0.45, alpha=0.55)
-
-                # 2. Shared Global-Scale Semantic Drift Strip + Normalized Active-Edge Volume Backdrop
-                c_max = float(counts_r.max()) if counts_r.size else 0.0
-                if drift_series is not None:
-                    if c_max > 0:
-                        # Scale backdrop bars to 62% of y-limit so top-right `max |E|` badge never touches flat bars
-                        scaled_bars = (counts_r / c_max) * (0.58 * global_drift_top)
-                        ax_bot.bar(
-                            x,
-                            scaled_bars,
-                            width=bar_w,
-                            color=bar_bg_col,
-                            alpha=0.25,
-                            edgecolor="none",
-                            zorder=1,
-                        )
-                        c_lbl = f"{int(round(c_max)):,}" if c_max >= 10.0 else f"{c_max:.1f}"
-                        ax_bot.text(
-                            0.985,
-                            0.93,
-                            rf"max $|\mathcal{{E}}|={c_lbl}$",
-                            transform=ax_bot.transAxes,
-                            fontsize=5.9,
-                            color=muted_fg,
-                            ha="right",
-                            va="top",
-                            bbox=dict(boxstyle="round,pad=0.12", facecolor=panel_bg, edgecolor="none", alpha=0.82),
-                            zorder=6,
-                        )
-                    dr_r = drift_series[:, r]
-                    vm = np.isfinite(dr_r)
-                    if np.any(vm):
-                        ax_bot.vlines(x[vm], 0.0, dr_r[vm], color=drift_col, lw=0.9, alpha=0.65, zorder=3)
-                        ax_bot.plot(x[vm], dr_r[vm], color=drift_col, lw=1.15, marker="o", markersize=2.5, zorder=4)
-                    ax_bot.set_ylim(0.0, global_drift_top)
-                    ax_bot.yaxis.set_major_locator(MaxNLocator(nbins=2))
-                    if col_i == 0:
-                        bot_ylabel = "Drift (deg)" if overlay_mode == "semantic_drift" else "Transitions"
-                        ax_bot.set_ylabel(bot_ylabel, fontsize=7.4, color=fg)
-                else:
-                    ax_bot.bar(x, counts_r, width=bar_w, color=bar_bg_col, alpha=0.55, edgecolor="none", zorder=2)
-                    ax_bot.set_ylim(0.0, max(c_max * 1.18, 1.0))
-                    ax_bot.yaxis.set_major_locator(MaxNLocator(nbins=2))
-                    if col_i == 0:
-                        ax_bot.set_ylabel("Active edges", fontsize=7.4, color=fg)
-
-                if row_i == nrows - 1:
-                    ax_bot.set_xlabel(
-                        r"Relative lag $\Delta = (t - t_\tau)/\Delta t$ ($1 =$ most recent)",
-                        fontsize=7.6,
-                        color=muted_fg,
-                    )
-                ax_bot.set_xticks(xticks)
-                ax_bot.set_xlim(float(x[0]) - x_pad, float(x[-1]) + x_pad)
-                ax_bot.spines["top"].set_visible(False)
-                ax_bot.spines["right"].set_visible(False)
-                ax_bot.tick_params(which="both", top=False, right=False, labelsize=7.1, colors=fg)
-                ax_bot.grid(True, color=grid_col, lw=0.45, alpha=0.55)
-
-            if save_path is not None:
-                out_p = Path(save_path)
-                out_p.parent.mkdir(parents=True, exist_ok=True)
-                fig.savefig(str(out_p), dpi=int(dpi), bbox_inches="tight", pad_inches=0.06, facecolor=fig_bg)
-                if out_p.suffix.lower() != ".pdf":
-                    fig.savefig(str(out_p.with_suffix(".pdf")), bbox_inches="tight", pad_inches=0.06, facecolor=fig_bg)
-            if show:
-                plt.show()
-            else:
-                plt.close(fig)
-
-        return selected_idx
-
-    @torch.no_grad()
-    def collect_router_stats(self, loader: Any, max_batches: Optional[int] = None) -> dict[str, Any]:
-        states = [(m, m.training) for m in self.trainer.model.modules()]
-        router_sum = np.zeros((0, 4), dtype=np.float64)
-        allocation_sum = np.zeros((0, 4), dtype=np.float64)
-        active_count = np.zeros(0, dtype=np.float64)
-        kernel_pw_tv_list: list[float] = []
-        num_batches = 0
-        batches = loader if max_batches is None else islice(loader, max_batches)
-
-        try:
-            self.trainer.model.eval()
-            for batch in batches:
-                (
-                    history_graphs,
-                    target_quads,
-                    _,
-                    history_times,
-                    target_time,
-                    global_history,
-                    global_history_times,
-                ) = self.trainer._prepare_batch(batch)
-                _, _, _, aux = self.trainer.model.encode_history(
-                    history_graphs, history_times, target_time, global_history, global_history_times
-                )
-                router = _to_numpy(aux["router_probs"])
-                allocation = _to_numpy(aux["joint_expert_weights"]).sum(axis=1)
-                active = (
-                    _to_numpy(aux["active_relation_mask"]) > 0
-                    if "active_relation_mask" in aux
-                    else _to_numpy(aux["active_relation_weight"]) > 0
-                )
-                if num_batches == 0:
-                    router_sum = np.zeros_like(router)
-                    allocation_sum = np.zeros_like(allocation)
-                    active_count = np.zeros(router.shape[0], dtype=np.float64)
-
-                router_sum = router_sum + router * active[:, None]
-                allocation_sum = allocation_sum + allocation * active[:, None]
-                active_count = active_count + active
-
-                if "kernel_pairwise_tv_mean" in aux and active.any():
-                    kernel_pw_tv_list.append(float(np.asarray(_to_numpy(aux["kernel_pairwise_tv_mean"])).item()))
-                num_batches = num_batches + 1
-        finally:
-            for module, was_train in states:
-                module.training = was_train
-
-        def _div(vals, cnts):
-            valid = cnts[:, None] > 0
-            return np.where(valid, vals / np.where(valid, cnts[:, None], 1), 0)
-
-        router_mean = _div(router_sum, active_count)
-        alloc_mean = _div(allocation_sum, active_count)
-        num_experts = router_mean.shape[1] if router_mean.ndim == 2 and router_mean.shape[1] > 0 else 4
-        entropy = -(alloc_mean * np.log(np.clip(alloc_mean, 1e-12, None))).sum(axis=1) / np.log(num_experts)
-
-        return {
-            "router_probs": router_mean,
-            "expert_allocation": alloc_mean,
-            "normalized_entropy": entropy,
-            "active_relation_fraction": active_count / max(num_batches, 1),
-            "num_active_batches": active_count.astype(np.int64),
-            "num_batches": num_batches,
-            "mean_kernel_pairwise_tv": float(np.mean(kernel_pw_tv_list)) if kernel_pw_tv_list else 0.0,
-        }
-
-    @torch.no_grad()
-    def plot_heatmap(
-        self,
-        loader: Any,
-        relations_per_expert: int = 3,
-        active_threshold: float = 0.05,
-        max_batches: Optional[int] = None,
-        metric: str = "allocation",
-        theme: str = "light",
-        use_tex: bool = False,
-        dpi: int = 600,
-        annotate: bool = True,
-        print_diagnostics: bool = True,
-        save_path: Optional[str] = None,
-        show: bool = True,
-    ) -> dict[str, Any]:
-        if theme not in {"light", "dark"}:
-            raise ValueError(f"Unsupported theme={theme!r}; expected 'light' or 'dark'.")
-        is_dark = theme == "dark"
-        fig_bg = "#0E1117" if is_dark else "#FFFFFF"
-        fg = "#E6EDF3" if is_dark else "#111111"
-        sep_col = "#8B949E" if is_dark else "#333333"
-        cmap_use = (
-            mpl.colors.LinearSegmentedColormap.from_list(
-                "ratk_dark",
-                ["#161B22", "#1F3A5F", "#2563EB", "#38BDF8", "#F59E0B"],
-            )
-            if is_dark
-            else self.RED_CMAP
-        )
-
-        stats = self.collect_router_stats(loader, max_batches=max_batches)
-        source_key, color_label = {
-            "allocation": ("expert_allocation", "Mean expert allocation"),
-            "router": ("router_probs", "Mean router probability"),
-        }[metric]
-        values = stats[source_key]
-        frequency = stats["active_relation_fraction"]
-        num_experts = values.shape[1]
-        expert_names = self.EXPERT_DISPLAY_NAMES[:num_experts]
-        names = self._relation_names(values.shape[0])
-
-        dominant = values.argmax(axis=1)
-        eligible = np.flatnonzero((frequency > active_threshold) & (values.sum(axis=1) > 0))
-        selected_by_expert: dict[int, list[int]] = {}
-        for e in range(num_experts):
-            cands = [int(r) for r in eligible if dominant[r] == e]
-            cands.sort(key=lambda r: (values[r, e], frequency[r]), reverse=True)
-            selected_by_expert[e] = cands[:relations_per_expert]
-
-        selected_idx = np.asarray(
-            [r for e in range(num_experts) for r in selected_by_expert[e]], dtype=np.int64
-        )
-        selected_group = [e for e in range(num_experts) for _ in selected_by_expert[e]]
-        group_sizes = [len(selected_by_expert[e]) for e in range(num_experts) if selected_by_expert[e]]
-        boundaries = np.cumsum(group_sizes)[:-1]
-        matrix = values[selected_idx] if selected_idx.size else np.zeros((0, num_experts))
-        labels = [
-            f"[{self.EXPERT_SHORT[g]}]  {self._clean_relation_name(names[r])}"
-            for r, g in zip(selected_idx, selected_group)
-        ]
-
-        with scienceplots_style_context(theme=theme, use_tex=use_tex):
-            fig, ax = plt.subplots(
-                figsize=(6.8, max(2.6, 0.46 * max(selected_idx.size, 1))),
-                facecolor=fig_bg,
-            )
-            ax.set_facecolor(fig_bg)
-            if selected_idx.size:
-                image = ax.imshow(
-                    matrix, cmap=cmap_use, vmin=0, vmax=1, aspect="auto", interpolation="nearest"
-                )
-                ax.set_xticks(np.arange(num_experts), labels=expert_names)
-                ax.set_yticks(np.arange(selected_idx.size), labels=labels)
-                ax.tick_params(axis="both", which="both", length=0, pad=6, labelsize=7.5)
-                if annotate:
-                    for row in range(matrix.shape[0]):
-                        for col in range(num_experts):
-                            val = matrix[row, col]
-                            txt_col = (
-                                ("#0E1117" if val >= 0.72 else "#E6EDF3")
-                                if is_dark
-                                else ("white" if val >= 0.55 else "#1A1A1A")
-                            )
-                            ax.text(
-                                col,
-                                row,
-                                f"{val:.2f}",
-                                ha="center",
-                                va="center",
-                                fontsize=7.8,
-                                color=txt_col,
-                            )
-                for b in boundaries:
-                    ax.axhline(b - 0.5, color=sep_col, linewidth=1.0, alpha=0.75)
-                cbar = fig.colorbar(image, ax=ax, shrink=0.88, pad=0.025)
-                cbar.set_label(color_label, fontsize=7.8, color=fg)
-                cbar.ax.tick_params(labelsize=6.8, colors=fg)
-                ax.set_xlabel("Structurally constrained temporal process", fontsize=8.0)
-                ax.set_ylabel("Relation", fontsize=8.0)
-                for sp in ax.spines.values():
-                    sp.set_visible(False)
-            else:
-                ax.text(0.5, 0.5, "No eligible active relations", ha="center", va="center", color=fg)
-                ax.set_axis_off()
-
-            title = (
-                "Global Relation Dynamics — Posterior process allocation"
-                if metric == "allocation"
-                else "Global Relation Dynamics — Router prior preferences"
-            )
-            ax.set_title(title, weight="bold", fontsize=8.8, color=fg, pad=10)
-            fig.tight_layout()
-            if save_path is not None:
-                out_p = Path(save_path)
-                out_p.parent.mkdir(parents=True, exist_ok=True)
-                fig.savefig(str(out_p), dpi=int(dpi), bbox_inches="tight", facecolor=fig_bg)
-                if out_p.suffix.lower() != ".pdf":
-                    fig.savefig(str(out_p.with_suffix(".pdf")), bbox_inches="tight", facecolor=fig_bg)
-            if show:
-                plt.show()
-            else:
-                plt.close(fig)
-
-        if print_diagnostics and eligible.size:
-            hard_load = np.bincount(dominant[eligible], minlength=num_experts) / eligible.size
-            soft_load = values[eligible].mean(axis=0)
-            print(
-                f"Batches={stats['num_batches']} | active_rels={eligible.size}/{values.shape[0]} | "
-                f"mean_norm_entropy={stats['normalized_entropy'][eligible].mean():.4f}"
-            )
-            print(
-                "Dominant-expert share: "
-                + "  ".join(f"{name}={hard_load[e]:.3f}" for e, name in enumerate(expert_names))
-            )
-            print(
-                "Mean expert mass     : "
-                + "  ".join(f"{name}={soft_load[e]:.3f}" for e, name in enumerate(expert_names))
-            )
-
-        return {**stats, "selected_idx": selected_idx, "selected_by_expert": selected_by_expert, "figure": fig}
+    def plot_heatmap(self, loader, max_batches=None, metric="displacement", theme="light",
+                     dpi=240, save_path=None, show=True):
+        if metric != "displacement":
+            raise ValueError("RATK exposes tangent displacements, not router probabilities")
+        stats = self.collect_dynamics(loader, max_batches)
+        eligible = np.flatnonzero(stats["active_windows"])
+        ids = eligible[:16]
+        if not len(ids):
+            print("No active relation-windows")
+            return dict(stats, selected_idx=ids, figure=None)
+        dark = theme == "dark"
+        with plt.style.context("dark_background" if dark else "default"):
+            fig, ax = plt.subplots(figsize=(7.2, 2.1 + .35*len(ids)), layout="constrained")
+            values = stats["mean_norm"][ids]
+            img = ax.imshow(values, cmap="Greys_r" if dark else "Greys", aspect="auto", vmin=0)
+            ax.set_xticks(range(len(stats["components"])), stats["components"])
+            ax.set_yticks(range(len(ids)), [f"r {r}  (n={stats['active_windows'][r]})" for r in ids])
+            for (i, j), value in np.ndenumerate(values):
+                ax.text(j, i, f"{value:.3g}", ha="center", va="center",
+                        color="white" if img.cmap(img.norm(value))[0] < .5 else "black")
+            ax.set_title(f"Mean tangent displacement norm   /   {stats['label']}\n"
+                         f"{len(ids)} of {len(eligible)} active relations by ascending ID   ·   n = active windows",
+                         fontsize=11, pad=12)
+            fig.colorbar(img, ax=ax, shrink=.85)
+            self._finish(fig, save_path, dpi, show)
+        return dict(stats, selected_idx=ids, figure=fig)
 
 
 # =============================================================================
@@ -3609,23 +2864,22 @@ class CorpusContributionAnalyzer:
 
         ratk_stats = None
         ratk_selected_rels = None
-        if getattr(self.trainer.model, "ratk", None) is not None:
+        if getattr(self.trainer.model, "ratk", None) is not None and self.trainer.model.use_dynamic_rel_state:
             dyn_viz = RelationDynamicsVisualizer(trainer=self.trainer, dataset=self.dataset)
             ratk_stats = dyn_viz.plot_heatmap(
                 loader=data_loader,
-                relations_per_expert=3,
-                metric="allocation",
+                metric="displacement",
                 theme=theme,
                 dpi=dpi,
                 max_batches=max_batches,
-                save_path=str(out_root / "fig3_ratk_expert_allocation.png"),
+                save_path=str(out_root / "fig3_ratk_component_norms.png"),
                 show=show,
             )
             ratk_selected_rels = dyn_viz.plot_profiles(
                 loader=data_loader,
                 n_relations=4,
                 ncols=2,
-                selection="archetypes",
+                selection="id",
                 theme=theme,
                 dpi=dpi,
                 max_batches=max_batches,

@@ -23,12 +23,13 @@ from trainer import Trainer
 from profiling.notebook import notebook_model
 
 
-def p3_reference(comp, rel, dyn, subject):
+def p3_reference(comp, rel, subject):
     """Independent row-wise exponential map for nonzero P3 velocities."""
     layer = comp.history_proj
     wr, _, wh, wz, we, wa, _ = layer.weight.split(comp.dim, dim=1)
     result = []
-    for r, p, h in zip(rel, dyn, subject, strict=True):
+    for r, h in zip(rel, subject, strict=True):
+        p = r
         z = (we @ h) * torch.tanh(wa @ r)
         role = (wh @ h) * torch.tanh(wr @ r)
         u = torch.nn.functional.gelu(wz @ (role + z) + layer.bias)
@@ -99,11 +100,15 @@ class FunctionalModelTests(unittest.TestCase):
                     layer = self.ns['StateTransitionGate'](
                         8, spherical_manifold=sphere, euclidean_l2_norm=l2
                     ).double().eval()
-                    change = y - (x * y).mean(-1, keepdim=True) * x if sphere else y - x
-                    wx, wy, wv = layer.update_proj.weight.chunk(3, dim=1)
-                    u = x @ wx.T + y @ wy.T + change @ wv.T + layer.update_proj.bias
-                    gx, gu = layer.update_gate.weight.chunk(2, dim=1)
-                    step = u * torch.sigmoid(x @ gx.T + u @ gu.T + layer.update_gate.bias)
+                    if sphere:
+                        cosine = (x * y).mean(-1, keepdim=True)
+                        angle = cosine.clamp(-1., 1.).acos()
+                        delta = (y - cosine * x) * (angle / angle.sin())
+                    else:
+                        delta = y - x
+                    self.assertEqual(set(dict(layer.named_parameters())),
+                                     {'update_gate.weight', 'update_gate.bias'})
+                    step = delta * layer.update_gate(torch.cat((x, delta), dim=-1)).sigmoid()
                     if sphere:
                         step = step - (step * x).mean(-1, keepdim=True) * x
                     expected = project(x + step) if sphere or l2 else x + step
@@ -111,8 +116,22 @@ class FunctionalModelTests(unittest.TestCase):
                     torch.testing.assert_close(actual, expected)
                     if sphere:
                         self.assertTrue(((actual * x).sum(-1) > 0).all())
-                        with patch.object(layer.update_gate, 'forward', return_value=torch.full_like(x, -torch.inf)):
+                        self.assertTrue((torch.linalg.vector_norm(actual - x, dim=-1)
+                                         <= torch.linalg.vector_norm(y - x, dim=-1)).all())
+                        torch.testing.assert_close(layer(x, -x), x, rtol=0, atol=0)
+                        torch.testing.assert_close(layer.train()(x, x), x, rtol=0, atol=0)
+                        with torch.no_grad():
+                            layer.update_gate.bias.fill_(-torch.inf)
                             torch.testing.assert_close(layer(x, y), x, rtol=0, atol=0)
+
+    def test_transition_log_gradient_and_coincidence(self):
+        layer = self.ns['StateTransitionGate'](4).double()
+        project = self.ns['spherical_project']
+        x, y = (t.requires_grad_() for t in torch.eye(4, dtype=torch.double)[:2].split(1))
+        self.assertTrue(torch.autograd.gradcheck(lambda a, b: layer(project(a), project(b)), (x, y)))
+        z = project(x)
+        grads = torch.autograd.grad(layer(z, z).sum(), (x, *layer.parameters()))
+        self.assertTrue(all(g.isfinite().all() for g in grads))
 
     def test_rgcn_registered_weights_and_reset(self):
         with torch.random.fork_rng():
@@ -637,7 +656,9 @@ class SnapshotReuseTests(unittest.TestCase):
             model = ns['Model'].from_config(ns['model_config'], self.cfg, ds.num_nodes, ds.num_rels)
         roles = model.evolution.roles
         bias_free = {roles.sender_role, roles.receiver_role, roles.receiver_inverse,
-                     roles.motion, roles.signal, roles.output}
+                     roles.motion, roles.signal, roles.output, *model.ratk.temporal_proj,
+                     model.ratk.phase_cos, model.ratk.phase_sin, model.ratk.content_gate,
+                     model.ratk.base_lag, model.ratk.dynamic_lag}
         for name, layer in model.named_modules():
             if layer in bias_free:
                 self.assertIsNone(layer.bias, name)
@@ -670,8 +691,8 @@ class SnapshotReuseTests(unittest.TestCase):
                 try:
                     with (torch.set_grad_enabled(training),
                           patch.object(model.ratk, 'forward', wraps=model.ratk.forward) as global_encoder,
-                          patch.object(model.ratk, '_entity_domain_range_batch',
-                                       wraps=model.ratk._entity_domain_range_batch) as prototypes,
+                          patch.object(model.ratk, '_events',
+                                       wraps=model.ratk._events) as encoded_events,
                           patch.object(model.inductive_composer, 'forward',
                                        wraps=model.inductive_composer.forward) as composer,
                           patch.object(model.evolution, 'forward', wraps=model.evolution.forward) as local_encoder):
@@ -682,7 +703,7 @@ class SnapshotReuseTests(unittest.TestCase):
                 shared = outputs[0]
                 local_table = composer.call_args.kwargs['ent_norm']
                 self.assertIs(global_encoder.call_args.kwargs['entity_state'], local_table)
-                self.assertIs(prototypes.call_args.args[0], local_table)
+                self.assertIs(encoded_events.call_args.args[0], local_table)
                 self.assertIs(global_encoder.call_args.args[0], local_encoder.call_args.args[2])
                 self.assertIs(local_encoder.call_args.args[1], shared)
                 torch.testing.assert_close(weight, original, rtol=0, atol=0)
@@ -692,6 +713,62 @@ class SnapshotReuseTests(unittest.TestCase):
                     torch.testing.assert_close(grad, (shared != 0).to(weight) / (1 - cfg['dropout']))
                 else:
                     self.assertIs(shared, weight)
+
+    @torch.no_grad()
+    def test_ratk_factorial_routes_state_delta_and_kernel(self):
+        from ablation import build_ablation_suite
+        ns = notebook_model()
+        ds = TKGDataset(**dict(self.cfg, mode="valid"))
+        _, _, q, _, _, t, graphs, times = ds[0]
+        with torch.random.fork_rng():
+            torch.manual_seed(27)
+            def make(overrides):
+                cfg = dict(ns["model_config"], **overrides)
+                return ns["Model"].from_config(cfg, self.cfg, ds.num_nodes, ds.num_rels).eval()
+            reference = make({})
+            _, state, _, trace = reference.encode_history(graphs, times, t, graphs, times)
+            base = ns["spherical_project"](reference.relation_embedding())
+            uniform = torch.full_like(trace["evidence_log_kernel"], -math.log(len(times)))
+            self.assertFalse(torch.allclose(base, state))
+            self.assertFalse(torch.allclose(trace["evidence_log_kernel"], uniform))
+            for spec in build_ablation_suite("dynamics"):
+                model = make(spec.model_overrides)
+                model.load_state_dict(reference.state_dict(), strict=model.ratk is not None)
+                comp = model.inductive_composer
+                with patch.object(comp, "forward", wraps=comp.forward) as compose:
+                    model(graphs, q, times, t, global_history=graphs, global_history_times=times)
+                inputs = compose.call_args.kwargs
+                dynamic = model.ratk is not None and model.use_dynamic_rel_state
+                adapted = model.ratk is not None and model.use_adaptive_lag_kernel
+                torch.testing.assert_close(inputs["rel_norm"], state if dynamic else base)
+                torch.testing.assert_close(inputs["relation_delta"],
+                                           trace["relation_delta"] if dynamic else torch.zeros_like(base))
+                torch.testing.assert_close(inputs["log_kernel"],
+                                           trace["evidence_log_kernel"] if adapted else uniform)
+
+    def test_ratk_audit_restores_modes_and_reports_empty_windows(self):
+        from analysis import RelationDynamicsVisualizer
+        ns = notebook_model()
+        ds = TKGDataset(**dict(self.cfg, mode="test"))
+        model = ns["Model"].from_config(ns["model_config"], self.cfg, ds.num_nodes, ds.num_rels)
+        logger = SimpleNamespace(get_log_dir=lambda: self.root, log=lambda *args: None)
+        trainer = Trainer(model, logger, ns["model_config"], dict(ns["train_config"], device="cpu"), self.cfg)
+        model.train()
+        model.ratk.eval()
+        viz = RelationDynamicsVisualizer(trainer, ds)
+        with redirect_stdout(io.StringIO()):
+            empty = viz.collect_dynamics(ds.get_loader(), max_batches=0)
+            full = viz.collect_dynamics(ds.get_loader())
+        self.assertTrue(model.training and not model.ratk.training)
+        self.assertFalse(empty["coverage"]["full"])
+        self.assertTrue(torch.as_tensor(empty["mean_norm"]).isnan().all())
+        self.assertTrue(full["coverage"]["full"])
+        self.assertEqual(full["mean_norm"].shape, (ds.raw_num_rels, 4))
+        self.assertEqual(full["components"], ("Short", "Long", "Burst", "Periodic"))
+        with patch.object(model.ratk, "forward", side_effect=RuntimeError("trace failure")):
+            with self.assertRaisesRegex(RuntimeError, "trace failure"):
+                viz.collect_dynamics(ds.get_loader())
+        self.assertTrue(model.training and not model.ratk.training)
 
     def test_ratk_backpropagates_through_local_and_historical_roles(self):
         ns = notebook_model()
@@ -1477,7 +1554,7 @@ class RangeTests(unittest.TestCase):
             ent = torch.ones(4, 8)
             lag_step = torch.zeros(3, dtype=torch.long)
             args = (torch.tensor([[0, 0]]), role, local, torch.tensor([100., 0.5, 0.]),
-                    lag_step, ent, ent[:2], ent[:2], ent[:1], comp.history_proj.role_query(ent[:1], ent[:1]))
+                    lag_step, ent, ent[:2], ent[:1], comp.history_proj.role_query(ent[:1], ent[:1]))
             src = torch.tensor([2, 2, 1])
             scores = comp._range_scores(*args, src=src)
             # Identical entities, lags, and subject prototypes yield identical neural logits regardless of mass ratio 100 vs 0.5.
@@ -1504,7 +1581,7 @@ class RangeTests(unittest.TestCase):
             with patch.object(ns['history_ops'], 'RangeScores', wraps=RangeScores) as pack:
                 scores = comp._range_scores(
                     torch.tensor([[0, 0], [3, 1]]), role, dict(row_s=empty, dst_s=empty),
-                    weights, torch.tensor([1, 1, 0, 0, 0]), ent, rel, rel, ent[[0, 3]],
+                    weights, torch.tensor([1, 1, 0, 0, 0]), ent, rel, ent[[0, 3]],
                     comp.history_proj.role_query(ent[[0, 3]], rel),
                     src=src)
             packed_q, packed_k = pack.call_args.args[3:5]
@@ -1526,7 +1603,7 @@ class RangeTests(unittest.TestCase):
                 tangent = z - (z * base).mean(1, keepdim=True) * base
                 key = (base + tangent) / (1 + tangent.square().mean(1, keepdim=True)).sqrt()
                 radius = math.sqrt(comp.dim)
-                direction = p3_reference(comp, rel, rel, ent[[0, 3]])
+                direction = p3_reference(comp, rel, ent[[0, 3]])
                 self.assertEqual(comp.range_query.weight.shape, (comp.dim, comp.dim))
                 query = direction @ comp.range_query.weight.T + comp.range_query.bias
                 torch.testing.assert_close(packed_q, query)
@@ -1714,18 +1791,26 @@ class RangeTests(unittest.TestCase):
             self.assertIs(score.call_args.kwargs['role_context'], compose.call_args.kwargs['role_context'])
 
     @torch.no_grad()
-    def test_binary_incidence_ignores_role_multiplicity(self):
+    def test_directed_event_multiplicity_and_inverse_edges(self):
         ns = notebook_model()
         with torch.random.fork_rng():
-            dyn = ns['GlobalRelationDynamics'](raw_num_rels=3, dim=8).eval()
-            # Relation 0 shares one head each with 1 and 2, even if head 0
-            # has multiple tails and a duplicate edge under relation 1.
-            snap = SimpleNamespace(edge_index=torch.tensor([[0, 1, 0, 0, 0, 1], [2, 3, 4, 5, 5, 6]]),
-                                   edge_attr=torch.tensor([0, 0, 1, 1, 1, 2]))
-            counts, adjacency, _, _, distinct = dyn._snapshot_graph(snap, torch.device('cpu'), torch.float32)
-            torch.testing.assert_close(adjacency[0, 0], torch.tensor([0., 0.5, 0.5]))
-            self.assertEqual(counts.tolist(), [2, 3, 1])
-            self.assertEqual(distinct.tolist(), [2, 2, 1])
+            torch.manual_seed(23)
+            ratk = ns['GlobalRelationDynamics'](raw_num_rels=2, dim=8).double()
+            ent, rel = ns['spherical_project'](torch.randn(2, 4, 8, dtype=torch.double))
+            def graph(ids, src, dst):
+                return SimpleNamespace(edge_index=torch.tensor([src, dst]), edge_attr=torch.tensor(ids))
+            one = graph([0], [0], [1])
+            both = graph([0, 2], [0, 1], [1, 0])
+            twice = graph([0, 0], [0, 0], [1, 1])
+            u, active = ratk._events(ent, rel, [one, both, twice])
+            self.assertEqual(active[:, 0].tolist(), [True, False, True, False])
+            torch.testing.assert_close(u[:, 0], u[:, 1])
+            torch.testing.assert_close(u[:, 2].expm1(), 2*u[:, 0].expm1())
+            for r, a, b in [(0, 0, 1), (2, 1, 0)]:
+                x, _ = ns['relation_log_map'](rel[r], ent[a])
+                y, _ = ns['relation_log_map'](rel[r], ent[b])
+                event = torch.nn.functional.softplus(ratk.subject_proj(x) * ratk.object_proj(y))
+                torch.testing.assert_close(u[r, 0], event.log1p())
 
     @torch.no_grad()
     def test_equal_same_potentials_ignore_kernel_mass_in_logits(self):
@@ -1929,10 +2014,10 @@ class RangeTests(unittest.TestCase):
             pole = (ent[1] + 3 * ent[2]) / math.sqrt(10)
             torch.testing.assert_close(geo['pole'][0], pole)
             lag_tbl = comp.lag_emb.weight
-            rel, dyn, sub = ent[:4], ent[2:6], ent[4:8]
+            rel, sub = ent[:4], ent[4:8]
             shared = comp.history_proj.role_query(sub, rel)
-            out = comp._range_transition(rel, dyn, sub, geo, shared)
-            p3 = p3_reference(comp, rel, dyn, sub)
+            out = comp._range_transition(rel, sub, geo, shared)
+            p3 = p3_reference(comp, rel, sub)
             torch.testing.assert_close(out[[1, 3]], p3[[1, 3]])
             torch.testing.assert_close(out.square().sum(1), ent.new_full((4,), 8))
             linear = comp.history_proj
@@ -1949,10 +2034,10 @@ class RangeTests(unittest.TestCase):
             torch.testing.assert_close(out[0], pole * angle.cos() + v * angle.sin() / angle)
             grad, = torch.autograd.grad(out[0, 0], kernel)
             self.assertTrue(grad.isfinite().all() and grad.norm() > 0)
-            torch.testing.assert_close(comp._range_transition(rel, dyn, sub, None, shared), p3)
+            torch.testing.assert_close(comp._range_transition(rel, sub, None, shared), p3)
             comp.spherical_manifold = False
-            self.assertIs(comp._range_transition(rel, dyn, sub, geo, shared), dyn)
-            self.assertIs(comp._range_transition(rel, dyn, sub, None, shared), dyn)
+            self.assertIs(comp._range_transition(rel, sub, geo, shared), rel)
+            self.assertIs(comp._range_transition(rel, sub, None, shared), rel)
 
     def test_p3_without_same_uses_subject_relation_and_shared_weights(self):
         ns = notebook_model()
@@ -1961,16 +2046,15 @@ class RangeTests(unittest.TestCase):
             comp = ns['InductiveRepresentationComposer'](2, 8).double().eval()
             ent = torch.eye(8, dtype=torch.double) * math.sqrt(8)
             rel = torch.nn.Parameter(ent[[0, 0, 0]])
-            dyn = torch.nn.Parameter(ent[[1, 1, 1]])
             subject = torch.nn.Parameter(ent[[2, 3, 2]])
-            out = comp._range_transition(rel, dyn, subject, None, comp.history_proj.role_query(subject, rel))
-            torch.testing.assert_close(out, p3_reference(comp, rel, dyn, subject))
+            out = comp._range_transition(rel, subject, None, comp.history_proj.role_query(subject, rel))
+            torch.testing.assert_close(out, p3_reference(comp, rel, subject))
             torch.testing.assert_close(out[0], out[2])
             self.assertFalse(torch.allclose(out[0], out[1]))
             torch.testing.assert_close(out.square().sum(1), ent.new_full((3,), 8))
             weight = comp.history_proj.weight
-            gw, gs, gr, gd = torch.autograd.grad(out[0, 4], (weight, subject, rel, dyn))
-            for g in (gs, gr, gd):
+            gw, gs, gr = torch.autograd.grad(out[0, 4], (weight, subject, rel))
+            for g in (gs, gr):
                 self.assertTrue(g.isfinite().all() and g[0].norm() > 0)
                 torch.testing.assert_close(g[1:], torch.zeros_like(g[1:]))
             self.assertTrue(gw.isfinite().all())
@@ -1983,12 +2067,12 @@ class RangeTests(unittest.TestCase):
             torch.manual_seed(17)
             comp = ns['InductiveRepresentationComposer'](2, 8).double()
             ent = torch.eye(8, dtype=torch.double) * math.sqrt(8)
-            rel, dyn, sub = ent[[0, 0]], ent[[1, 1]], ent[[2, 2]]
+            rel, sub = ent[[0, 0]], ent[[2, 2]]
             # Independent context leaves isolate the P3 path from P2's own W_e, W_a.
             z = torch.nn.Parameter(ent[[4, 5]])
             geo = dict(valid=torch.tensor([True, False]), pole=ent[[3, 6]], transition_context=z)
             shared = comp.history_proj.role_query(sub, rel)
-            out = comp._range_transition(rel, dyn, sub, geo, shared)
+            out = comp._range_transition(rel, sub, geo, shared)
             weight = comp.history_proj.weight
             p2_w, p2_z = torch.autograd.grad(out[0, 7], (weight, z), retain_graph=True)
             p3_w, p3_z = torch.autograd.grad(out[1, 7], (weight, z))
@@ -1997,7 +2081,7 @@ class RangeTests(unittest.TestCase):
             self.assertEqual(p2_w[:, 4 * comp.dim:].count_nonzero().item(), 0)
             self.assertEqual(p3_z.count_nonzero().item(), 0)
             self.assertGreater(p3_w[:, 4 * comp.dim:6 * comp.dim].norm().item(), 0)
-            torch.testing.assert_close(out[1], comp._range_transition(rel, dyn, sub, None, shared)[1])
+            torch.testing.assert_close(out[1], comp._range_transition(rel, sub, None, shared)[1])
 
     def test_transition_distinguishes_swapped_destinations_with_equal_marginals(self):
         ns = notebook_model()
@@ -2015,8 +2099,8 @@ class RangeTests(unittest.TestCase):
                 torch.testing.assert_close(geo[key][0], geo[key][1])
             z = geo['transition_context']
             self.assertFalse(torch.allclose(z[0], z[1]))
-            rel, dyn, sub = (ent[i].expand(2, -1) for i in (3, 4, 5))
-            direction = comp._range_transition(rel, dyn, sub, geo, comp.history_proj.role_query(sub, rel))
+            rel, sub = (ent[i].expand(2, -1) for i in (3, 5))
+            direction = comp._range_transition(rel, sub, geo, comp.history_proj.role_query(sub, rel))
             self.assertFalse(torch.allclose(direction[0], direction[1]))
 
             # Differentiate the joint context alone to isolate the tied key blocks.
@@ -2050,9 +2134,8 @@ class RangeTests(unittest.TestCase):
             perm = torch.tensor([3, 2, 0, 1])
             shuffled = comp._same_geometry({k: v[perm] for k, v in local.items()}, kernel, ent, 2)
             torch.testing.assert_close(shuffled['transition_context'], geo['transition_context'])
-            dyn = ent[2:4]
-            out = comp._range_transition(ent[:2], dyn, ent[4:6], geo, comp.history_proj.role_query(ent[4:6], ent[:2]))
-            torch.testing.assert_close(out[1], p3_reference(comp, ent[:2], dyn, ent[4:6])[1])
+            out = comp._range_transition(ent[:2], ent[4:6], geo, comp.history_proj.role_query(ent[4:6], ent[:2]))
+            torch.testing.assert_close(out[1], p3_reference(comp, ent[:2], ent[4:6])[1])
             self.assertIsNone(comp._same_geometry({k: v[:0] for k, v in local.items()}, kernel, ent, 2))
 
     def test_transition_zero_velocity_and_range_loss_path(self):
@@ -2068,17 +2151,17 @@ class RangeTests(unittest.TestCase):
             pairs = torch.tensor([[0, 0], [7, 0]])
             transitions = []
             predict = comp._range_transition
-            def capture(r, dyn, subject, geo, role_query):
-                out = predict(r, dyn, subject, geo, role_query)
-                transitions.append((out, geo, r, dyn, subject))
+            def capture(r, subject, geo, role_query):
+                out = predict(r, subject, geo, role_query)
+                transitions.append((out, geo, r, subject))
                 return out
             log_kernel = torch.zeros(2, 2, requires_grad=True).log_softmax(1)
             with patch.object(comp, '_range_transition', new=capture):
                 _, _, _, diag = comp(ent, rel, rel, log_kernel,
                                      hist, pairs)
-            (direction, geo, r, dyn, subject), = transitions
+            (direction, geo, r, subject), = transitions
             torch.testing.assert_close(geo['mean'][0], 0.5 * (ent[1] + ent[2]))
-            torch.testing.assert_close(direction[1], p3_reference(comp, r, dyn, subject)[1])
+            torch.testing.assert_close(direction[1], p3_reference(comp, r, subject)[1])
             p3_loss, p3_count = TKGLossComposer._range_nll(
                 diag['range_scores'], torch.tensor([1]), torch.tensor([3]), torch.tensor([True]))
             self.assertEqual(p3_count, 1)
@@ -2096,7 +2179,7 @@ class RangeTests(unittest.TestCase):
             with torch.no_grad():
                 layer = comp.history_proj
                 layer.load_state_dict({k: torch.zeros_like(v) for k, v in layer.state_dict().items()})
-            zero = predict(rel, rel, ent[:2], {k: v.detach() for k, v in geo.items()},
+            zero = predict(rel, ent[:2], {k: v.detach() for k, v in geo.items()},
                            layer.role_query(ent[:2], rel))
             torch.testing.assert_close(zero[0], geo['pole'][0])
             torch.testing.assert_close(zero[1], rel[1])

@@ -76,7 +76,7 @@ def measure_active_trainable_parameters(trainer: Trainer, sample_batch: Any) -> 
 
     Evaluates a non-mutating forward+backward probe on `sample_batch` (restoring `model.training`
     and clearing gradients in `finally:`) so inactive branches (e.g., `rel_normal_weight` when
-    equatorial projection is disabled, `process_prior` under neural gating, or `rel_decoder` when
+    spherical geometry is disabled, or `rel_decoder` when
     `rel_weight == 0`) are transparently separated from active parameters.
     """
     model = trainer.model
@@ -138,7 +138,7 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
       - `"full"`     : All 34 variants (`Reference` + Groups `A`, `B`, `C`, `D`, `E`)
       - `"core"`     : 31 fixed-window `(L=2, K=16)` architectural, retrieval, and objective variants (`A..D`)
       - `"geometry"` : `Reference` + 4-step Riemannian ladder (`A1`, `A4`, `A2`, `A3`)
-      - `"dynamics"` : `Reference` + `2x2` relation-evolution/kernel factorial, neural gate & innovation counts (`B1`, `B1a`, `B1b`, `B2`, `B3`, `B4`)
+      - `"dynamics"` : `Reference` + `2x2` relation-evolution/kernel factorial (`B1`, `B1a`, `B1b`)
       - `"channels"` : `Reference` + retrieval channels, tilting triad, sojourn/ortho split & detached coupling (`C1..C10`)
       - `"decoder"`  : `Reference` + single-vector pooling, concentration, tail triad & losses (`D0..D4`)
       - `"horizons"` : `Reference` + temporal horizon sensitivity (`E1..E3`)
@@ -148,7 +148,7 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
         display_name="RELATE (Full V8)",
         contribution_group="Reference",
         research_hypothesis=(
-            "Unified spherical Riemannian evolution, neural semantic evidence Dirichlet lag kernels, "
+            "Unified spherical Riemannian evolution, event-conditioned relation displacement and lag kernels, "
             "pair-sojourn regime gating, channel-conditional conjugate tail compression, and zero-hyperparameter "
             "population-consistent predictive + pre-cut Range NLL jointly improve extraction and induction."
         ),
@@ -228,7 +228,7 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
         ),
     ]
 
-    # Group B: 2x2 Factorial on GlobalRelationDynamics + Dirichlet vs. Prior vs. Neural Softmax Gate
+    # Group B: 2x2 Factorial on GlobalRelationDynamics and adaptive lag readout
     group_b = [
         AblationSpec(
             variant_id="B1_no_global_dynamics",
@@ -239,9 +239,9 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
                 "(using 1/H over actual window length H <= K) degrades temporal recency and relation drift modeling."
             ),
             target_regimes=("all", "repeat_in_window", "new_tail"),
-            manipulation_check_metric="kernel_pairwise_tv_mean",
+            manipulation_check_metric="kernel_uniform_tv_mean",
             primary_evidence_metric="post_mrr",
-            expected_mechanistic_signature="kernel_pairwise_tv_mean = 0 and static R_base; hypothesized decrease in MRR.",
+            expected_mechanistic_signature="kernel_uniform_tv_mean = 0 and static R_base; hypothesized decrease in MRR.",
             model_overrides={"use_ratk": False},
         ),
         AblationSpec(
@@ -255,7 +255,7 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
             target_regimes=("all", "new_tail", "unseen_pair"),
             manipulation_check_metric="rel_state_drift_deg_mean",
             primary_evidence_metric="post_mrr",
-            expected_mechanistic_signature="rel_state_drift_deg_mean = 0 deg while kernel_pairwise_tv_mean > 0.",
+            expected_mechanistic_signature="rel_state_drift_deg_mean = 0 deg while kernel_uniform_tv_mean > 0.",
             model_overrides={"use_ratk": True, "use_dynamic_rel_state": False, "use_adaptive_lag_kernel": True},
         ),
         AblationSpec(
@@ -267,52 +267,10 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
                 "in retrieval/footprints with uniform 1/H isolates the contribution of learned multi-process lag kernels."
             ),
             target_regimes=("all", "repeat_in_window", "new_tail"),
-            manipulation_check_metric="kernel_pairwise_tv_mean",
+            manipulation_check_metric="kernel_uniform_tv_mean",
             primary_evidence_metric="post_mrr",
             expected_mechanistic_signature="rel_state_drift_deg_mean > 0 deg while retrieval lag kernel is uniform 1/H.",
             model_overrides={"use_ratk": True, "use_dynamic_rel_state": True, "use_adaptive_lag_kernel": False},
-        ),
-        AblationSpec(
-            variant_id="B2_prior_only_no_dirichlet",
-            display_name="w/o Neural Evidence Dirichlet Update (Semantic Prior pi_{r,0})",
-            contribution_group="C2: Relation Dynamics",
-            research_hypothesis=(
-                "Additive neural semantic evidence accumulation Dirichlet(alpha_{r,0} + sum_{tau in T_r^+} e_{r,tau}) "
-                "adapts process weights pi_r(t) to active window semantics beyond static relation priors pi_{r,0}."
-            ),
-            target_regimes=("all", "repeat_in_window", "new_tail"),
-            manipulation_check_metric="pi_prior_post_l1_mean",
-            primary_evidence_metric="post_mrr",
-            expected_mechanistic_signature="Intervention check: pi_prior_post_l1_mean = 0; tests predictive gain of online semantic evidence.",
-            model_overrides={"use_dirichlet_posterior": False, "process_allocation_mode": "prior"},
-        ),
-        AblationSpec(
-            variant_id="B3_neural_process_gate",
-            display_name="Pooled Softmax Process Gate (w/o Conjugate Dirichlet Evidence)",
-            contribution_group="C2: Relation Dynamics",
-            research_hypothesis=(
-                "Conjugate Dirichlet prior-plus-evidence accumulation (gracefully shrinking toward pi_{r,0} under sparse support) "
-                "outperforms a capacity-matched pooled neural softmax gate over identical 4-family semantic operators."
-            ),
-            target_regimes=("all", "repeat_in_window", "new_tail"),
-            manipulation_check_metric="pi_entropy_mean",
-            primary_evidence_metric="post_mrr",
-            expected_mechanistic_signature="Replaces conjugate Dirichlet evidence update with Softmax(mean_{tau} psi_theta(z_{r,tau})).",
-            model_overrides={"process_allocation_mode": "neural_gate"},
-        ),
-        AblationSpec(
-            variant_id="B4_no_entity_role_semantics",
-            display_name="w/o Entity-Grounded Domain-Range Spherical Semantics (Co-Occurrence Only)",
-            contribution_group="C2: Relation Dynamics",
-            research_hypothesis=(
-                "Grounding per-snapshot relation states in spherical Domain-Range entity prototypes (mu_dom, mu_rng in conv(S_d)) "
-                "captures semantic type concentration and role shifts invisible to entity-blind relational co-occurrence."
-            ),
-            target_regimes=("all", "new_tail", "unseen_pair"),
-            manipulation_check_metric="rel_state_drift_deg_mean",
-            primary_evidence_metric="post_mrr",
-            expected_mechanistic_signature="Zeros Domain-Range entity role prototypes in GlobalRelationDynamics while keeping co-occurrence.",
-            model_overrides={"use_entity_role_semantics": False},
         ),
     ]
 
@@ -1018,8 +976,6 @@ class AblationMechanismCollector:
         post_nll_sum = 0.0
 
         kernel_tv_list: list[float] = []
-        pi_prior_post_l1_list: list[float] = []
-        pi_entropy_list: list[float] = []
         rel_drift_deg_list: list[float] = []
         tilted_beta_list: list[np.ndarray] = []
         tilted_tv_emp_list: list[np.ndarray] = []
@@ -1143,37 +1099,14 @@ class AblationMechanismCollector:
                     cos_r = ((raw_r_base * r_cur).sum(dim=-1) / (n_b0 * n_rc)).clamp(-1.0, 1.0)
                     rel_drift_deg_list.append(float(torch.rad2deg(torch.acos(cos_r)).mean().item()))
 
-                if "kernel_pairwise_tv_mean" in aux:
-                    kernel_tv_list.append(float(aux["kernel_pairwise_tv_mean"].detach().cpu().item()))
-                else:
-                    kernel_tv_list.append(0.0)
-
-                if getattr(model, "ratk", None) is not None and "relation_dynamics_global" in aux:
-                    ratk_mod = model.ratk
-                    raw_r = int(ratk_mod.raw_num_rels)
-                    if "relation_dynamics_prior" in aux:
-                        pi_0 = aux["relation_dynamics_prior"][:raw_r].to(torch.float64)
-                    elif hasattr(ratk_mod, "dynamics_identity"):
-                        ids = torch.arange(raw_r, device=ent_post.device)
-                        alpha_0 = F.softplus(ratk_mod.process_prior(ratk_mod.dynamics_identity(ids))).to(torch.float64) + 1e-2
-                        pi_0 = alpha_0 / alpha_0.sum(dim=-1, keepdim=True)
-                    else:
-                        raw_rb = model.relation_embedding()[:raw_r]
-                        if getattr(model, "spherical_manifold", True) or getattr(model, "euclidean_l2_norm", False):
-                            raw_rb = raw_rb * torch.rsqrt(raw_rb.square().mean(dim=-1, keepdim=True).clamp_min(1e-12))
-                        alpha_0 = F.softplus(ratk_mod.process_prior(raw_rb)).to(torch.float64) + 1e-2
-                        pi_0 = alpha_0 / alpha_0.sum(dim=-1, keepdim=True)
-                    pi_t = aux["relation_dynamics_global"][:raw_r].to(torch.float64)
-                    ent_pi = -(pi_t.clamp_min(1e-15) * pi_t.clamp_min(1e-15).log()).sum(dim=-1)
-                    pi_entropy_list.append(float(ent_pi.mean().item()))
-                    act_mask = aux.get("active_relation_mask")
-                    l1_per_r = (pi_t - pi_0).abs().sum(dim=-1)
-                    if act_mask is not None and bool(act_mask.any().item()):
-                        pi_prior_post_l1_list.append(float(l1_per_r[act_mask].mean().item()))
-                    else:
-                        pi_prior_post_l1_list.append(float(l1_per_r.mean().item()))
-                else:
-                    pi_prior_post_l1_list.append(0.0)
+                # TV from the uniform distribution on the same finite lag support.
+                log_k = aux["evidence_log_kernel"]
+                if log_k.size(1):
+                    valid = torch.isfinite(log_k)
+                    if not bool(valid.any(1).all()) or not torch.isfinite(log_k.exp()).all():
+                        raise ValueError("Invalid RATK lag distribution")
+                    reference = valid.to(log_k.dtype) / valid.sum(1, keepdim=True)
+                    kernel_tv_list.append(float((log_k.exp() - reference).abs().sum(1).mean() / 2))
 
                 fb = aux.get("_qual_facet_bundle")
                 num_pairs = int(pair_post.size(0))
@@ -1260,11 +1193,10 @@ class AblationMechanismCollector:
                             comp.use_residual_tail_facet = True
                             pair_enc = getattr(model.ent_decoder, "encode_pair_representations", None)
                             snaps_g = list(global_history)[-model.max_global_len :] if global_history else list(history_graphs)
-                            dyn_e = aux.get("relation_dynamics_emb", rel_state_q)
                             q_sub_u, q_rel_u, fb_u, _ = comp(
                                 ent_norm=ent_state,
                                 rel_norm=rel_state_q,
-                                dynamics_emb=dyn_e,
+                                relation_delta=aux["relation_delta"],
                                 log_kernel=aux["evidence_log_kernel"],
                                 global_history=snaps_g,
                                 pair_queries=aux["_qual_pair_queries"],
@@ -1545,9 +1477,7 @@ class AblationMechanismCollector:
             "pt_near_antipodal_instances": pt_near_antipodal_instances,
             "pt_valid_msg_instances": pt_valid_instances,
             "rel_state_drift_deg_mean": float(np.mean(rel_drift_deg_list)) if rel_drift_deg_list else 0.0,
-            "kernel_pairwise_tv_mean": float(np.mean(kernel_tv_list)) if kernel_tv_list else 0.0,
-            "pi_prior_post_l1_mean": float(np.mean(pi_prior_post_l1_list)) if pi_prior_post_l1_list else 0.0,
-            "pi_entropy_mean": float(np.mean(pi_entropy_list)) if pi_entropy_list else float("nan"),
+            "kernel_uniform_tv_mean": float(np.mean(kernel_tv_list)) if kernel_tv_list else float("nan"),
             "facet_active_coverage": float(np.mean(has_facet)) if has_facet.size > 0 else 0.0,
             "all_cand_recall": groups_ref["all"]["cand_recall"],
             "inductive_cand_recall": float(np.mean(cand_hit[ind_mask])) if np.any(ind_mask) else float("nan"),
@@ -2136,7 +2066,7 @@ def format_ablation_markdown(suite_report: dict[str, Any]) -> str:
             "## 2. Manipulation Checks & Mechanistic Evidence Ledger",
             (
                 "| Variant | Check Metric (Val) | Evidence Metric (Val) | Norm Err | Eq Lat° | "
-                "rho_trans | Kernel TV | NonCopy Rec | Tilt beta / med TV Bnd | Tail D_TV (ms/b) |"
+                "rho_trans | TV vs uniform | NonCopy Rec | Tilt beta / med TV Bnd | Tail D_TV (ms/b) |"
             ),
             "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|".replace("|---|---|---|---:", "|---|---|---|---"),
         ]
@@ -2162,7 +2092,7 @@ def format_ablation_markdown(suite_report: dict[str, Any]) -> str:
             f"{_fmt_num(me['max_candidate_norm_sd_err'], '.2e')} | "
             f"{_fmt_num(me['eq_rms_lat_post_deg'], '.2e')} | "
             f"{_fmt_num(me['pt_rho_transport_mean'], '.4f')} | "
-            f"{_fmt_num(me['kernel_pairwise_tv_mean'], '.3f')} | "
+            f"{_fmt_num(me['kernel_uniform_tv_mean'], '.3f')} | "
             f"{_fmt_num(me['non_copy_inductive_cand_recall'] * 100.0, '.1f')}% | "
             f"{tilt_str} | {tail_str} |"
         )
@@ -2309,8 +2239,7 @@ def export_ablation_csv(suite_report: dict[str, Any], csv_path: str) -> None:
         "pt_rho_transport_mean",
         "pt_max_dst_abs_cos",
         "rel_state_drift_deg_mean",
-        "kernel_pairwise_tv_mean",
-        "pi_prior_post_l1_mean",
+        "kernel_uniform_tv_mean",
         "non_copy_inductive_cand_recall",
         "query_tilting_beta_mean",
         "tilted_tv_bound_median",
@@ -2368,8 +2297,7 @@ def export_ablation_csv(suite_report: dict[str, Any], csv_path: str) -> None:
                     "pt_rho_transport_mean": me["pt_rho_transport_mean"],
                     "pt_max_dst_abs_cos": me["pt_max_dst_abs_cos"],
                     "rel_state_drift_deg_mean": me["rel_state_drift_deg_mean"],
-                    "kernel_pairwise_tv_mean": me["kernel_pairwise_tv_mean"],
-                    "pi_prior_post_l1_mean": me["pi_prior_post_l1_mean"],
+                    "kernel_uniform_tv_mean": me["kernel_uniform_tv_mean"],
                     "non_copy_inductive_cand_recall": me["non_copy_inductive_cand_recall"],
                     "query_tilting_beta_mean": me["query_tilting_beta_mean"],
                     "tilted_tv_bound_median": me["tilted_tv_bound_median"],

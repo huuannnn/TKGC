@@ -1,86 +1,45 @@
-"""Tests against the actual GlobalRelationDynamics class from main.ipynb."""
+"""Target-relative Fourier transform and content-dependent filters."""
 import math
-from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
-
 import torch
-
-from test_range_retrieval import notebook_model
+from profiling.notebook import notebook_model
 
 
 class HarmonicModulationTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.ns = notebook_model()
-
     def setUp(self):
-        rng = torch.random.fork_rng()
-        rng.__enter__()
-        self.addCleanup(rng.__exit__, None, None, None)
-        torch.manual_seed(7)
-        self.model = self.ns['GlobalRelationDynamics'](2, 8, dropout=0.).double()
-        self.base = self.ns['spherical_project'](torch.randn(4, 8, dtype=torch.double))
+        self.enterContext(torch.random.fork_rng())
+        torch.manual_seed(17)
+        ns = notebook_model()
+        self.m = ns["GlobalRelationDynamics"](1, 4, max_history_len=8).double()
+        self.r = ns["spherical_project"](torch.randn(2, 4, dtype=torch.double))
+        self.u = torch.rand(2, 8, 4, dtype=torch.double, requires_grad=True)
 
-    def test_per_snapshot_formula_tangency_and_mask(self):
-        m, r = self.model, self.base
-        u = self.ns['tangent_project'](r[:, None], torch.randn(4, 3, 8, dtype=r.dtype))
-        lag = r.new_tensor([8., 3., 1.])
-        active = torch.tensor([[[True], [False], [True]]]).expand(4, -1, -1)
-        w = m.period_harm_head(r).softmax(-1)
-        actual = m._harmonic_modulation(r, u, lag, w, active)
-        for layer in (m.period_harm_head, m.periodic_gate, m.periodic_semantic,
-                      m.periodic_output, m.periodic_score):
-            self.assertIsNotNone(layer.bias)
-            self.assertGreater(layer.in_features, 1)
-
-        def affine(layer, x):
-            return layer.weight @ x + layer.bias
-
-        for i, pole in enumerate(r):
-            for j, delta in enumerate(lag):
-                theta = 2 * math.pi * delta / m.periods.double()
-                x = torch.cat((w[i] * theta.cos(), w[i] * theta.sin(), pole))
-                gate = affine(m.periodic_gate, x).tanh()
-                value = affine(m.periodic_semantic, u[i, j])
-                out = affine(m.periodic_output, value * gate)
-                ref = out - pole.dot(out) * pole / pole.numel()
-                torch.testing.assert_close(actual[i, j], ref * active[i, j])
-        torch.testing.assert_close((actual * r[:, None]).sum(-1), r.new_zeros(4, 3))
-        # Other snapshots cannot alter the local modulation through temporal pooling.
-        single = m._harmonic_modulation(r, u[:, 2:], lag[2:], w, active[:, 2:])
-        torch.testing.assert_close(single, actual[:, 2:])
-
-    def test_native_logits_time_distribution_and_gradients(self):
-        m, r = self.model, self.base
-        history = [SimpleNamespace(edge_index=torch.tensor([[0], [1]]),
-                                   edge_attr=torch.tensor([rel])) for rel in (0, 1, 0)]
-        with patch.object(m.periodic_score, 'forward', wraps=m.periodic_score.forward) as score:
-            _, aux = m(r, history, [1, 4, 6], 8)
-        score.assert_called_once()
-        state = score.call_args.args[0]
-        logits = m.periodic_score(state).squeeze(-1)
-        valid = torch.tensor([[True, False, True], [False, True, False]])
-        expected = logits[:2].masked_fill(~valid, -torch.inf).softmax(-1)
-        torch.testing.assert_close(aux['expert_time_weights'][:, :, 2], expected)
-        torch.testing.assert_close(aux['period_weights'], m.period_harm_head(r[:2]).softmax(-1))
-        torch.testing.assert_close(state[:2][~valid], torch.zeros_like(state[:2][~valid]))
-        weights = [l.weight for l in (m.period_harm_head, m.periodic_gate,
-                                       m.periodic_semantic, m.periodic_output, m.periodic_score)]
-        grads = torch.autograd.grad(-aux['evidence_log_kernel'][0, 0], weights)
-        for grad in grads:
+    def test_per_frequency_reference(self):
+        m = self.m
+        lags = self.r.new_tensor([12, 11, 9, 7, 4, 3, 2, .5])
+        actual = m._periodic(self.r, self.u, lags)
+        expected = torch.zeros_like(self.r)
+        for k in range(1, 5):
+            angles = 2 * math.pi * k * lags / 8
+            c = sum(x * a.cos() for x, a in zip(self.u.unbind(1), angles))
+            s = sum(x * a.sin() for x, a in zip(self.u.unbind(1), angles))
+            gate = torch.sigmoid(m.phase_cos(c) + m.phase_sin(s) + m.phase_relation(self.r))
+            expected = expected + gate * (m.cos_filter[k-1] * c + m.sin_filter[k-1] * s)
+        torch.testing.assert_close(actual, expected)
+        weights = (self.u, m.cos_filter, m.sin_filter, m.phase_cos.weight,
+                   m.phase_sin.weight, m.phase_relation.weight)
+        for grad in torch.autograd.grad(actual.sum(), weights):
             self.assertTrue(grad.isfinite().all() and grad.norm() > 0)
 
-    def test_empty_window_and_euclidean_ablation(self):
-        m, r = self.model, self.base
-        out, aux = m(r, [], [], 9)
-        torch.testing.assert_close(out, r)
-        self.assertEqual(aux['expert_time_weights'].shape, (2, 0, 4))
-        torch.testing.assert_close(aux['period_weights'], m.period_harm_head(r[:2]).softmax(-1))
-        m.spherical_manifold = False
-        m.detach_period_weights = True
-        snap = SimpleNamespace(edge_index=torch.tensor([[0], [1]]), edge_attr=torch.tensor([0]))
-        with patch.object(m, '_harmonic_modulation', wraps=m._harmonic_modulation) as mod:
-            _, info = m(r, [snap], [7], 9)
-        self.assertFalse(mod.call_args.args[3].requires_grad)
-        self.assertTrue(torch.isfinite(info['evidence_log_kernel']).all())
+    def test_no_dc_and_phase_dependence(self):
+        lags = torch.arange(8, 0, -1, dtype=torch.double)
+        periodic = self.m._periodic
+        torch.testing.assert_close(periodic(self.r, torch.ones_like(self.u), lags), torch.zeros_like(self.r))
+        y = periodic(self.r, self.u, lags)
+        self.assertFalse(torch.allclose(y, periodic(self.r, self.u, lags+1)))
+        torch.testing.assert_close(y, periodic(self.r, self.u, lags+8))
+
+    def test_single_slot_basis_is_empty(self):
+        m = notebook_model()["GlobalRelationDynamics"](1, 4, max_history_len=1).double()
+        self.assertEqual(m.frequencies.numel(), 0)
+        self.assertFalse(m._periodic(self.r, self.u[:, :1], self.r.new_ones(1)).any())
