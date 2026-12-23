@@ -798,7 +798,8 @@ class SnapshotReuseTests(unittest.TestCase):
                     torch.testing.assert_close(trace['post'], torch.stack(terms).mean())
                 comp = model.inductive_composer
                 weights = (model.ent_decoder.eta_proj.weight, comp.query_proj.weight,
-                           comp.context_proj.weight, comp.channel_out.weight)
+                           comp.context_proj.weight, comp.channel_out.weight,
+                           comp.reliability_out.weight, comp.reliability_out.bias)
                 grad = torch.autograd.grad(total, weights)
                 self.assertTrue(all(g.isfinite().all() and g.norm() > 0 for g in grad))
                 results.append((total.detach(), metrics['eval_nll'], metrics['range_objective'], grad))
@@ -1651,13 +1652,15 @@ class RangeTests(unittest.TestCase):
             self.assertEqual(x.shape, (1, 5, 8))
             torch.testing.assert_close(x[0, 0], base)
             torch.testing.assert_close(x[0, 2:], torch.zeros(3, 8))
-            for layer in (comp.query_proj, comp.context_proj, comp.channel_out):
+            for layer in (comp.query_proj, comp.context_proj, comp.channel_out, comp.reliability_out):
                 self.assertIsNotNone(layer.bias)
                 self.assertEqual(layer.in_features, 8)
             q = comp.query_proj(eta)
             z = comp.context_proj(x[0])
-            params = comp.channel_out(torch.nn.functional.gelu(q * z))
-            torch.testing.assert_close(alpha[:2], params[:2, 0].softmax(0))
+            hidden = torch.nn.functional.gelu(q * z)
+            params = comp.channel_out(hidden)
+            rho = comp.reliability_out(hidden[0] * hidden[1]).sigmoid().squeeze(-1)
+            torch.testing.assert_close(alpha[:2], torch.stack((1 - rho, rho)))
             torch.testing.assert_close(alpha[2:], torch.zeros(3))
             torch.testing.assert_close(bundle['channel_kappa'][0], torch.nn.functional.softplus(params[1:, 1]))
 
@@ -1984,8 +1987,9 @@ class RangeTests(unittest.TestCase):
             # Hold the gate and concentrations constant to isolate the direct path
             # from posterior NLL through retained Range probabilities to the history encoder and shared potential.
             with torch.no_grad():
-                layer = comp.channel_out
-                layer.load_state_dict({k: torch.zeros_like(v) for k, v in layer.state_dict().items()})
+                for layer in (comp.channel_out, comp.reliability_out):
+                    layer.weight.zero_()
+                    layer.bias.zero_()
             snap = SimpleNamespace(edge_index=torch.tensor([[4, 4, 4, 4], [1, 1, 2, 3]]),
                                    edge_attr=torch.zeros(4, dtype=torch.long))
             ent = ns['spherical_project'](torch.randn(6, 8))
@@ -2119,8 +2123,9 @@ class RangeTests(unittest.TestCase):
             ).train()
             decoder = ns['ConvTransE'](embedding_dim=8).eval()
             with torch.no_grad():
-                layer = comp.channel_out
-                layer.load_state_dict({k: torch.zeros_like(v) for k, v in layer.state_dict().items()})
+                for layer in (comp.channel_out, comp.reliability_out):
+                    layer.weight.zero_()
+                    layer.bias.zero_()
             # Query (0, 0) shares anchor object 1 with peer subjects 2 (twice) and 3 (once);
             # peer 2 reaches target 4 twice, peer 3 reaches target 5 once -> unequal 3-hop walk weights!
             snap = SimpleNamespace(
@@ -2251,14 +2256,31 @@ class RangeTests(unittest.TestCase):
             torch.testing.assert_close(ctx[3], mean_ent + comp.lag_emb.weight[0] + comp.scale_emb.weight[3])
             torch.testing.assert_close(ctx[1], ent[1] + comp.lag_emb.weight[0] + comp.scale_emb.weight[1])
             gate = bundle['tier_weights'][0]
-            self.assertGreater(gate[2].item(), 0)
-            self.assertGreater(gate[4].item(), 0)
+            # Only Cross and Range participate in the conditional allocation.
+            contexts = gate_call.call_args.args[0][0, [0, 2, 4]]
+            eta = contexts[0] - comp.scale_emb.weight[4]
+            h = torch.nn.functional.gelu(comp.query_proj(eta) * comp.context_proj(contexts))
+            pi = comp.channel_out(h[1:])[:, 0].softmax(0)
+            rho = comp.reliability_out(h[0] * (pi @ h[1:])).sigmoid().squeeze(-1)
+            torch.testing.assert_close(gate[0], 1 - rho)
+            torch.testing.assert_close(gate[[2, 4]], rho * pi)
+            torch.testing.assert_close(gate[[1, 3]], torch.zeros(2))
+            torch.testing.assert_close(gate.sum(), gate.new_tensor(1.))
             expected = ent.new_zeros(4)
             expected = expected.index_copy(0, match['dst_r'], gate[4] * match['mass_r'])
             expected = expected.index_add(0, torch.tensor([1]), gate[2:3])
             ids = bundle['facet_ent_id'][0]
             self.assertEqual(sorted(ids.tolist()), [1, 2])
             torch.testing.assert_close(bundle['facet_log_alpha'][0].exp(), expected[ids])
+
+            # Changing only reliability preserves merged directions and conditional mass.
+            comp.reliability_out.bias.add_(1.)
+            _, _, changed, _ = comp(ent, rel, rel, torch.zeros(2, 1), [snap], torch.tensor([[0, 0]]))
+            self.assertLess(changed['tier_weights'][0, 0], gate[0])
+            torch.testing.assert_close(changed['facet_ent_id'], bundle['facet_ent_id'])
+            torch.testing.assert_close(changed['facet_eta'], bundle['facet_eta'])
+            torch.testing.assert_close(changed['facet_log_alpha'].softmax(1),
+                                       bundle['facet_log_alpha'].softmax(1))
 
     def test_checkpoint_roundtrip_preserves_shared_potential_and_optimizer_moments(self):
         ns = notebook_model()
