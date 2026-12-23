@@ -578,7 +578,7 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
             manipulation_check_metric="post_mrr",
             primary_evidence_metric="new_tail_mrr",
             expected_mechanistic_signature="Trains exclusively on L_post^full (range_weight = 0, base_weight = 0).",
-            train_overrides={"base_weight": 0.0, "range_weight": 0.0},
+            train_overrides={"range_weight": 0.0},
         ),
         AblationSpec(
             variant_id="D3b_with_aux_base_loss",
@@ -1187,7 +1187,7 @@ class AblationMechanismCollector:
 
                 cand_hit_q = np.zeros(bsz_q, dtype=bool)
                 if fb is not None:
-                    eta_c = fb.get("precomputed_eta_facet", fb.get("precomputed_eta_comp"))
+                    eta_c = fb.get("precomputed_eta_comp")
                     eta_p = fb.get("precomputed_eta_perp")
                     if eta_c is not None and eta_p is not None:
                         diff_perp = (eta_c.to(torch.float64) - eta_p.to(torch.float64)).norm(dim=-1)
@@ -1221,8 +1221,8 @@ class AblationMechanismCollector:
                         matches = (f_ent[rows_a] == o_gt) & f_val[rows_a]
                         cand_hit_q = with_rows(cand_hit_q, valid_q_idx, np.any(matches, axis=1))
 
-                    if "facet_eta" in fb and eta_c is not None:
-                        eta_0_act = eta_c[fb["active_pairs"]].to(torch.float64)
+                    if "facet_eta" in fb and fb.get("precomputed_eta_comp") is not None:
+                        eta_0_act = fb["precomputed_eta_comp"][fb["active_pairs"]].to(torch.float64)
                         f_eta = fb["facet_eta"].to(torch.float64)
                         f_v = fb["facet_valid"]
                         f_eid = fb["facet_ent_id"]

@@ -214,7 +214,7 @@ def plot_diagnostics(rows, folder=None, theme="light"):
               [("train_post_nll", "Train Post"), ("val_post_nll", "Val Post"),
                ("train_base_nll", "Train Base"), ("val_base_nll", "Val Base")], 4)
         names = dict(post="Post", base="Base", range="Range", filtered="Filtered")
-        panel(grid[1, 0], r"C    Gradients at $h_q$  ·  before clipping", "Mean L2 norm",
+        panel(grid[1, 0], r"C    Gradients at $\eta_0$  ·  before clipping", "Mean L2 norm",
               [(f"norm_{k}", label) for k, label in names.items()], 4)
         angles = panel(grid[2, 0], "       Gradient alignment  ·  valid snapshots", "Mean cosine",
                        [(f"cos_{a}_{b}", f"{names[a]} / {names[b]}")

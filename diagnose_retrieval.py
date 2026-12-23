@@ -473,7 +473,7 @@ def _grad_norm(grads):
 def _gradient_batch(trainer, batch, t, params):
     _, rel, q = trainer._forward_batch(batch, return_pair_only=True, sparse_loss_targets=True)
     aux, loss = trainer._last_auxiliary, trainer.loss_composer
-    # At this fixed checkpoint use the native training objective and the same
+    # At this fixed checkpoint use the native Option C training objective and the same
     # forward graph for population-scaled Range, Post, and the full pre-clipping gradient.
     trace = {}
     total, parts = loss(None, rel, q, dict(aux, loss_trace=trace))
@@ -557,7 +557,7 @@ def audit_gradients(trainer, train_loader, folder="retrieval_audit"):
                 clip_threshold=trainer.grad_norm, above_clip_share=_mean(above))
     for pct in (10, 50, 90):
         info[f"range_grad_p{pct}"] = float(np.percentile(magnitudes, pct)) if magnitudes else np.nan
-    print("Objective pre-clip, all trainable parameters | Range norm P10/P50/P90",
+    print("Option C pre-clip, all trainable parameters | Range norm P10/P50/P90",
           "/".join(_fmt(info[f"range_grad_p{pct}"]) for pct in (10, 50, 90)),
           "| total above clip threshold", _fmt(info["above_clip_share"]))
     print("Fixed checkpoint, train mode | batch medians | ratio = ||g_range|| / ||g_post|| | cosine excludes norms ≤ 1e-12")
