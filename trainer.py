@@ -328,7 +328,7 @@ class Trainer:
             self.logger.log(
                 "TRAIN", f"Range before truncation | supported novel {supported}/{novel} "
                 f"| outside support {novel - supported} | batches {range_batches}/{num_batches} "
-                f"| Option C population-consistent 1/N loss | train support mean (diagnostic) {range_mean:.6f}",
+                f"| Range loss scaled by 1/N | train support mean (diagnostic) {range_mean:.6f}",
             )
         mean_loss = total_loss.item() / max(num_batches, 1)
         if not (mean_loss == mean_loss and abs(mean_loss) != float("inf")):
@@ -580,9 +580,43 @@ class Trainer:
         )
         self.logger.log_checkpoint_saved(path)
 
+    def _upgrade_shared_query(self, state, optimizer_state):
+        """Map a matching single-query checkpoint to two identity heads."""
+        prefix = "inductive_composer."
+        heads = {prefix + head + "." + name for head in ("base_head", "facet_head")
+                 for name in ("weight", "bias")}
+        current = self.model.state_dict()
+        if set(current) - set(state) != heads or set(state) - set(current):
+            return
+
+        # AdamW restores slots by position. Insert unused IDs at the new positions
+        # so that existing tensors keep their moments, even after the insertions.
+        params = dict(self.model.named_parameters())
+        added = {id(params[name]) for name in heads}
+        groups = optimizer_state["param_groups"]
+        next_id = max(i for group in groups for i in group["params"]) + 1
+        for saved, live in zip(groups, self.optimizer.param_groups, strict=True):
+            old = iter(saved["params"])
+            ids = []
+            for param in live["params"]:
+                if id(param) in added:
+                    ids.append(next_id)
+                    next_id = next_id + 1
+                else:
+                    ids.append(next(old))
+            if next(old, None) is not None:
+                raise ValueError("Incompatible optimizer state for shared-query checkpoint")
+            saved["params"] = ids
+        for name in heads:
+            ref = current[name]
+            state[name] = (torch.eye(ref.size(0), device=ref.device, dtype=ref.dtype)
+                           if name.endswith(".weight") else torch.zeros_like(ref))
+        self.logger.log("INFO", "Restoring shared query as independent identity Base and Facet heads")
+
     def load_checkpoint(self, path: str) -> None:
         checkpoint = torch.load(path, map_location=self.device, weights_only=False)
         state = checkpoint["model_state_dict"]
+        self._upgrade_shared_query(state, checkpoint["optimizer_state_dict"])
         self.model.load_state_dict(state)
         self.optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
         self.diagnostics = checkpoint.get("diagnostics", [])

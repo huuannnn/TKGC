@@ -471,8 +471,7 @@ class SnapshotReuseTests(unittest.TestCase):
             torch.testing.assert_close(actual[0, 3], base.new_zeros(()))
 
     def test_b1_only_filters_other_current_answers_in_all_paths(self):
-        cfg = notebook_model()['train_config']
-        for loss_fn in (TKGLossComposer(), TKGLossComposer.from_config({}), TKGLossComposer.from_config(cfg)):
+        for loss_fn in (TKGLossComposer(), TKGLossComposer.from_config({})):
             self.assertFalse(loss_fn.complementary_base_loss)
             self.assertEqual(loss_fn.base_weight, 0.)
             self.assertEqual(loss_fn.range_weight, 1.)
@@ -518,16 +517,16 @@ class SnapshotReuseTests(unittest.TestCase):
         for name in ('standalone_base_nll', 'base_nll', 'base_resp_nll', 'base_utilization'):
             self.assertTrue(torch.isnan(parts[name]))
 
-    def test_option_c_default_and_loss_ablations(self):
+    def test_option_d_default_and_loss_ablations(self):
         from ablation import build_ablation_suite
         cfg = notebook_model()['train_config']
-        self.assertNotIn('base_weight', cfg)
-        self.assertNotIn('range_weight', cfg)
+        self.assertEqual(cfg['base_weight'], 1.)
+        self.assertEqual(cfg['range_weight'], 1.)
         self.assertNotIn('comp_ent_ratio', cfg)
         variants = {v.variant_id: v.train_overrides for v in build_ablation_suite('decoder')}
         q = torch.tensor([[0, 0, 1, 1], [1, 0, 1, 1]])
         for variant, base_w, range_w in [
-            (None, 0., 1.),
+            (None, 1., 1.),
             ('D3_pure_post_loss', 0., 0.),
             ('D3b_with_aux_base_loss', 1., 0.),
             ('D3c_post_base_and_pop_range', 1., 1.),
@@ -569,7 +568,7 @@ class SnapshotReuseTests(unittest.TestCase):
                 loss, parts = trainer.loss_composer(None, rel, q, aux)
                 self.assertEqual(rel is not None, enabled)
                 self.assertEqual('relation_nll' in parts, enabled)
-                expected = parts['post_objective'] + parts['range_objective']
+                expected = parts['post_objective'] + parts['base_nll'] + parts['range_objective']
                 if enabled:
                     expected = expected + 0.2 * parts['relation_nll']
                     with self.assertRaisesRegex(ValueError, 'ConvTransR'):
@@ -587,12 +586,18 @@ class SnapshotReuseTests(unittest.TestCase):
                     keys.update({'rel_raw', 'rel_filter'})
                 self.assertEqual(set(ranks), keys)
 
-    def test_default_neural_layers_have_trainable_bias(self):
+    def test_bias_policy_for_neural_layers_and_role_projections(self):
         ns = notebook_model()
         ds = TKGDataset(**self.cfg)
         with torch.random.fork_rng():
             model = ns['Model'].from_config(ns['model_config'], self.cfg, ds.num_nodes, ds.num_rels)
+        roles = model.evolution.roles
+        bias_free = {roles.sender_role, roles.receiver_role, roles.receiver_inverse,
+                     roles.motion, roles.signal, roles.output}
         for name, layer in model.named_modules():
+            if layer in bias_free:
+                self.assertIsNone(layer.bias, name)
+                continue
             if isinstance(layer, ns['RGCNConv']):
                 self.assertIsInstance(layer.message_value, torch.nn.Linear)
                 self.assertIsInstance(layer.message_gate, torch.nn.Linear)
@@ -708,6 +713,37 @@ class SnapshotReuseTests(unittest.TestCase):
                     unseen = inactive & ~torch.isin(torch.arange(len(table)), history[0].edge_index)
                     self.assertTrue(unseen[5])
                     torch.testing.assert_close(table[unseen], initial[unseen], rtol=0, atol=0)
+
+    def test_role_interactions_sum_independent_sender_and_receiver_messages(self):
+        ns = notebook_model()
+        with torch.random.fork_rng():
+            torch.manual_seed(37)
+            roles = ns['RolePropagation'](8, spherical=False, transport=False, euclidean_l2=False).double()
+            self.assertIsNot(roles.sender_entity.weight, roles.receiver_entity.weight)
+            self.assertIsNot(roles.sender_role.weight, roles.receiver_role.weight)
+            previous = torch.randn(5, 8, dtype=torch.double)
+            local = torch.randn_like(previous)
+            poles = torch.randn(4, 8, dtype=torch.double)
+            # Two senders share role 0. Entity 4 receives roles 0 and 1.
+            current = torch.tensor([0, 4, 10, 9, 15])
+            history = torch.cat((current, torch.tensor([16, 17])))
+            actual = roles(previous, local, poles, current, history)
+            gelu = torch.nn.functional.gelu
+
+            def send(j, r):
+                context = gelu(roles.sender_entity(previous[j]) + roles.sender_role(poles[r]))
+                return roles.motion(local[j] - previous[j]) * context
+
+            context = roles.receiver_entity(local[4])
+            def receive(r, message, projection):
+                return roles.output(roles.signal(message) * gelu(context + projection(poles[r])))
+
+            expected = (local[4]
+                        + receive(0, send(0, 0) + send(1, 0), roles.receiver_role)
+                        + receive(2, send(2, 2), roles.receiver_inverse)
+                        + receive(1, send(2, 1), roles.receiver_role)
+                        + receive(3, send(3, 3), roles.receiver_inverse))
+            torch.testing.assert_close(actual[4], expected)
 
     def test_new_tail_role_reads_only_visible_membership_and_preserves_zero_motion(self):
         ns = notebook_model()
@@ -829,7 +865,8 @@ class SnapshotReuseTests(unittest.TestCase):
                 total, metrics = trainer.loss_composer(ent, rel, q, dict(aux, loss_trace=trace))
                 torch.testing.assert_close(metrics['post_objective'], metrics['entity_nll'], rtol=0, atol=0)
                 torch.testing.assert_close(metrics['post_objective'], metrics['eval_nll'], rtol=0, atol=0)
-                torch.testing.assert_close(total.detach(), metrics['post_objective'] + metrics['range_objective'])
+                torch.testing.assert_close(total.detach(), metrics['post_objective'] + metrics['base_nll']
+                                           + metrics['range_objective'])
                 if pair_only and not sparse:
                     scores = aux['pair_ent_score'][aux['q_to_pair']]
                     terms = []
@@ -840,6 +877,11 @@ class SnapshotReuseTests(unittest.TestCase):
                         terms.append(torch.logsumexp(score[ids], 0) - score[o])
                     torch.testing.assert_close(trace['post'], torch.stack(terms).mean())
                 comp = model.inductive_composer
+                base_grad, facet_grad = torch.autograd.grad(
+                    trace['base'], (comp.base_head.weight, comp.facet_head.weight),
+                    retain_graph=True, allow_unused=True)
+                self.assertGreater(base_grad.norm().item(), 0)
+                self.assertIsNone(facet_grad)
                 weights = (model.ent_decoder.eta_proj.weight, comp.query_proj.weight,
                            comp.context_proj.weight, comp.channel_out.weight,
                            comp.reliability_out.weight, comp.reliability_out.bias)
@@ -849,7 +891,7 @@ class SnapshotReuseTests(unittest.TestCase):
             for result in results[1:]:
                 torch.testing.assert_close(result, results[0], rtol=1e-6, atol=1e-8)
 
-    def test_option_c_loss_and_base_diagnostics_agree_across_decoder_paths(self):
+    def test_option_d_loss_and_base_diagnostics_agree_across_decoder_paths(self):
         ns = notebook_model()
         # Six distinct Same IDs exceed the five-slot budget even after merging channels.
         path = Path(self.root) / 'toy' / 'train.txt'
@@ -874,20 +916,59 @@ class SnapshotReuseTests(unittest.TestCase):
                 self.assertNotIn('ans_same_log_prob', aux)
                 self.assertNotIn('same_facet_terms', aux)
                 loss, parts = trainer.loss_composer(ent, rel, q, aux)
-                self.assertEqual(parts['base_objective'].item(), 0.)
-                torch.testing.assert_close(loss.detach(), parts['post_objective'] + parts['range_objective'])
-                with_base = TKGLossComposer.from_config(dict(ns['train_config'], base_weight=1.0))
-                b_loss, b_parts = with_base(ent, rel, q, aux)
-                torch.testing.assert_close(b_loss - loss, parts['base_nll'])
+                torch.testing.assert_close(parts['base_objective'], parts['base_nll'])
+                torch.testing.assert_close(loss.detach(), parts['post_objective'] + parts['base_nll']
+                                           + parts['range_objective'])
+                without_base = TKGLossComposer.from_config(dict(ns['train_config'], base_weight=0.0))
+                b_loss, b_parts = without_base(ent, rel, q, aux)
+                torch.testing.assert_close(loss - b_loss, parts['base_nll'])
                 for key in ('entity_nll', 'eval_nll', 'range_objective', 'range_nll',
                             'standalone_base_nll', 'base_resp_nll', 'base_utilization'):
                     torch.testing.assert_close(parts[key], b_parts[key], rtol=0, atol=0, equal_nan=True)
                 grads = torch.autograd.grad(loss, (model.ent_decoder.eta_proj.weight,
-                                                   model.inductive_composer.history_proj.weight))
+                                                   model.inductive_composer.history_proj.weight,
+                                                   model.inductive_composer.base_head.weight,
+                                                   model.inductive_composer.facet_head.weight))
+                self.assertTrue(all(g.isfinite().all() and g.norm() > 0 for g in grads))
                 results.append((parts['base_nll'], parts['eval_nll'], parts['standalone_base_nll'],
                                 parts['base_resp_nll'], loss.detach(), grads))
             for result in results[1:]:
                 torch.testing.assert_close(result, results[0], rtol=1e-6, atol=1e-8)
+
+    def test_shared_query_checkpoint_preserves_logits_and_optimizer_moments(self):
+        ns = notebook_model()
+        ds = TKGDataset(**self.cfg)
+        batch = ds.collate_fn([ds[1]])
+        logger = SimpleNamespace(get_log_dir=lambda: self.root, log=lambda *args: None,
+                                 log_checkpoint_loaded=lambda path: None,
+                                 log_checkpoint_saved=lambda path: None)
+
+        def build(shared):
+            cfg = ns['model_config']
+            model = ns['Model'].from_config(cfg, self.cfg, ds.num_nodes, ds.num_rels).eval()
+            if shared:
+                model.inductive_composer.base_head = torch.nn.Identity()
+                model.inductive_composer.facet_head = torch.nn.Identity()
+            return Trainer(model, logger, cfg, dict(ns['train_config'], device='cpu'), self.cfg)
+
+        with torch.random.fork_rng():
+            old, new = build(True), build(False)
+            old.optimizer.zero_grad()
+            old.model.ent_decoder.eta_proj.weight.square().sum().backward()
+            old.optimizer.step()
+            old.save_checkpoint('shared.pt')
+            new.load_checkpoint(str(Path(old.chkpt_dir) / 'shared.pt'))
+            with torch.no_grad():
+                before = old._forward_batch(batch)[0]
+                after = new._forward_batch(batch)[0]
+                torch.testing.assert_close(after, before)
+            first = old.optimizer.state[old.model.ent_decoder.eta_proj.weight]
+            second = new.optimizer.state[new.model.ent_decoder.eta_proj.weight]
+            torch.testing.assert_close(first['exp_avg'], second['exp_avg'])
+            heads = new.model.inductive_composer
+            self.assertIsNot(heads.base_head.weight, heads.facet_head.weight)
+            self.assertNotIn(heads.base_head.weight, new.optimizer.state)
+            self.assertNotIn(heads.facet_head.weight, new.optimizer.state)
 
     def test_retrieval_audit_uses_one_pass_and_the_exact_filtered_ranks(self):
         (Path(self.root) / 'toy' / 'test.txt').write_text(
@@ -1688,7 +1769,7 @@ class RangeTests(unittest.TestCase):
                 hook.remove()
             # Only pair 0 is active, with one Same message at lag zero.
             self.assertEqual(bundle['active_pairs'].tolist(), [0])
-            eta = bundle['precomputed_eta_comp'][0]
+            eta = bundle['precomputed_eta_facet'][0]
             alpha = bundle['tier_weights'][0]
             base = eta + comp.scale_emb.weight[4]
             x, = inputs
@@ -1708,7 +1789,7 @@ class RangeTests(unittest.TestCase):
             torch.testing.assert_close(bundle['channel_kappa'][0], torch.nn.functional.softplus(params[1:, 1]))
 
     @torch.no_grad()
-    def test_range_uses_shared_role_while_peer_and_gate_use_projected_base(self):
+    def test_range_uses_shared_role_while_peer_and_gate_use_projected_facet(self):
         ns = notebook_model()
         with torch.random.fork_rng():
             torch.manual_seed(17)
@@ -1728,10 +1809,12 @@ class RangeTests(unittest.TestCase):
                                          torch.tensor([[0, 0]]), lambda sub, relation: eta)
             wr, _, wh, _, we, _, _ = comp.history_proj.weight.split(8, dim=1)
             role = (sub @ wh.T) * (rel[:1] @ wr.T).tanh()
-            expected = eta + role @ we
+            shared = eta + role @ we
+            expected = comp.facet_head(shared)
             projected = expected - expected[:, 1:2] * torch.eye(8)[1:2]
             torch.testing.assert_close(score.call_args.args[-1], role)
-            torch.testing.assert_close(bundle['precomputed_eta_comp'], expected)
+            torch.testing.assert_close(bundle['precomputed_eta_comp'], comp.base_head(shared))
+            torch.testing.assert_close(bundle['precomputed_eta_facet'], expected)
             torch.testing.assert_close(compose.call_args.kwargs['eta_perp'], projected)
             torch.testing.assert_close(compose.call_args.kwargs['eta_tilt'],
                                        projected / (1 + projected.square().sum(-1, keepdim=True)).sqrt())
@@ -1754,7 +1837,7 @@ class RangeTests(unittest.TestCase):
             # Independent candidate-side formula for all entities, including absent targets.
             role = (sub @ wh.T) * (relation @ wr.T).tanh()
             conv = decoder.encode_pair_representations(sub, relation)
-            ref = (conv @ ent.T + role @ (ent @ we.T).T) / math.sqrt(8)
+            ref = ((conv + role @ we) @ comp.base_head.weight.T + comp.base_head.bias) @ ent.T / math.sqrt(8)
             torch.testing.assert_close(base, ref, rtol=1e-10, atol=1e-12)
             torch.testing.assert_close(post, ref.log_softmax(-1))
             targets = torch.tensor([6, 5, 4])
@@ -1789,8 +1872,8 @@ class RangeTests(unittest.TestCase):
             role_input = retrieve.call_args.args[-1]
             torch.testing.assert_close(role_input, shared)
             self.assertEqual(pack.call_args.args[3].shape, eta.shape)
-            torch.testing.assert_close(eta, decoder.encode_pair_representations(sub, relation)
-                                       + shared @ linear.weight[:, 32:40])
+            encoded = decoder.encode_pair_representations(sub, relation) + shared @ linear.weight[:, 32:40]
+            torch.testing.assert_close(eta, comp.base_head(encoded))
             scores = diag['range_scores']
             self.assertEqual(scores.rd_keys.tolist(), [1, 2, 3])
             loss, count = TKGLossComposer._range_nll(scores, torch.tensor([0]), torch.tensor([2]),
@@ -1803,7 +1886,7 @@ class RangeTests(unittest.TestCase):
             self.assertTrue(role_grad.isfinite().all() and role_grad.norm() > 0)
             # Base consumes that same tensor through the tied entity transpose.
             base_role_grad, = torch.autograd.grad(eta.sum(), role_input)
-            torch.testing.assert_close(base_role_grad, torch.ones_like(eta) @ linear.weight[:, 32:40].T)
+            torch.testing.assert_close(base_role_grad, torch.ones_like(eta) @ comp.base_head.weight @ linear.weight[:, 32:40].T)
 
     def test_range_logits_independent_of_pair_encoder_for_both_poles(self):
         ns = notebook_model()
@@ -2201,7 +2284,7 @@ class RangeTests(unittest.TestCase):
             (context, correction), (same_context, _) = calls
             self.assertEqual(same_context.shape, (1, 8))
             evolved = diag['entity_state']
-            base = bundle['precomputed_eta_comp']
+            base = bundle['precomputed_eta_facet']
             self.assertEqual(context.shape, (2, 8))
             torch.testing.assert_close(context, evolved[[2, 3]] + comp.lag_emb.weight[0])
             keys = ns['spherical_retract'](evolved[[4, 5]], correction)
