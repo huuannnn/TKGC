@@ -423,8 +423,10 @@ class SnapshotReuseTests(unittest.TestCase):
             model = ns['Model'].from_config(ns['model_config'], self.cfg, ds.num_nodes, ds.num_rels)
         roles = model.evolution.roles
         c = model.inductive_composer
-        bias_free = {c.query_subject, c.query_relation, c.role.value, c.role.gate,
-                     c.local.value, c.local.gate, c.peer.value, c.peer.gate, roles.sender_role, roles.receiver_role, roles.receiver_inverse,
+        bias_free = {c.query_subject, c.query_relation, c.same.value, c.same.gate,
+                     c.content, c.persistence, c.peer_sender, c.peer_receiver,
+                     model.fusion.entity_gate, model.fusion.motion_gate,
+                     c.cross.value, c.cross.gate, c.peer.value, c.peer.gate, roles.sender_role, roles.receiver_role, roles.receiver_inverse,
                      roles.motion, roles.signal, roles.output, *model.ratk.temporal_proj,
                      model.ratk.phase_cos, model.ratk.phase_sin, model.ratk.content_gate,
                      model.ratk.base_lag, model.ratk.dynamic_lag}
@@ -462,6 +464,8 @@ class SnapshotReuseTests(unittest.TestCase):
                           patch.object(model.ratk, 'forward', wraps=model.ratk.forward) as global_encoder,
                           patch.object(model.ratk, '_events',
                                        wraps=model.ratk._events) as encoded_events,
+                          patch.object(model.fusion, 'forward', wraps=model.fusion.forward) as fusion,
+                          patch.object(model.ent_decoder, 'forward', wraps=model.ent_decoder.forward) as decoder,
                           patch.object(model.inductive_composer, 'forward',
                                        wraps=model.inductive_composer.forward) as composer,
                           patch.object(model.evolution, 'forward', wraps=model.evolution.forward) as local_encoder):
@@ -470,7 +474,9 @@ class SnapshotReuseTests(unittest.TestCase):
                     handle.remove()
                 self.assertEqual(len(outputs), 1)
                 shared = outputs[0]
-                local_table = composer.call_args.kwargs['ent_norm']
+                local_table = fusion.call_args.args[0]
+                self.assertIs(composer.call_args.kwargs['ent_norm'], decoder.call_args.args[3])
+                self.assertIs(fusion.call_args.args[1], global_encoder.call_args.args[0])
                 self.assertIs(global_encoder.call_args.kwargs['entity_state'], local_table)
                 self.assertIs(encoded_events.call_args.args[0], local_table)
                 self.assertIs(global_encoder.call_args.args[0], local_encoder.call_args.args[2])
@@ -502,12 +508,16 @@ class SnapshotReuseTests(unittest.TestCase):
             self.assertFalse(torch.allclose(trace["evidence_log_kernel"], uniform))
             for spec in build_ablation_suite("dynamics"):
                 model = make(spec.model_overrides)
-                model.load_state_dict(reference.state_dict(), strict=model.ratk is not None)
+                weights = {k: v for k, v in reference.state_dict().items()
+                           if not (model.ratk is None and k.startswith('ratk.'))
+                           and not (model.fusion is None and k.startswith('fusion.'))}
+                model.load_state_dict(weights)
                 comp = model.inductive_composer
                 with patch.object(comp, "forward", wraps=comp.forward) as compose:
                     model(graphs, q, times, t, global_history=graphs, global_history_times=times)
                 inputs = compose.call_args.kwargs
                 dynamic = model.ratk is not None and model.use_dynamic_rel_state
+                self.assertEqual(model.fusion is not None, dynamic)
                 adapted = model.ratk is not None and model.use_adaptive_lag_kernel
                 torch.testing.assert_close(inputs["rel_norm"], state if dynamic else base)
                 self.assertNotIn("relation_delta", inputs)
@@ -685,7 +695,8 @@ class SnapshotReuseTests(unittest.TestCase):
         ent = ns['spherical_project'](torch.randn(4, 8))
         rel = ent[:2]
         for pairs in (torch.tensor([[0, 1]]), torch.empty(0, 2, dtype=torch.long)):
-            subject, relation = comp(ent, rel, torch.empty(2, 0), [], pairs)
+            subject, relation, history = comp(ent, rel, torch.empty(2, 0), [], pairs)
+            torch.testing.assert_close(history, torch.zeros_like(subject))
             torch.testing.assert_close(subject, ent[pairs[:, 0]])
             torch.testing.assert_close(relation, rel[pairs[:, 1]])
 
@@ -1126,8 +1137,8 @@ class RangeTests(unittest.TestCase):
                 return Trainer(model, logger, {}, dict(ns['train_config'], device='cpu'), {})
 
             old, new = build(), build()
-            old_head = old.model.inductive_composer.local.gate
-            new_head = new.model.inductive_composer.local.gate
+            old_head = old.model.inductive_composer.cross.gate
+            new_head = new.model.inductive_composer.cross.gate
             self.assertEqual(old_head.out_features, 8)
             old_head(torch.randn(2, 8)).square().sum().backward()
             old.optimizer.step()
