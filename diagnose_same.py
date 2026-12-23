@@ -21,7 +21,7 @@ def diagnose_same(trainer, test_loader, ent_answers):
     snapshots, chunks = [], {name: [] for name in variants}
 
     def without_same(*args, **kwargs):
-        # Also remove Stage A Same footprint, which use_same_channel alone leaves active.
+        # Also remove Same events from local subject context, which use_same_channel alone leaves active.
         kwargs["use_same"] = False
         return match(*args, **kwargs)
 
@@ -46,7 +46,7 @@ def diagnose_same(trainer, test_loader, ent_answers):
         return q, aux["q_to_pair"], result, captured
 
     def replay(inputs):
-        # Only w_s reads kernel inside _compose_facets. Cross reads log_kernel.
+        # Only w_s reads kernel inside _compose_facets. Cross uses the captured source weights.
         # Reuse the identical q_match, candidate groups, Peer/Range masses and Base.
         masked = dict(inputs, kernel=torch.zeros_like(inputs["kernel"]))
         bundle = compose(**masked)

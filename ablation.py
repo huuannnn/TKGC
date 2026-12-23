@@ -264,7 +264,7 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
             contribution_group="C2: Relation Dynamics",
             research_hypothesis=(
                 "2x2 Factorial Arm 2: Preserving dynamic relation evolution R_hat(t) while replacing K_r(tau | t) "
-                "in retrieval/footprints with uniform 1/H isolates the contribution of learned multi-process lag kernels."
+                "in retrieval and historical context with uniform 1/H isolates the contribution of learned multi-process lag kernels."
             ),
             target_regimes=("all", "repeat_in_window", "new_tail"),
             manipulation_check_metric="kernel_uniform_tv_mean",
@@ -304,7 +304,6 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
             expected_mechanistic_signature="Structural bound: non_copy_inductive_cand_recall = 0% on new_tail & unseen_pair.",
             model_overrides={
                 "inductive_kwargs": {
-                    "use_peer_prototype": False,
                     "use_role_prototype": False,
                     "use_peer_bridge": False,
                     "use_range_basis": False,
@@ -354,18 +353,18 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
             model_overrides={"inductive_kwargs": {"use_range_basis": False}},
         ),
         AblationSpec(
-            variant_id="C6_no_cold_anchoring",
-            display_name="w/o Causal Cold-Subject Spherical Anchoring",
+            variant_id="C6_no_global_roles",
+            display_name="Without global subject and object context",
             contribution_group="C3: Retrieval & Tilting",
             research_hypothesis=(
-                "Anchoring subjects unseen strictly < t onto the spherical projection of the propagated subject message mitigates unlearned embedding "
-                "noise (reported separately for temporally cold < t subjects and strictly untrained subjects)."
+                "Global role messages can support queries with little subject history. "
+                "Keep local history and all four retrieval channels enabled."
             ),
             target_regimes=("unseen_pair (cold_subject)", "unseen_pair (untrained_subject)"),
             manipulation_check_metric="cold_subject_mrr",
             primary_evidence_metric="untrained_subject_mrr",
-            expected_mechanistic_signature="Selective effect isolated to temporally cold (< t) and untrained subjects.",
-            model_overrides={"inductive_kwargs": {"use_cold_subject_anchoring": False}},
+            expected_mechanistic_signature="Test sensitivity of cold and untrained subjects to global role messages.",
+            model_overrides={"inductive_kwargs": {"use_role_prototype": False}},
         ),
         AblationSpec(
             variant_id="C7_projected_peer_query",
@@ -1196,7 +1195,6 @@ class AblationMechanismCollector:
                             q_sub_u, q_rel_u, fb_u, _ = comp(
                                 ent_norm=ent_state,
                                 rel_norm=rel_state_q,
-                                relation_delta=aux["relation_delta"],
                                 log_kernel=aux["evidence_log_kernel"],
                                 global_history=snaps_g,
                                 pair_queries=aux["_qual_pair_queries"],

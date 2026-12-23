@@ -1209,13 +1209,9 @@ def plot_spherical_mechanism_diagnostics(
                         kernel=ev_log_k.detach().exp().to(ent_state.dtype),
                         mass_eps=ind_comp.kernel_mass_eps,
                         max_basis_per_rel=ind_comp.max_basis_per_rel,
-                        use_role=ind_comp.use_role_prototype,
-                        use_basis=(ind_comp.use_peer_prototype and ind_comp.use_memory_facets),
-                        use_local=(
-                            ind_comp.use_context_prototype
-                            or ind_comp.use_peer_prototype
-                            or ind_comp.use_memory_facets
-                        ),
+                        use_role=(ind_comp.use_role_prototype or (ind_comp.use_range_basis and ind_comp.use_memory_facets)),
+                        use_basis=(ind_comp.use_peer_bridge and ind_comp.use_memory_facets),
+                        use_local=True,
                     )
                     r_topo_tv = w_topo_tv.get("role_topo") if w_topo_tv is not None else None
                     if r_topo_tv is not None and int(r_topo_tv["n_u"]) > 0:

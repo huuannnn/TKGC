@@ -28,7 +28,7 @@ def _save(folder, name, rows):
 def _probe(trainer, training):
     model = trainer.model
     comp = model.inductive_composer
-    if not (comp.use_memory_facets and comp.use_range_basis and comp.use_role_prototype
+    if not (comp.use_memory_facets and comp.use_range_basis
             and comp.role_facets and comp.use_exponential_tilting):
         raise ValueError("Expected the neural Range configuration in main.ipynb")
     modes = [(m, m.training) for m in model.modules()]

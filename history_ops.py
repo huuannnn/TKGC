@@ -100,6 +100,11 @@ def group_counts(ids: torch.Tensor, size: int) -> torch.Tensor:
     return ids.new_zeros(size, dtype=torch.long).index_add(0, ids, torch.ones_like(ids, dtype=torch.long))
 
 
+def cross_event_weight(kernel, strength, receiver, source, tau):
+    """The historical source determines lag support, even for out-of-phase relations."""
+    return kernel[source, tau] * strength[receiver, source]
+
+
 def expand_ranges(sorted_prefix: torch.Tensor, query_prefix: torch.Tensor):
     """For each query `u`, enumerate every index `i` where `sorted_prefix[i] == query_prefix[u]`."""
     sorted_prefix = sorted_prefix.contiguous()
@@ -449,10 +454,8 @@ class WindowDiffusionIndex:
                 else torch.zeros(num_rels, device=device, dtype=torch.bool)
             )
             n_avail_rels_static = int(avail_rel_mask_static.sum().item())
-            latest_seen_raw = getattr(snapshots[-1], "seen_entities_through", None) if snapshots else None
-            latest_seen_dev = (
-                latest_seen_raw.to(device=device) if torch.is_tensor(latest_seen_raw) else None
-            )
+            # Sorted unique historical (subject, relation) groups for the shared event encoder.
+            sr_groups, sr_inverse = torch.unique_consecutive(srd_key // num_entities, return_inverse=True)
 
             # 2. Structural unique (r, o) grouping + Bipartite (s, r, o) Peer Co-Transition Index
             #    (kernel-independent O(|E_K| log |E_K|) topology, cached across epochs!)
@@ -476,7 +479,6 @@ class WindowDiffusionIndex:
                 u_ro = u_r * num_entities + u_o
                 u_rd_idx = torch.searchsorted(rd_key, u_ro).clamp(max=max(n_u - 1, 0))
                 u_ro_grp = u_rd_idx
-                sr_groups, u_sr_grp = torch.unique_consecutive(u_sr, return_inverse=True)
                 peer_struct = {
                     "n_sro": n_sro,
                     "sro_inv": sro_inv,
@@ -486,7 +488,7 @@ class WindowDiffusionIndex:
                     "u_ro": u_ro,
                     "u_rd_idx": u_rd_idx,
                     "u_ro_grp": u_ro_grp,
-                    "u_sr_grp": u_sr_grp,
+                    "u_sr_grp": sr_inverse,
                     "n_ro_grp": n_u,
                     "n_sr_grp": sr_groups.numel(),
                 }
@@ -508,7 +510,7 @@ class WindowDiffusionIndex:
                 "has_any_rel": bool(rel.numel() > 0),
                 "avail_rel_mask_static": avail_rel_mask_static,
                 "n_avail_rels_static": n_avail_rels_static,
-                "latest_seen_dev": latest_seen_dev,
+                "subject_relation": (sr_groups, sr_inverse[sro_inv]),
                 "lag_step": lag_step,
                 "srd_key": srd_key,
                 "src_order": src_order,
@@ -672,7 +674,7 @@ class WindowDiffusionIndex:
         Channels:
           - Channel 0 (`same`): Direct 1-hop same-relation events `(s, r, o, tau)` weighted by `K_r(tau | t)`.
           - Channel 1 (`cross`): Direct 1-hop cross-relation events `(s, r', o, tau)` (`r' != r`) weighted by
-            `sqrt(K_r(tau | t) * K_{r'}(tau | t)) * strength(r, r')`.
+            `K_{r'}(tau | t) * strength(r, r')`.
           - Channel 2 (`bridge` / `peer`): Kernel-weighted Bipartite Peer Co-Transition Bridge
             `(s, r') --[anchor x]--> (r', x) --[peer s' != s]--> (s', r) --[novel o]--> o`
             with structural path weights and fallback
@@ -687,7 +689,7 @@ class WindowDiffusionIndex:
         eps_f = torch.finfo(dtype).tiny
 
         if kernel is not None:
-            k_mat = _as_dtype(kernel, dtype).clamp_min(eps_f)
+            k_mat = _as_dtype(kernel, dtype)
         else:
             inv_win = 1.0 / float(max(window, 1))
             pos_grid = ((torch.arange(window, device=device, dtype=dtype) + 1.0) * inv_win)
@@ -740,7 +742,17 @@ class WindowDiffusionIndex:
                         row[cm], rq[cm], re[cm], te[cm], de[cm], le[cm]
                     )
                     if row_c.numel() > 0:
-                        mass_c = torch.sqrt(k_mat[rq_c, te_c] * k_mat[re_c, te_c]) * strength[rq_c, re_c]
+                        mass_c = cross_event_weight(k_mat, strength, rq_c, re_c, te_c)
+
+        # Context includes all observed source relations before any candidate budget.
+        context_rows = context_slot = empty_l
+        if precomputed_local is None and src_sorted is not None and (use_same or use_cross):
+            groups, _ = win_topo["subject_relation"]
+            context_rows, context_slot = expand_ranges(groups // num_rels, q_subject)
+            if not (use_same and use_cross):
+                same_group = groups[context_slot] % num_rels == q_relation[context_rows]
+                keep = same_group if use_same else ~same_group
+                context_rows, context_slot = context_rows[keep], context_slot[keep]
 
         # Per-channel (1 - mass_eps) truncation on Cross-Relation candidate facets (`row_c -> row_cf`)
         cross_tail_mass = empty_f.new_zeros(num_pairs)
@@ -973,6 +985,8 @@ class WindowDiffusionIndex:
         )
 
         return {
+            "context_rows": context_rows,
+            "context_slot": context_slot,
             "row_s": row_s,
             "dst_s": dst_s,
             "te_s": te_s,

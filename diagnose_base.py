@@ -11,7 +11,7 @@ def diagnose_base(trainer, loader):
     model, loss = trainer.model, trainer.loss_composer
     comp, decoder = model.inductive_composer, model.ent_decoder
     if not (comp.use_memory_facets and comp.use_same_channel and comp.use_range_basis
-            and comp.use_role_prototype and comp.role_facets and not comp.single_composed_vector_decoder):
+            and comp.role_facets and not comp.single_composed_vector_decoder):
         raise ValueError("Expected the Full Same + Range mixture")
     if not loss.mask_true_answers or loss.complementary_base_loss or loss.rel_weight or any(loss.auxiliary_weights.values()):
         raise ValueError("Expected filtered Post + optional standard Base and Range objectives")
