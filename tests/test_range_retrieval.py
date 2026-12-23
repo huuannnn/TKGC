@@ -110,6 +110,31 @@ class FunctionalModelTests(unittest.TestCase):
                                         torch.autograd.grad(full.square().sum(), inputs), strict=True):
                 torch.testing.assert_close(actual, expected)
 
+    def test_update_conditioned_transition_geometry_and_controls(self):
+        with torch.random.fork_rng():
+            torch.manual_seed(17)
+            project = self.ns['spherical_project']
+            x, y = project(torch.randn(2, 5, 8, dtype=torch.double))
+            for sphere, l2 in ((True, False), (False, False), (False, True)):
+                with self.subTest(sphere=sphere, l2=l2):
+                    layer = self.ns['StateTransitionGate'](
+                        8, spherical_manifold=sphere, euclidean_l2_norm=l2
+                    ).double().eval()
+                    change = y - (x * y).mean(-1, keepdim=True) * x if sphere else y - x
+                    wx, wy, wv = layer.update_proj.weight.chunk(3, dim=1)
+                    u = x @ wx.T + y @ wy.T + change @ wv.T + layer.update_proj.bias
+                    gx, gu = layer.update_gate.weight.chunk(2, dim=1)
+                    step = u * torch.sigmoid(x @ gx.T + u @ gu.T + layer.update_gate.bias)
+                    if sphere:
+                        step = step - (step * x).mean(-1, keepdim=True) * x
+                    expected = project(x + step) if sphere or l2 else x + step
+                    actual = layer(x, y)
+                    torch.testing.assert_close(actual, expected)
+                    if sphere:
+                        self.assertTrue(((actual * x).sum(-1) > 0).all())
+                        with patch.object(layer.update_gate, 'forward', return_value=torch.full_like(x, -torch.inf)):
+                            torch.testing.assert_close(layer(x, y), x, rtol=0, atol=0)
+
     def test_rgcn_registered_weights_and_reset(self):
         with torch.random.fork_rng():
             torch.manual_seed(7)
@@ -606,7 +631,7 @@ class SnapshotReuseTests(unittest.TestCase):
             table, rel, _, aux = model.encode_history(graphs, times, t, graphs, times)
             self.assertEqual(aux['evidence_log_kernel'].shape[1], 3)
             gradients = torch.autograd.grad(rel[:, 0].sum(),
-                                            (table, model.evolution.entity_time_gate.gate_proj.weight))
+                                            (table, *model.evolution.entity_time_gate.parameters()))
             for grad in gradients:
                 self.assertTrue(torch.isfinite(grad).all() and grad.norm() > 0)
             with torch.no_grad():
@@ -693,7 +718,7 @@ class SnapshotReuseTests(unittest.TestCase):
                 base = trainer._last_auxiliary['comp_pair_ent_score']
                 torch.testing.assert_close(base, eta @ table.T / math.sqrt(table.size(1)))
                 # Isolate the candidate-side gradient by fixing the query.
-                grad, = torch.autograd.grad((eta.detach() @ table.T).sum(), model.evolution.entity_time_gate.gate_proj.weight)
+                grad, = torch.autograd.grad((eta.detach() @ table.T).sum(), model.evolution.entity_time_gate.update_gate.weight)
                 self.assertTrue(torch.isfinite(grad).all())
                 self.assertGreater(grad.norm().item(), 0.)
 
@@ -1304,7 +1329,9 @@ class RangeTests(unittest.TestCase):
                 tangent = z - (z * base).mean(1, keepdim=True) * base
                 key = (base + tangent) / (1 + tangent.square().mean(1, keepdim=True)).sqrt()
                 radius = math.sqrt(comp.dim)
-                query = rel + comp.range_shift(p3_reference(comp, rel, rel, ent[[0, 3]]))
+                direction = p3_reference(comp, rel, rel, ent[[0, 3]])
+                w_eta, w_dir = comp.range_query.weight.split(comp.dim, dim=1)
+                query = rel @ w_eta.T + direction @ w_dir.T + comp.range_query.bias
                 torch.testing.assert_close(packed_q, query)
                 torch.testing.assert_close(packed_k, key)
                 rows = torch.tensor([0, 0, 1])
@@ -2284,11 +2311,14 @@ class RangeTests(unittest.TestCase):
             )
             self.assertEqual(cnt, 1)
             grads = torch.autograd.grad(range_loss, (
-                comp.range_shift.weight, comp.kernel_potential[0].weight,
+                comp.range_query.weight, comp.range_query.bias, comp.kernel_potential[0].weight,
                 comp.kernel_potential[-1].weight, ent,
             ), retain_graph=True)
             for grad in grads:
                 self.assertTrue(grad.isfinite().all() and grad.norm() > 0)
+
+            for block in grads[0].split(comp.dim, dim=1):
+                self.assertGreater(block.norm().item(), 0)
 
             # 3. Verify full-sphere Base + Facet mixture decoding consistency (dense == sparse, sum_o P == 1)
             evolved = diag['entity_state']
