@@ -156,7 +156,7 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
         manipulation_check_metric="max_candidate_norm_sd_err",
         primary_evidence_metric="post_mrr",
         expected_mechanistic_signature=(
-            "Candidate radius on S_d (~1e-7 err), zero polar message latitude, rho_transport = 1.0, beta_tilt < 1."
+            "Candidate radius on S_d (~1e-7 err), zero polar message latitude, rho_transport = 1.0."
         ),
         is_reference=True,
     )
@@ -410,23 +410,15 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
             model_overrides={"inductive_kwargs": {"use_cold_subject_anchoring": False}},
         ),
         AblationSpec(
-            variant_id="C7_no_repeat_ortho_tilting",
-            display_name="w/o Repeat-Pole Orthogonal Deflation in Tilting",
+            variant_id="C7_projected_peer_query",
+            display_name="Peer energy with a contracted repeat-orthogonal query",
             contribution_group="C3: Retrieval & Tilting",
-            research_hypothesis=(
-                "Projecting eta_0(q) orthogonal to the in-window same-relation mean pole Pi_{mu_hat_same(q)}^perp(eta_0(q)) "
-                "may reduce repeat bias in Peer retrieval. Range retains its learned spherical transition."
-            ),
+            research_hypothesis="Test projected Peer queries against the shared Base query.",
             target_regimes=("new_tail", "repeat_in_window"),
-            manipulation_check_metric="eta_perp_deflation_norm_mean",
+            manipulation_check_metric="query_tilting_beta_mean",
             primary_evidence_metric="new_tail_mrr",
-            expected_mechanistic_signature="Peer tilting uses eta_0 before contraction. The gate retains its sojourn vector.",
-            model_overrides={
-                "inductive_kwargs": {
-                    "use_repeat_orthogonal_tilting": False,
-                    "use_repeat_orthogonal_gate_input": False,
-                }
-            },
+            expected_mechanistic_signature="Only Peer uses a projected, unit-ball query.",
+            model_overrides={"inductive_kwargs": {"use_repeat_orthogonal_tilting": True}},
         ),
         AblationSpec(
             variant_id="C7a_ortho_vec_in_gate",
@@ -442,7 +434,6 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
             expected_mechanistic_signature="Feeds eta_perp(q) instead of same_sojourn_emb into scale_gate and conc_head.",
             model_overrides={
                 "inductive_kwargs": {
-                    "use_repeat_orthogonal_tilting": True,
                     "use_repeat_orthogonal_gate_input": True,
                 }
             },
@@ -467,25 +458,23 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
             },
         ),
         AblationSpec(
-            variant_id="C8_unbounded_raw_tilt",
-            display_name="Peer Tilting without Unit-Ball Contraction",
+            variant_id="C8_projected_peer_without_contraction",
+            display_name="Peer energy with a repeat-orthogonal query",
             contribution_group="C3: Retrieval & Tilting",
-            research_hypothesis=(
-                "Tilting Triad Arm 1: Without unit-ball contraction eta_perp / sqrt(1 + ||eta_perp||_2^2), large "
-                "||eta_perp||_2 loosens the conditional basis TV bound and can overwhelm historical frequency priors."
-            ),
+            research_hypothesis="Compare repeat-pole projection with and without contraction against C7.",
             target_regimes=("new_tail", "unseen_pair"),
             manipulation_check_metric="query_tilting_beta_mean",
-            primary_evidence_metric="tilted_tv_bound_median",
-            expected_mechanistic_signature="query_tilting_beta_mean unbounded (>= 0, often > 1 after training); looser TV bound.",
-            model_overrides={"inductive_kwargs": {"use_exponential_tilting": True, "use_unit_ball_tilting": False}},
+            primary_evidence_metric="new_tail_mrr",
+            expected_mechanistic_signature="Peer uses the projected query at its original scale.",
+            model_overrides={"inductive_kwargs": {"use_repeat_orthogonal_tilting": True,
+                                                  "use_unit_ball_tilting": False}},
         ),
         AblationSpec(
             variant_id="C9_no_exponential_tilting",
             display_name="No Exponential Tilting (eta_tilt = 0, Historical Prior Only)",
             contribution_group="C3: Retrieval & Tilting",
             research_hypothesis=(
-                "Tests Peer tilting and directional Range retrieval with its conditional loss "
+                "Tests Peer neural energy and directional Range retrieval with its conditional loss "
                 "against kernel-weighted historical priors."
             ),
             target_regimes=("new_tail", "unseen_pair"),
@@ -1316,7 +1305,7 @@ class AblationMechanismCollector:
                 if "query_tilting_beta" in aux:
                     tilted_beta_list.append(aux["query_tilting_beta"].detach().to(torch.float64).cpu().numpy())
 
-                # Reference relation bridge basis tilt only. This is not the directional Range distribution.
+                # Historical basis counterfactual only. Neither Peer nor Range uses this distribution.
                 if (
                     comp is not None
                     and ent_state is not None

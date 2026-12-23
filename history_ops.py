@@ -229,7 +229,7 @@ class RangeScores:
 
 
 class WindowDiffusionIndex:
-    """Relation-Transition Kernel Basis Index (`O(|E_K| + U_K log U_K)`, zero k-hop graph walks).
+    """Historical basis and Peer path index.
 
     Mathematical Formulation:
     -------------------------
@@ -238,7 +238,7 @@ class WindowDiffusionIndex:
        `Z_{r'}(t) = sum_{o in E} M_{r'}(o | t)`. Defining `R_avail(t) = {r' : Z_{r'}(t) > 0}`,
        the empirical target distribution is defined strictly for `r' in R_avail(t)`:
            `P_{r'}(o | t) = M_{r'}(o | t) / Z_{r'}(t)`.
-    The following basis compression and tilt apply to the relation bridge.
+    The following basis compression applies to the relation bridge.
     RangeScores uses the complete rd_struct before any basis pruning.
     2. **Conditional `(1 - epsilon)`-Mass Truncation (`_truncate_by_mass`)**:
        For `r' in R_avail(t)`, retains the minimal positive-mass prefix `B_{r'}` reaching `1 - epsilon`
@@ -246,12 +246,8 @@ class WindowDiffusionIndex:
            `P_tilde_{r'}(o | t) = P_{r'}(o | t) 1[o in B_{r'}] / P_{r'}(B_{r'})`
        with exact conditional total-variation error:
            `||P_{r'} - P_tilde_{r'}||_TV = 1 - P_{r'}(B_{r'}) = eps_tilde_{r'}`.
-    3. **Repeat-Pole Orthogonal Unit-Ball Exponential Tilting with Non-Vacuous TV Bound**:
-       Using neural edge strengths restricted to retained historical bridge relations and
-       unit-ball repeat-orthogonal tilting parameter `eta_tilt(q) = eta_perp(q) / sqrt(1 + ||eta_perp(q)||_2^2)`
-       (`beta_tilt(q) = ||eta_tilt(q)||_2 in [0, 1)`), candidates in `B_{r^*}` are reweighted via
-       `w_q(o) = exp(<eta_tilt(q), e_hat_o(t)> / sqrt(d))`, matching `ConvTransE`'s `1 / sqrt(d)` scaling and satisfying:
-           `||P_{q, r^*} - P_tilde_{q, r^*}||_TV <= (eps_tilde_{r^*} * exp(2 * beta_tilt(q))) / ((1 - eps_tilde_{r^*}) + eps_tilde_{r^*} * exp(2 * beta_tilt(q))) < (e^2 * eps_tilde_{r^*}) / (1 + (e^2 - 1) * eps_tilde_{r^*})`.
+    3. Peer walks and fallback relation bridges supply paths. The composer pools
+       paths by (query, object) before neural scoring and support selection.
     """
 
     def __init__(self, max_entries: int = 2048, max_cache_bytes: int = 768 * 1024**2):
@@ -286,6 +282,7 @@ class WindowDiffusionIndex:
         mass_eps: float,
         max_k: int,
         *payloads: torch.Tensor,
+        support_only: bool = False,
     ) -> tuple[torch.Tensor, ...]:
         """Conditional `(1 - mass_eps)` truncation strictly on positive-mass support (`Z_g > 0`).
 
@@ -293,22 +290,18 @@ class WindowDiffusionIndex:
         strictly for every active group, retains the minimal prefix reaching `1 - mass_eps`
         (bounded by `max_k`), and returns **renormalized** probabilities `p_tilde_keep` summing
         to `1.0` per active group along with truncated `tail_mass = 1 - P_g(B_g) in [0, 1)`.
+        With support_only, return original indices and omitted mass without reweighting.
         """
-        if group_ids.numel() == 0:
-            empty_l = group_ids.new_empty(0)
-            empty_f = masses.new_empty(0)
-            tail = masses.new_zeros(num_groups)
-            return (empty_l, empty_f, tail, *(pl.new_empty(0) for pl in payloads))
-
-        pos = masses > 0
+        pos = torch.where(masses > 0)[0]
         group_ids = group_ids[pos]
         if group_ids.numel() == 0:
             empty_l = group_ids.new_empty(0)
             empty_f = masses.new_empty(0)
             tail = masses.new_zeros(num_groups)
+            if support_only:
+                return empty_l, tail
             return (empty_l, empty_f, tail, *(pl.new_empty(0) for pl in payloads))
         masses = masses[pos]
-        payloads = tuple(pl[pos] for pl in payloads)
 
         perm = group_sort_perm_desc(group_ids, masses)
         g = group_ids[perm].contiguous()
@@ -322,7 +315,7 @@ class WindowDiffusionIndex:
         grp_tot = m.new_zeros(num_groups).index_add(0, g, m)
         p = m / grp_tot[g]
 
-        global_csum = p.cumsum(0)
+        global_csum = p.cumsum(0, dtype=torch.float64 if support_only else p.dtype)
         first_idx = grp_offsets.clamp(max=max(p.numel() - 1, 0))
         base_csum = global_csum[first_idx] - p[first_idx]
         grp_csum = global_csum - base_csum[g]
@@ -332,6 +325,11 @@ class WindowDiffusionIndex:
         keep = (rank == 0) | ((prev_csum < threshold) & (rank < int(max_k)))
 
         g_keep = g[keep].contiguous()
+        selected = pos[perm[keep]]
+        if support_only:
+            # Peer needs indices only. Its live logits are normalized on retained objects.
+            discarded = p.new_zeros(num_groups).index_add(0, g[~keep], p[~keep])
+            return selected, discarded
         p_raw_keep = p[keep]
         kept_prob = p.new_zeros(num_groups).index_add(0, g_keep, p_raw_keep)
         # Renormalize strictly over B_g so sum_{o in B_g} P_tilde_g(o) == 1.0 identically
@@ -344,7 +342,7 @@ class WindowDiffusionIndex:
             g_keep,
             p_tilde_keep,
             tail_mass,
-            *(pl[perm][keep] for pl in payloads),
+            *(pl[selected] for pl in payloads),
         )
 
     @torch.no_grad()
@@ -530,10 +528,6 @@ class WindowDiffusionIndex:
             )
             cnt_top = torch.bincount(top_rel, minlength=num_rels)
             avail_rel_mask = (cnt_top > 0) & (rel_total_mass > 0)
-            rk_top = (
-                torch.arange(top_rel.numel(), device=device)
-                - (cnt_top.cumsum(0) - cnt_top)[top_rel]
-            )
             max_cnt_top = int(cnt_top.max().item()) if top_rel.numel() > 0 else 0
             role_topo = {
                 "n_u": n_u,
@@ -549,8 +543,6 @@ class WindowDiffusionIndex:
                 "top_prob": top_prob,
                 "top_dst": top_dst,
                 "top_idx": top_idx,
-                "cnt_top": cnt_top,
-                "rk_top": rk_top,
                 "max_cnt_top": max_cnt_top,
             }
 
@@ -613,159 +605,6 @@ class WindowDiffusionIndex:
 
         return {**topo, "role_topo": role_topo, "peer_topo": peer_topo}
 
-    @staticmethod
-    def _select_query_aligned_basis(
-        role_topo: dict,
-        req_pairs: torch.Tensor,
-        req_rels: torch.Tensor,
-        req_weights: torch.Tensor,
-        query_eta: torch.Tensor,
-        ent_norm: torch.Tensor,
-        k_per_req: int,
-        num_rels: int,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Exponentially Tilted Query-Aligned Basis Retrieval in tiled `O(|P| * M * B_r)` batched GEMM.
-
-        Given truncated relation target prior `P_tilde_{r^*}(o | t)` over `o in B_{r^*}` and neural
-        query natural parameter `eta_0(p)`, tilts `P_tilde_{r^*}` by `<eta_0(p), e_hat_o(t)> / sqrt(d)`:
-            `log w(o | p, r^*) = log P_tilde_{r^*}(o | t) + <eta_0(p), e_hat_o(t)> / sqrt(d)`
-        and returns the top-`k_per_req` tilted basis candidates, their normalized tilted probabilities,
-        and their exact pre-tilt prior mass `req_weight * P_tilde_{r^*}(o | t)`.
-        """
-        device = req_pairs.device
-        dtype = ent_norm.dtype
-        eps_f = torch.finfo(dtype).tiny
-        n_req = req_pairs.numel()
-        if n_req == 0 or k_per_req <= 0 or role_topo["max_cnt_top"] == 0:
-            empty_l = torch.empty(0, device=device, dtype=torch.long)
-            empty_f = torch.empty(0, device=device, dtype=dtype)
-            return empty_l, empty_l, empty_l, empty_f, empty_f
-
-        d = ent_norm.size(-1)
-        inv_sqrt_d = 1.0 / math.sqrt(float(d))
-        top_rel = role_topo["top_rel"]
-        cnt_top = role_topo["cnt_top"]
-        rk_top = role_topo["rk_top"]
-        b_max = int(role_topo["max_cnt_top"])
-
-        # Lazily materialize padded per-relation basis tables once per window forward
-        pad_tables = role_topo.get("_pad_tables")
-        if pad_tables is None:
-            rel_dst_pad = torch.zeros(num_rels, b_max, device=device, dtype=torch.long)
-            rel_idx_pad = torch.zeros(num_rels, b_max, device=device, dtype=torch.long)
-            rel_prob_pad = ent_norm.new_zeros(num_rels, b_max)
-            rel_logp_pad = ent_norm.new_full((num_rels, b_max), -torch.inf)
-            rel_dst_pad = rel_dst_pad.index_put((top_rel, rk_top), role_topo["top_dst"])
-            rel_idx_pad = rel_idx_pad.index_put((top_rel, rk_top), role_topo["top_idx"])
-            top_prob_dt = _as_dtype(role_topo["top_prob"], dtype)
-            rel_prob_pad = rel_prob_pad.index_put((top_rel, rk_top), top_prob_dt)
-            rel_logp_pad = rel_logp_pad.index_put((top_rel, rk_top), top_prob_dt.clamp_min(eps_f).log())
-            pad_tables = (rel_dst_pad, rel_idx_pad, rel_prob_pad, rel_logp_pad)
-            role_topo["_pad_tables"] = pad_tables
-        else:
-            rel_dst_pad, rel_idx_pad, rel_prob_pad, rel_logp_pad = pad_tables
-
-        ur, inv_r = torch.unique(req_rels, return_inverse=True)
-        cnt_q = torch.bincount(inv_r, minlength=ur.numel())
-        ord_q = torch.argsort(inv_r)
-        inv_sorted = inv_r[ord_q]
-        q_rk = torch.arange(n_req, device=device) - (cnt_q.cumsum(0) - cnt_q)[inv_sorted]
-
-        q_tile = 16
-        tile_of_req = q_rk // q_tile
-        slot_in_tile = q_rk % q_tile
-        tiles_per_rel = (cnt_q + q_tile - 1) // q_tile
-        rel_tile_off = tiles_per_rel.cumsum(0) - tiles_per_rel
-        tile_rel_id = torch.repeat_interleave(ur, tiles_per_rel)
-        total_tiles = tile_rel_id.numel()
-        if total_tiles == 0:
-            empty_l = torch.empty(0, device=device, dtype=torch.long)
-            empty_f = torch.empty(0, device=device, dtype=dtype)
-            return empty_l, empty_l, empty_l, empty_f, empty_f
-
-        flat_tile_id = rel_tile_off[inv_sorted] + tile_of_req
-        tile_bcnt = cnt_top[tile_rel_id]
-
-        ord_pairs = req_pairs[ord_q]
-        ord_weights = _as_dtype(req_weights[ord_q], dtype)
-
-        q_tiled = ent_norm.new_zeros(total_tiles, q_tile, d)
-        q_tiled = q_tiled.index_put((flat_tile_id, slot_in_tile), _as_dtype(query_eta[ord_pairs], dtype))
-        req_idx_tiled = torch.full((total_tiles, q_tile), -1, device=device, dtype=torch.long)
-        req_idx_tiled = req_idx_tiled.index_put((flat_tile_id, slot_in_tile), torch.arange(n_req, device=device))
-
-        out_pr, out_dst, out_idx, out_mass, out_prior = [], [], [], [], []
-        if b_max <= 64:
-            bounds = [(0, b_max)]
-        else:
-            c1 = 32
-            c2 = min(128, b_max)
-            bounds = [(0, c1), (c1, c2)]
-            if b_max > c2:
-                bounds.append((c2, b_max))
-
-        for lo, hi in bounds:
-            if len(bounds) == 1:
-                m_idx = None
-                r_sub = tile_rel_id
-                q_sub = q_tiled
-                req_sub = req_idx_tiled
-                bcnt_sub = tile_bcnt
-            else:
-                m_idx = torch.nonzero((tile_bcnt > lo) & (tile_bcnt <= hi), as_tuple=False).squeeze(-1)
-                if m_idx.numel() == 0:
-                    continue
-                r_sub = tile_rel_id[m_idx]
-                q_sub = q_tiled[m_idx]
-                req_sub = req_idx_tiled[m_idx]
-                bcnt_sub = tile_bcnt[m_idx]
-
-            dst_sub = rel_dst_pad[r_sub, :hi]
-            idx_sub = rel_idx_pad[r_sub, :hi]
-            prob_sub = rel_prob_pad[r_sub, :hi]
-            logp_sub = rel_logp_pad[r_sub, :hi]
-
-            k_emb = ent_norm[dst_sub]  # [T_b, hi, d]
-            log_post = (
-                torch.bmm(q_sub, k_emb.transpose(1, 2)) * inv_sqrt_d
-                + logp_sub[:, None, :]
-            )  # [T_b, q_tile, hi]
-            post_prob = torch.softmax(log_post, dim=-1)
-
-            tk = min(int(k_per_req), hi)
-            top_p, top_pos = torch.topk(post_prob, k=tk, dim=-1)
-            valid_slot = (req_sub[:, :, None] >= 0) & (
-                top_pos < bcnt_sub[:, None, None]
-            ) & (top_p > eps_f)
-
-            req_ord_sel = req_sub[:, :, None].expand(-1, -1, tk)[valid_slot]
-            if req_ord_sel.numel() == 0:
-                continue
-            dst_sel = dst_sub[:, None, :].expand(-1, q_tile, -1).gather(-1, top_pos)[valid_slot]
-            idx_sel = idx_sub[:, None, :].expand(-1, q_tile, -1).gather(-1, top_pos)[valid_slot]
-            prior_p_sel = prob_sub[:, None, :].expand(-1, q_tile, -1).gather(-1, top_pos)[valid_slot]
-            prob_sel = top_p[valid_slot]
-
-            w_sel = ord_weights[req_ord_sel]
-            out_pr.append(ord_pairs[req_ord_sel])
-            out_dst.append(dst_sel)
-            out_idx.append(idx_sel)
-            out_mass.append(w_sel * prob_sel)
-            out_prior.append(w_sel * prior_p_sel)
-
-        if not out_pr:
-            empty_l = torch.empty(0, device=device, dtype=torch.long)
-            empty_f = torch.empty(0, device=device, dtype=dtype)
-            return empty_l, empty_l, empty_l, empty_f, empty_f
-
-        return (
-            torch.cat(out_pr),
-            torch.cat(out_dst),
-            torch.cat(out_idx),
-            torch.cat(out_mass),
-            torch.cat(out_prior),
-        )
-
     @torch.no_grad()
     def match_queries(
         self,
@@ -782,9 +621,6 @@ class WindowDiffusionIndex:
         *,
         kernel: torch.Tensor | None = None,
         relation_strength: torch.Tensor,
-        query_eta: torch.Tensor | None = None,
-        query_sub_tilt: torch.Tensor | None = None,
-        ent_norm: torch.Tensor | None = None,
         mass_eps: float = 0.05,
         diffused_rel_topk: int = 3,
         use_cross: bool = True,
@@ -795,7 +631,7 @@ class WindowDiffusionIndex:
         precomputed_local: dict | None = None,
         range_selection: tuple | None = None,
     ) -> dict:
-        """Retrieve candidate entities across 4 temporal evidence channels (`0` k-hop entity walks).
+        """Retrieve candidate entities across four temporal evidence channels.
 
         Channels:
           - Channel 0 (`same`): Direct 1-hop same-relation events `(s, r, o, tau)` weighted by `K_r(tau | t)`.
@@ -803,7 +639,7 @@ class WindowDiffusionIndex:
             `sqrt(K_r(tau | t) * K_{r'}(tau | t)) * strength(r, r')`.
           - Channel 2 (`bridge` / `peer`): Kernel-weighted Bipartite Peer Co-Transition Bridge
             `(s, r') --[anchor x]--> (r', x) --[peer s' != s]--> (s', r) --[novel o]--> o`
-            with exact anti-hub degree normalization, canonical `1/sqrt(d)` exponential tilting, and fallback
+            with structural path weights and fallback
             to the available neural relation bridge for queries without active 3-hop peer paths.
           - Channel 3 (`range`): Subject-conditioned retrieval over all historical targets of r.
         """
@@ -890,46 +726,27 @@ class WindowDiffusionIndex:
                 row_c * num_entities + dst_c, return_inverse=True
             )
             n_poc = po_key_c.numel()
-            if n_poc > num_pairs * max(int(cross_facets), 1):
-                agg_mc = mass_c.new_zeros(n_poc).index_add(0, po_inv_c, mass_c)
-                u_rc = po_key_c // num_entities
-                _, _, cross_tail_mass, keep_grp_c = self._truncate_by_mass(
-                    u_rc,
-                    agg_mc,
-                    num_pairs,
-                    mass_eps,
-                    max(int(cross_facets), 1),
-                    torch.arange(n_poc, device=device),
-                )
-                keep_mask_c = torch.zeros(n_poc, device=device, dtype=torch.bool)
-                keep_mask_c = keep_mask_c.index_fill(0, keep_grp_c, True)
-                ev_keep_c = keep_mask_c[po_inv_c]
-                row_cf, dst_cf, te_cf, rq_cf, re_cf, lag_cf, mass_cf = (
-                    row_c[ev_keep_c],
-                    dst_c[ev_keep_c],
-                    te_c[ev_keep_c],
-                    rq_c[ev_keep_c],
-                    re_c[ev_keep_c],
-                    lag_c[ev_keep_c],
-                    mass_c[ev_keep_c],
-                )
-            else:
-                row_cf, dst_cf, te_cf, rq_cf, re_cf, lag_cf, mass_cf = (
-                    row_c, dst_c, te_c, rq_c, re_c, lag_c, mass_c
-                )
+            # Rank distinct objects per query. A large neighborhood must not borrow
+            # budget from other queries in the same snapshot.
+            agg_mc = mass_c.new_zeros(n_poc).index_add(0, po_inv_c, mass_c)
+            keep_grp_c, cross_tail_mass = self._truncate_by_mass(
+                po_key_c // num_entities, agg_mc, num_pairs, mass_eps, cross_facets,
+                support_only=True,
+            )
+            keep_mask_c = torch.zeros(n_poc, device=device, dtype=torch.bool)
+            ev_keep_c = keep_mask_c.index_fill(0, keep_grp_c, True)[po_inv_c]
+            row_cf, dst_cf, te_cf, rq_cf, re_cf, lag_cf, mass_cf = (
+                v[ev_keep_c] for v in (row_c, dst_c, te_c, rq_c, re_c, lag_c, mass_c)
+            )
         else:
             row_cf = dst_cf = te_cf = rq_cf = re_cf = lag_cf = empty_l
             mass_cf = empty_f
 
-        # 2. Neural Relation Bridge & Exponentially Tilted Basis Retrieval over B_{r^*}
+        # 2. Structural Peer evidence. The composer scores unique objects before applying the Peer budget.
         role_topo = win_topo["role_topo"]
         srd_key = win_topo["srd_key"]
-        row_b = dst_b = rd_idx_b = empty_l
-        mass_b = prior_b = empty_f
-        peer_walk_ps_pair = peer_walk_ps_s = peer_walk_ps_idx = empty_l
-        peer_walk_po_idx = peer_walk_po_key = peer_walk_po_pair = peer_walk_po_obj = empty_l
-        peer_walk_anc_w = empty_f
-        peer_walk_num_po = 0
+        row_b = dst_b = rd_idx_b = peer_source = empty_l
+        prior_b = empty_f
         row_r = dst_r = rd_idx_r = empty_l
         mass_r = empty_f
         peer_anc_tail_mass = empty_f.new_zeros(num_pairs)
@@ -947,28 +764,10 @@ class WindowDiffusionIndex:
 
             # Strictly require R_avail(t) != empty before invoking basis or relation bridge channels
             if n_avail_rels > 0 and top_rel.numel() > 0:
-                rk_r = role_topo["rk_top"]
-                use_spherical_align = (
-                    query_eta is not None and ent_norm is not None
-                )
-                use_peer_sub_align = (
-                    query_sub_tilt is not None and ent_norm is not None
-                )
-                # (A) Kernel-Weighted Bipartite Peer Co-Transition Bridge + Available-Support Relation Fallback (Channel 2)
                 has_any_local = (row_s.numel() > 0) or (row_c.numel() > 0)
                 if use_basis and basis_facets > 0 and has_any_local:
                     peer_topo = win_topo.get("peer_topo")
                     has_peer_cands = torch.zeros(num_pairs, device=device, dtype=torch.bool)
-                    (
-                        pr_b_parts,
-                        cand_idx_parts,
-                        cand_mass_parts,
-                        cand_prior_parts,
-                    ) = ([], [], [], [])
-
-                    # (A.1) 3-Hop Bipartite Peer Co-Transition: (s, r') -> x <- (s', r') => (s', r) -> novel o
-                    #       Prioritizes exact same-relation co-action `(s, r) -> x <- (s', r)` and blends
-                    #       cross-relation anchors `(s, r') -> x` weighted once by `strength(r, r')` (already in `mass_cf`).
                     if peer_topo is not None and (row_s.numel() > 0 or row_cf.numel() > 0):
                         anc_row_l, anc_rel_l, anc_obj_l, anc_w_l = [], [], [], []
                         if row_s.numel() > 0:
@@ -1013,7 +812,7 @@ class WindowDiffusionIndex:
                                     peer_s = peer_s[valid_peer]
                                     w_peer = kp_prob[r2_idx][valid_peer] * peer_topo["ro_peer_prob"][p2_pos][valid_peer]
 
-                                    # Deduplicate `(query_pair, peer_s)` across shared anchors, tilt on S_d by `<q_sub_tilt, e_hat_{s'}> / sqrt(d)`,
+                                    # Deduplicate `(query_pair, peer_s)` across shared anchors
                                     # and apply conditional (1 - mass_eps) truncation within max_facets budget
                                     ps_key, ps_inv = torch.unique(
                                         p_pair * num_entities + peer_s, return_inverse=True
@@ -1022,30 +821,8 @@ class WindowDiffusionIndex:
                                     u_ppair = ps_key // num_entities
                                     u_peers = ps_key % num_entities
 
-                                    if use_peer_sub_align:
-                                        inv_sqrt_d_p = 1.0 / math.sqrt(float(ent_norm.size(-1)))
-                                        sub_tilt_dot = (
-                                            _as_dtype(query_sub_tilt[u_ppair], dtype) * ent_norm[u_peers]
-                                        ).sum(dim=-1) * inv_sqrt_d_p
-                                        log_ps_tilt = ps_w.clamp_min(eps_f).log() + sub_tilt_dot
-                                        max_lp = log_ps_tilt.new_full((num_pairs,), -torch.inf).scatter_reduce(
-                                            0, u_ppair, log_ps_tilt, reduce="amax", include_self=True
-                                        )
-                                        max_lp = torch.where(
-                                            torch.isfinite(max_lp), max_lp, torch.zeros_like(max_lp)
-                                        )
-                                        ps_tilt_w = (log_ps_tilt - max_lp[u_ppair]).exp()
-                                    else:
-                                        ps_tilt_w = ps_w
-
-                                    sp_pair, sp_prob, peer_sub_tail_mass, sp_s, sp_anc_w = self._truncate_by_mass(
-                                        u_ppair,
-                                        ps_tilt_w,
-                                        num_pairs,
-                                        mass_eps,
-                                        max_facets,
-                                        u_peers,
-                                        ps_w,
+                                    sp_pair, sp_prob, peer_sub_tail_mass, sp_s = self._truncate_by_mass(
+                                        u_ppair, ps_w, num_pairs, mass_eps, max_facets, u_peers,
                                     )
                                     peer_sr_req = sp_s * num_rels + q_relation[sp_pair]
 
@@ -1053,7 +830,6 @@ class WindowDiffusionIndex:
                                     r3_idx, p3_pos = expand_ranges(peer_topo["sr_keys"], peer_sr_req)
                                     if r3_idx.numel() > 0:
                                         c_pair = sp_pair[r3_idx]
-                                        c_anc_w = sp_anc_w[r3_idx] * peer_topo["sr_obj_prob"][p3_pos]
                                         c_obj = peer_topo["sr_obj"][p3_pos]
                                         c_w = sp_prob[r3_idx] * peer_topo["sr_obj_prob"][p3_pos]
                                         c_rd = peer_topo["sr_rd_idx"][p3_pos]
@@ -1070,66 +846,13 @@ class WindowDiffusionIndex:
 
                                         c_pair = c_pair[nov_p]
                                         if c_pair.numel() > 0:
-                                            c_ps_idx = r3_idx[nov_p]
-                                            c_anc_w = c_anc_w[nov_p]
-                                            c_obj = c_obj[nov_p]
-                                            c_w = c_w[nov_p]
-                                            c_rd = c_rd[nov_p]
+                                            row_b = c_pair
+                                            dst_b = c_obj[nov_p]
+                                            rd_idx_b = c_rd[nov_p]
+                                            prior_b = c_w[nov_p]
+                                            peer_source = sp_s[r3_idx[nov_p]]
+                                            has_peer_cands = has_peer_cands.index_fill(0, row_b, True)
 
-                                            # Aggregate co-transition prior mass M_peer(o | q) per unique (pair, o).
-                                            # All 3-hop paths for (pair, o) share `(q_relation[pair], o)`, so `c_rd` is identical per group.
-                                            po_p_key, po_p_inv = torch.unique(
-                                                c_pair * num_entities + c_obj, return_inverse=True
-                                            )
-                                            n_pop = po_p_key.numel()
-                                            pop_mass = c_w.new_zeros(n_pop).index_add(0, po_p_inv, c_w)
-                                            pop_rd = torch.empty(n_pop, device=device, dtype=torch.long)
-                                            pop_rd = pop_rd.scatter(0, po_p_inv, c_rd)
-                                            pop_pair = po_p_key // num_entities
-                                            pop_obj = po_p_key % num_entities
-
-                                            peer_walk_ps_pair = sp_pair
-                                            peer_walk_ps_s = sp_s
-                                            peer_walk_ps_idx = c_ps_idx
-                                            peer_walk_po_idx = po_p_inv
-                                            peer_walk_po_key = po_p_key
-                                            peer_walk_po_pair = pop_pair
-                                            peer_walk_po_obj = pop_obj
-                                            peer_walk_anc_w = c_anc_w
-                                            peer_walk_num_po = int(n_pop)
-
-                                            pair_tot_pop = pop_mass.new_zeros(num_pairs).index_add(
-                                                0, pop_pair, pop_mass
-                                            )
-                                            pop_prior_mass = pop_mass / pair_tot_pop[pop_pair].clamp_min(eps_f)
-
-                                            # Single canonical exponential tilting normalization over novel peer support:
-                                            #   P_tilde_{q, peer}(o) = Softmax_o(log M_peer(o | q) + <eta_0(q), e_hat_o(t)> / sqrt(d))
-                                            if use_spherical_align:
-                                                inv_sqrt_d = 1.0 / math.sqrt(float(ent_norm.size(-1)))
-                                                tilt_dot = (
-                                                    _as_dtype(query_eta[pop_pair], dtype) * ent_norm[pop_obj]
-                                                ).sum(dim=-1) * inv_sqrt_d
-                                                log_tilted = pop_mass.clamp_min(eps_f).log() + tilt_dot
-                                                max_lt = log_tilted.new_full((num_pairs,), -torch.inf).scatter_reduce(
-                                                    0, pop_pair, log_tilted, reduce="amax", include_self=True
-                                                )
-                                                max_lt = torch.where(
-                                                    torch.isfinite(max_lt), max_lt, torch.zeros_like(max_lt)
-                                                )
-                                                exp_lt = (log_tilted - max_lt[pop_pair]).exp()
-                                                sum_lt = exp_lt.new_zeros(num_pairs).index_add(0, pop_pair, exp_lt)
-                                                pop_final_mass = exp_lt / sum_lt[pop_pair].clamp_min(eps_f)
-                                            else:
-                                                pop_final_mass = pop_prior_mass
-
-                                            has_peer_cands = has_peer_cands.index_fill(0, pop_pair, True)
-                                            pr_b_parts.append(pop_pair)
-                                            cand_idx_parts.append(pop_rd)
-                                            cand_mass_parts.append(pop_final_mass)
-                                            cand_prior_parts.append(pop_prior_mass)
-
-                    # (A.2) Fallback to available neural relation bridge ONLY for local queries without 3-hop peer paths
                     has_same = torch.zeros_like(has_peer_cands).index_fill(0, row_s, True)
                     has_local = has_same.index_fill(0, row_c, True)
                     fallback_mask = has_local & (~has_peer_cands)
@@ -1180,95 +903,21 @@ class WindowDiffusionIndex:
                                 q_bridge_rels = aff_rels[valid_aff]
                                 q_bridge_w = aff_prob[valid_aff]
 
-                                if use_spherical_align:
-                                    fb_pr, fb_o, fb_idx, fb_mass, fb_prior = (
-                                        self._select_query_aligned_basis(
-                                            role_topo,
-                                            q_bridge_pairs,
-                                            q_bridge_rels,
-                                            q_bridge_w,
-                                            query_eta,
-                                            ent_norm,
-                                            k_per_req=max(int(basis_facets), 1),
-                                            num_rels=num_rels,
-                                        )
-                                    )
-                                else:
-                                    kb = rk_r < max(int(basis_facets), 1)
-                                    b_rel, b_dst, b_idx, b_prob = (
-                                        top_rel[kb].contiguous(),
-                                        top_dst[kb],
-                                        top_idx[kb],
-                                        top_prob[kb],
-                                    )
-                                    if b_rel.numel() > 0:
-                                        br_row, pos_bb = expand_ranges(b_rel, q_bridge_rels)
-                                        fb_pr = q_bridge_pairs[br_row]
-                                        fb_o = b_dst[pos_bb]
-                                        fb_idx = b_idx[pos_bb]
-                                        fb_mass = q_bridge_w[br_row] * b_prob[pos_bb]
-                                        fb_prior = fb_mass
-                                    else:
-                                        fb_pr = fb_o = fb_idx = empty_l
-                                        fb_mass = fb_prior = empty_f
+                                # Enumerate the historical relation basis. Exclude self and Same
+                                # before ranking. A shared object can have several bridge relations.
+                                request, pos = expand_ranges(top_rel, q_bridge_rels)
+                                rows, objects = q_bridge_pairs[request], top_dst[pos]
+                                weights = q_bridge_w[request] * top_prob[pos]
+                                valid = (objects != q_subject[rows]) & (weights > 0)
+                                if srd_key.numel():
+                                    keys = (q_subject[rows] * num_rels + q_relation[rows]) * num_entities + objects
+                                    idx = torch.searchsorted(srd_key, keys).clamp_max(srd_key.numel() - 1)
+                                    valid = valid & (srd_key[idx] != keys)
+                                row_b = torch.cat((row_b, rows[valid]))
+                                dst_b = torch.cat((dst_b, objects[valid]))
+                                rd_idx_b = torch.cat((rd_idx_b, top_idx[pos[valid]]))
+                                prior_b = torch.cat((prior_b, weights[valid]))
 
-                                if fb_pr.numel() > 0:
-                                    nov_fb = (fb_o != q_subject[fb_pr]) & (fb_mass > 0)
-                                    if srd_key.numel() > 0:
-                                        cand_srd = (
-                                            q_subject[fb_pr] * num_rels + q_relation[fb_pr]
-                                        ) * num_entities + fb_o
-                                        idx_srd = torch.searchsorted(
-                                            srd_key, cand_srd
-                                        ).clamp(max=srd_key.numel() - 1)
-                                        nov_fb = nov_fb & (srd_key[idx_srd] != cand_srd)
-                                    fb_pr_n = fb_pr[nov_fb]
-                                    if fb_pr_n.numel() > 0:
-                                        pr_b_parts.append(fb_pr_n)
-                                        cand_idx_parts.append(fb_idx[nov_fb])
-                                        cand_mass_parts.append(fb_mass[nov_fb])
-                                        cand_prior_parts.append(fb_prior[nov_fb])
-
-                    if pr_b_parts:
-                        pr_b = torch.cat(pr_b_parts)
-                        cand_idx = torch.cat(cand_idx_parts)
-                        cand_mass = torch.cat(cand_mass_parts)
-                        cand_prior = torch.cat(cand_prior_parts)
-
-                        # Keep each `(pair, rd_idx)` bridge stream intact so every contributing
-                        # `(r^*, o)` carries its own exact continuous lag expectation without argmax/min collapsing.
-                        pidx_key, pidx_inv = torch.unique(
-                            pr_b * role_topo["n_u"] + cand_idx, return_inverse=True
-                        )
-                        n_pidx = pidx_key.numel()
-                        agg_mass = cand_mass.new_zeros(n_pidx).index_add(
-                            0, pidx_inv, cand_mass
-                        )
-                        agg_prior = cand_prior.new_zeros(n_pidx).index_add(
-                            0, pidx_inv, cand_prior
-                        )
-                        u_pr = pidx_key // role_topo["n_u"]
-                        rep_idx = pidx_key % role_topo["n_u"]
-                        u_co = role_topo["u_dst"][rep_idx]
-                        (
-                            row_b,
-                            mass_b,
-                            peer_query_tail_mass,
-                            dst_b,
-                            rd_idx_b,
-                            prior_b,
-                        ) = self._truncate_by_mass(
-                            u_pr,
-                            agg_mass,
-                            num_pairs,
-                            mass_eps,
-                            basis_facets,
-                            u_co,
-                            rep_idx,
-                            agg_prior,
-                        )
-
-        # (B) Range is independent of the compressed relation bridge basis.
         if use_role and role_facets > 0 and role_topo is not None:
             if range_selection is None:
                 raise ValueError("Range requires scores from the directional encoder")
@@ -1311,17 +960,9 @@ class WindowDiffusionIndex:
             "row_b": row_b,
             "dst_b": dst_b,
             "rd_idx_b": rd_idx_b,
-            "mass_b": mass_b,
             "prior_b": prior_b,
-            "peer_walk_ps_pair": peer_walk_ps_pair,
-            "peer_walk_ps_s": peer_walk_ps_s,
-            "peer_walk_ps_idx": peer_walk_ps_idx,
-            "peer_walk_po_idx": peer_walk_po_idx,
-            "peer_walk_po_key": peer_walk_po_key,
-            "peer_walk_po_pair": peer_walk_po_pair,
-            "peer_walk_po_obj": peer_walk_po_obj,
-            "peer_walk_anc_w": peer_walk_anc_w,
-            "peer_walk_num_po": peer_walk_num_po,
+            # Walk rows precede bridge rows. Each walk row has a historical subject.
+            "peer_source": peer_source,
             "row_r": row_r,
             "dst_r": dst_r,
             "rd_idx_r": rd_idx_r,

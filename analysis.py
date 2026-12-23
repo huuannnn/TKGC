@@ -405,40 +405,9 @@ class RelationDynamicsVisualizer:
                     global_history_times,
                 ) = self.trainer._prepare_batch(batch)
 
-                if getattr(self.trainer.model, "ratk", None) is not None:
-                    g_graphs = (
-                        list(global_history)[-self.trainer.model.max_global_len :]
-                        if global_history is not None
-                        else list(history_graphs)[-self.trainer.model.L :]
-                    )
-                    g_times = (
-                        list(global_history_times)[-self.trainer.model.max_global_len :]
-                        if global_history_times is not None
-                        else (list(history_times)[-self.trainer.model.L :] if history_times is not None else None)
-                    )
-                    raw_rel = self.trainer.model.relation_embedding()
-                    init_rel = raw_rel * torch.rsqrt(
-                        raw_rel.square().mean(dim=-1, keepdim=True).clamp_min(1e-12)
-                    )
-                    ent_tbl = getattr(self.trainer.model, "ent_embedding", None)
-                    try:
-                        _rel_raw, aux = self.trainer.model.ratk(
-                            init_rel, g_graphs, g_times, target_time, entity_state=ent_tbl
-                        )
-                    except TypeError:
-                        _rel_raw, aux = self.trainer.model.ratk(init_rel, g_graphs, g_times, target_time)
-                else:
-                    self.trainer.model(
-                        history_graphs=history_graphs,
-                        target_quads=target_quads,
-                        history_times=history_times,
-                        target_time=target_time,
-                        global_history=global_history,
-                        global_history_times=global_history_times,
-                        _return_pair_only=True,
-                    )
-                    aux = getattr(self.trainer.model, "last_auxiliary", None)
-
+                _, _, _, aux = self.trainer.model.encode_history(
+                    history_graphs, history_times, target_time, global_history, global_history_times
+                )
                 if not isinstance(aux, dict) or "joint_expert_weights" not in aux:
                     raise RuntimeError("Model did not expose `GlobalRelationDynamics` `joint_expert_weights`.")
 
@@ -991,39 +960,9 @@ class RelationDynamicsVisualizer:
                     global_history,
                     global_history_times,
                 ) = self.trainer._prepare_batch(batch)
-                if getattr(self.trainer.model, "ratk", None) is not None:
-                    g_graphs = (
-                        list(global_history)[-self.trainer.model.max_global_len :]
-                        if global_history is not None
-                        else list(history_graphs)[-self.trainer.model.L :]
-                    )
-                    g_times = (
-                        list(global_history_times)[-self.trainer.model.max_global_len :]
-                        if global_history_times is not None
-                        else (list(history_times)[-self.trainer.model.L :] if history_times is not None else None)
-                    )
-                    raw_rel = self.trainer.model.relation_embedding()
-                    init_rel = raw_rel * torch.rsqrt(
-                        raw_rel.square().mean(dim=-1, keepdim=True).clamp_min(1e-12)
-                    )
-                    ent_tbl = getattr(self.trainer.model, "ent_embedding", None)
-                    try:
-                        _rel_raw, aux = self.trainer.model.ratk(
-                            init_rel, g_graphs, g_times, target_time, entity_state=ent_tbl
-                        )
-                    except TypeError:
-                        _rel_raw, aux = self.trainer.model.ratk(init_rel, g_graphs, g_times, target_time)
-                else:
-                    self.trainer.model(
-                        history_graphs=history_graphs,
-                        target_quads=target_quads,
-                        history_times=history_times,
-                        target_time=target_time,
-                        global_history=global_history,
-                        global_history_times=global_history_times,
-                        _return_pair_only=True,
-                    )
-                    aux = self.trainer.model.last_auxiliary
+                _, _, _, aux = self.trainer.model.encode_history(
+                    history_graphs, history_times, target_time, global_history, global_history_times
+                )
                 router = _to_numpy(aux["router_probs"])
                 allocation = _to_numpy(aux["joint_expert_weights"]).sum(axis=1)
                 active = (

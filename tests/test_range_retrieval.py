@@ -113,14 +113,49 @@ class FunctionalModelTests(unittest.TestCase):
     def test_rgcn_registered_weights_and_reset(self):
         with torch.random.fork_rng():
             torch.manual_seed(7)
-            conv = self.ns['RGCNConv'](4, 6, 3, num_bases=2, relation_dim=5, bias=True).double()
+            conv = self.ns['RGCNConv'](4, 6, 3, relation_dim=5).double()
             params = dict(conv.named_parameters())
             conv.reset_parameters()
-            for name in ('subspace_basis', 'rel_normal_weight', 'root', 'bias'):
-                self.assertIs(params[name], getattr(conv, name))
-                self.assertIsInstance(params[name], torch.nn.Parameter)
-            for basis in (*conv.subspace_basis, conv.root, conv.rel_normal_weight.T):
-                torch.testing.assert_close(basis @ basis.T, torch.eye(len(basis), dtype=torch.double))
+            self.assertEqual(set(params), {'message_value.weight', 'message_value.bias',
+                                           'message_gate.weight', 'message_gate.bias', 'rel_normal_weight'})
+            for name, param in conv.named_parameters():
+                self.assertIs(params[name], param)
+            w = conv.rel_normal_weight
+            torch.testing.assert_close(w.T @ w, torch.eye(5, dtype=torch.double))
+
+    def test_rgcn_message_gate_transport_and_gradients(self):
+        with torch.random.fork_rng():
+            torch.manual_seed(14)
+            conv = self.ns['RGCNConv'](4, 4, 3).double()
+            conv.capture_transport_trace = True
+            project = self.ns['spherical_project']
+            x = project(torch.randn(5, 4, dtype=torch.double)).requires_grad_()
+            r = project(torch.randn(3, 4, dtype=torch.double)).requires_grad_()
+            edges = torch.tensor([[0, 0, 1, 2], [1, 2, 2, 3]])
+            src, dst = edges
+            types = torch.tensor([1, 1, 2, 0])
+            out = conv(x, edges, types, r)
+            val = conv.message_value(torch.cat((x[src], r[types]), dim=-1))
+            gate = conv.message_gate(torch.cat((val, x[dst]), dim=-1)).sigmoid()
+            z = val * gate
+            trace = conv.last_transport_trace
+            torch.testing.assert_close(trace['x_src_pre_transport'], z)
+            pole = project(r @ conv.rel_normal_weight.T)[types]
+            eq = self.ns['tangent_project'](pole, z)
+            pt = self.ns['spherical_parallel_transport'](pole, x[dst], eq)
+            torch.testing.assert_close(trace['msg_post_transport'], eq)
+            torch.testing.assert_close(trace['msg_parallel_transported'], pt)
+            torch.testing.assert_close(pt.norm(dim=-1), eq.norm(dim=-1))
+            torch.testing.assert_close((pt * x[dst]).sum(-1), x.new_zeros(4))
+            expected = torch.stack((x[0]*0, pt[0], (pt[1]+pt[2])/2, pt[3], x[4]*0))
+            torch.testing.assert_close(out, expected)
+            inputs = (x, r, *conv.parameters())
+            actual = torch.autograd.grad(out.square().sum(), inputs)
+            ref = torch.autograd.grad(expected.square().sum(), inputs)
+            for a, b in zip(actual, ref, strict=True):
+                torch.testing.assert_close(a, b)
+                self.assertGreater(a.norm().item(), 0)
+            torch.testing.assert_close(conv(x, edges[:, :0], types[:0], r), torch.zeros_like(x))
 
     def test_gradient_clipping_does_not_modify_original_gradient(self):
         model = torch.nn.Linear(2, 1)
@@ -252,7 +287,9 @@ class SnapshotReuseTests(unittest.TestCase):
                 if step['supported']:
                     expected_scale = step['supported'] / step['queries']
                     self.assertAlmostEqual(step['range_scale'], expected_scale, places=12)
-                    self.assertAlmostEqual(step['range_objective'], expected_scale * step['range_nll'], places=12)
+                    # Match the model's precision before exporting the product as a Python float.
+                    expected_nll = model.entity_table.weight.new_tensor(step['range_nll'])
+                    self.assertEqual(step['range_objective'], (expected_scale * expected_nll).item())
                     self.assertAlmostEqual(step['p81_range_objective'], step['p81_scale'] * step['range_nll'], places=12)
                     self.assertAlmostEqual(step['p81_range_grad_norm'],
                                            (step['p81_scale'] / expected_scale) * step['range_grad_norm'], places=12)
@@ -502,7 +539,121 @@ class SnapshotReuseTests(unittest.TestCase):
                     keys.update({'rel_raw', 'rel_filter'})
                 self.assertEqual(set(ranks), keys)
 
-    def test_p91_shared_table_for_range_facets_and_both_decoders(self):
+    def test_default_neural_layers_have_trainable_bias(self):
+        ns = notebook_model()
+        ds = TKGDataset(**self.cfg)
+        with torch.random.fork_rng():
+            model = ns['Model'].from_config(ns['model_config'], self.cfg, ds.num_nodes, ds.num_rels)
+        for name, layer in model.named_modules():
+            if isinstance(layer, ns['RGCNConv']):
+                self.assertIsInstance(layer.message_value, torch.nn.Linear)
+                self.assertIsInstance(layer.message_gate, torch.nn.Linear)
+            if isinstance(layer, (torch.nn.Linear, torch.nn.Conv1d)):
+                self.assertIsNotNone(layer.bias, name)
+                self.assertTrue(layer.bias.requires_grad, name)
+
+    def test_entity_dropout_once_before_evolution_and_identity_in_eval(self):
+        ns = notebook_model()
+        ds = TKGDataset(**self.cfg)
+        batch = ds.collate_fn([ds[1]])
+        logger = SimpleNamespace(get_log_dir=lambda: self.root, log=lambda *args: None)
+        with torch.random.fork_rng():
+            torch.manual_seed(17)
+            cfg = dict(ns['model_config'], dropout=0.35)
+            model = ns['Model'].from_config(cfg, self.cfg, ds.num_nodes, ds.num_rels)
+            trainer = Trainer(model, logger, cfg, dict(ns['train_config'], device='cpu'), self.cfg)
+            self.assertEqual(model.entity_dropout.p, cfg['dropout'])
+            weight = model.entity_table.weight
+            original = weight.detach().clone()
+            for training in (True, False):
+                model.train(training)
+                outputs = []
+                handle = model.entity_dropout.register_forward_hook(lambda m, args, out: outputs.append(out))
+                try:
+                    with (torch.set_grad_enabled(training),
+                          patch.object(model.ratk, 'forward', wraps=model.ratk.forward) as global_encoder,
+                          patch.object(model.ratk, '_entity_domain_range_batch',
+                                       wraps=model.ratk._entity_domain_range_batch) as prototypes,
+                          patch.object(model.inductive_composer, 'forward',
+                                       wraps=model.inductive_composer.forward) as composer,
+                          patch.object(model.evolution, 'forward', wraps=model.evolution.forward) as local_encoder):
+                        trainer._forward_batch(batch, return_pair_only=True, sparse_loss_targets=training)
+                finally:
+                    handle.remove()
+                self.assertEqual(len(outputs), 1)
+                shared = outputs[0]
+                local_table = composer.call_args.kwargs['ent_norm']
+                self.assertIs(global_encoder.call_args.kwargs['entity_state'], local_table)
+                self.assertIs(prototypes.call_args.args[0], local_table)
+                self.assertIs(global_encoder.call_args.args[0], local_encoder.call_args.args[2])
+                self.assertIs(local_encoder.call_args.args[1], shared)
+                torch.testing.assert_close(weight, original, rtol=0, atol=0)
+                if training:
+                    self.assertTrue((shared == 0).any() and (shared != 0).any())
+                    grad, = torch.autograd.grad(shared.sum(), weight)
+                    torch.testing.assert_close(grad, (shared != 0).to(weight) / (1 - cfg['dropout']))
+                else:
+                    self.assertIs(shared, weight)
+
+    def test_ratk_depends_on_evolved_table_but_local_updates_ignore_older_snapshots(self):
+        ns = notebook_model()
+        ds = TKGDataset(**dict(self.cfg, mode='valid'))
+        _, _, _, _, _, t, graphs, times = ds[0]
+        self.assertEqual(len(graphs), 3)
+        with torch.random.fork_rng():
+            torch.manual_seed(17)
+            model = ns['Model'].from_config(ns['model_config'], self.cfg, ds.num_nodes, ds.num_rels).eval()
+            table, rel, _, aux = model.encode_history(graphs, times, t, graphs, times)
+            self.assertEqual(aux['evidence_log_kernel'].shape[1], 3)
+            gradients = torch.autograd.grad(rel[:, 0].sum(),
+                                            (table, model.evolution.entity_time_gate.gate_proj.weight))
+            for grad in gradients:
+                self.assertTrue(torch.isfinite(grad).all() and grad.norm() > 0)
+            with torch.no_grad():
+                local, _, _, short = model.encode_history(graphs[-2:], times[-2:], t)
+            self.assertEqual(short['evidence_log_kernel'].shape[1], 2)
+            torch.testing.assert_close(local, table, atol=0, rtol=0)
+
+    @torch.no_grad()
+    def test_single_transition_gate_only_on_last_two_snapshots(self):
+        ns = notebook_model()
+        path = Path(self.root) / 'toy' / 'train.txt'
+        path.write_text(path.read_text().replace('0 0 2 10', '6 0 2 10'))
+        ds = TKGDataset(**dict(self.cfg, mode='valid'))
+        _, _, q, _, _, target, history, times = ds[0]
+        self.assertEqual(len(times), 3)
+        for active in (True, False):
+            with self.subTest(active=active), torch.random.fork_rng():
+                cfg = dict(ns['model_config'], active_only_evolution=active)
+                model = ns['Model'].from_config(cfg, self.cfg, ds.num_nodes, ds.num_rels).eval()
+                evolution = model.evolution
+                self.assertFalse(any(isinstance(m, ns['GatedResidualCell']) for m in evolution.modules()))
+                self.assertFalse(any('horizon_ent' in k for k in model.state_dict()))
+                candidates, tables = [], []
+                local = evolution.evolution_blocks.local_extractor
+                gate = evolution.entity_time_gate
+                with (local.register_forward_hook(lambda m, args, out: candidates.append(out)),
+                      evolution.register_forward_hook(lambda m, args, out: tables.append(out[0])),
+                      patch.object(gate, 'forward', wraps=gate.forward) as transition,
+                      patch.object(model.ratk, 'forward', wraps=model.ratk.forward) as dynamics,
+                      patch.object(evolution, 'forward', wraps=evolution.forward) as evolve):
+                    model(history, q, times, target, global_history=history, global_history_times=times)
+                self.assertEqual(dynamics.call_args.args[2], list(times))
+                self.assertEqual(evolve.call_args.args[3], list(times[-2:]))
+                self.assertEqual(transition.call_count, 2)
+                for call, candidate in zip(transition.call_args_list, candidates, strict=True):
+                    self.assertIs(call.args[1], candidate)
+                table, = tables
+                torch.testing.assert_close(table.norm(dim=1), table.new_full((len(table),), math.sqrt(table.size(1))))
+                if active:
+                    # Entity 6 appears exclusively in the oldest global snapshot.
+                    nodes = torch.cat([g.edge_index.flatten() for g in history[-2:]]).unique()
+                    inactive = ~torch.isin(torch.arange(len(table)), nodes)
+                    self.assertTrue(inactive[6] and (history[0].edge_index == 6).any())
+                    initial = ns['spherical_project'](model.ent_embedding)
+                    torch.testing.assert_close(table[inactive], initial[inactive], rtol=0, atol=0)
+
+    def test_local_table_shared_by_range_facets_and_both_decoders(self):
         ns = notebook_model()
         ds = TKGDataset(**self.cfg)
         batch = ds.collate_fn([ds[1]])
@@ -515,25 +666,23 @@ class SnapshotReuseTests(unittest.TestCase):
             comp = model.inductive_composer
             for sparse in (False, True):
                 decoder = 'forward_facets_sparse_targets' if sparse else 'forward_facets'
-                with (patch.object(comp, '_evolve_horizon_entities', wraps=comp._evolve_horizon_entities) as evolve,
+                tables = []
+                handle = model.evolution.register_forward_hook(lambda m, args, out: tables.append(out[0]))
+                with (handle, patch.object(comp, 'forward', wraps=comp.forward) as composer,
                       patch.object(comp, '_range_scores', wraps=comp._range_scores) as retrieve,
                       patch.object(comp, '_compose_facets', wraps=comp._compose_facets) as compose,
                       patch.object(model.ent_decoder, decoder, wraps=getattr(model.ent_decoder, decoder)) as decode,
                       patch.object(model.rel_decoder, 'forward', wraps=model.rel_decoder.forward) as relation):
                     trainer._forward_batch(batch, return_pair_only=True, sparse_loss_targets=sparse)
-                evolve.assert_called_once()
-                initial = evolve.call_args.args[0]
+                self.assertEqual(len(tables), 1)
+                self.assertIs(tables[0], composer.call_args.kwargs['ent_norm'])
                 table = decode.call_args.args[2]
                 self.assertIs(table, retrieve.call_args.args[5])
                 self.assertIs(table, compose.call_args.args[6])
                 self.assertIs(table, relation.call_args.args[0])
                 self.assertNotIn('entity_state', trainer._last_auxiliary)
-                active = evolve.call_args.args[2].unique()
-                inactive = ~torch.isin(torch.arange(len(table)), active)
-                self.assertTrue(inactive.any())
-                torch.testing.assert_close(table[inactive], initial[inactive], rtol=0, atol=0)
-                self.assertFalse(torch.allclose(initial[active], table[active]))
-                torch.testing.assert_close(table.norm(dim=1), initial.norm(dim=1))
+                self.assertIs(table, tables[0])
+                torch.testing.assert_close(table.norm(dim=1), table.new_full((len(table),), math.sqrt(table.size(1))))
                 bundle = decode.call_args.kwargs['facet_bundle']
                 if not sparse:
                     ids = bundle['facet_ent_id']
@@ -544,7 +693,7 @@ class SnapshotReuseTests(unittest.TestCase):
                 base = trainer._last_auxiliary['comp_pair_ent_score']
                 torch.testing.assert_close(base, eta @ table.T / math.sqrt(table.size(1)))
                 # Isolate the candidate-side gradient by fixing the query.
-                grad, = torch.autograd.grad((eta.detach() @ table.T).sum(), comp.horizon_ent_proj[0].weight)
+                grad, = torch.autograd.grad((eta.detach() @ table.T).sum(), model.evolution.entity_time_gate.gate_proj.weight)
                 self.assertTrue(torch.isfinite(grad).all())
                 self.assertGreater(grad.norm().item(), 0.)
 
@@ -1175,22 +1324,26 @@ class RangeTests(unittest.TestCase):
             # Same lag expectation derivative; distinct gradients require subject content.
             self.assertNotEqual(grad_w[2].item(), grad_w[3].item())
 
-    def test_shared_potential_zero_identity_radius_and_tangent_gradient(self):
+    def test_shared_potential_affine_bias_radius_and_tangent_gradient(self):
         ns = notebook_model()
         with torch.random.fork_rng():
             torch.manual_seed(11)
             comp = ns['InductiveRepresentationComposer'](2, 8).double().eval()
             ent = ns['spherical_project'](torch.randn(4, 8, dtype=torch.double))
             zero = torch.zeros_like(ent)
-            torch.testing.assert_close(comp._condition_key(ent, zero), ent, atol=0, rtol=0)
+            first, _, last = comp.kernel_potential
+            offset = last.weight @ torch.nn.functional.gelu(first.bias) + last.bias
+            expected = ns['spherical_retract'](ent, offset.expand_as(ent))
+            torch.testing.assert_close(comp._condition_key(ent, zero), expected)
             ctx = torch.randn_like(ent, requires_grad=True)
             out = comp._condition_key(ent, ctx)
             self.assertEqual(out.shape, ent.shape)
             torch.testing.assert_close(out.norm(dim=1), ent.norm(dim=1))
             self.assertTrue(((out * ent).sum(1) > 0).all())
             self.assertTrue(torch.autograd.gradcheck(lambda h: comp._condition_key(ent, h), ctx))
-            self.assertTrue(all(layer.bias is None for layer in comp.kernel_potential
-                                if isinstance(layer, torch.nn.Linear)))
+            grads = torch.autograd.grad(out.sum(), (first.bias, last.bias))
+            for grad in grads:
+                self.assertTrue(torch.isfinite(grad).all() and grad.norm() > 0)
 
     def test_condition_key_projects_once_without_renormalizing(self):
         ns = notebook_model()
@@ -1747,6 +1900,92 @@ class RangeTests(unittest.TestCase):
             self.assertGreater(weight_grad[:, 32:].norm().item(), 0)
             self.assertGreater(head_grad.norm().item(), 0)
 
+    def test_cross_budget_is_per_query_and_keeps_all_selected_events(self):
+        index = WindowDiffusionIndex()
+        src = torch.zeros(4, dtype=torch.long)
+        topo = dict(events=(src, torch.ones_like(src), torch.tensor([1, 1, 2, 3]), src),
+                    src_order=torch.arange(4), src_sorted=src, lag_step=src, role_topo=None,
+                    srd_key=torch.empty(0, dtype=torch.long))
+
+        def match(pairs):
+            return index.match_queries(topo, torch.tensor(pairs), 1, 96, 2, 0, 0, 8, 2,
+                                       torch.float32, kernel=torch.ones(2, 1),
+                                       relation_strength=torch.ones(2, 2), use_basis=False,
+                                       use_role=False, mass_eps=0.)
+
+        single = match([[0, 0]])
+        batch = match([[0, 0], [7, 0]])
+        self.assertEqual(batch['dst_cf'].unique().numel(), 2)
+        self.assertEqual(int((batch['dst_cf'] == 1).sum()), 2)
+        torch.testing.assert_close(single['dst_cf'], batch['dst_cf'])
+        torch.testing.assert_close(batch['cross_trunc_tail_mass'], torch.tensor([0.25, 0.]))
+
+    def test_peer_selection_matches_dense_neural_energy_and_gradients(self):
+        ns = notebook_model()
+        with torch.random.fork_rng():
+            torch.manual_seed(17)
+            comp = ns['InductiveRepresentationComposer'](
+                2, 8, peer_facets=2, kernel_mass_eps=0.).double()
+            ent = ns['spherical_project'](torch.randn(8, 8, dtype=torch.double)).requires_grad_()
+            proto, lag, query = [torch.randn(n, 8, dtype=torch.double, requires_grad=True)
+                                 for n in (4, 4, 3)]
+            role = dict(u_dst=torch.tensor([4, 5, 6, 4]))
+            # Pair 0 reaches 4 via two subjects. Pair 1 reaches 4 via two relations.
+            # Pairs 1 and 2 share a bridge key for 5. No path crosses query boundaries.
+            paths = dict(row_b=torch.tensor([0, 0, 0, 1, 1, 1, 1, 2]),
+                         dst_b=torch.tensor([4, 4, 5, 4, 4, 5, 6, 5]),
+                         rd_idx_b=torch.tensor([0, 0, 1, 0, 3, 1, 2, 1]),
+                         peer_source=torch.tensor([2, 3, 2]),
+                         prior_b=ent.new_tensor([1, 3, 1, 3, 1, 1, 1, 1]))
+            match = dict(paths)
+            comp._select_peers(match, role, (None, proto, lag), ent, query)
+            expected = []
+            for pair in range(3):
+                ids = paths['dst_b'][paths['row_b'] == pair].unique()
+                contexts = []
+                for obj in ids:
+                    mask = (paths['row_b'] == pair) & (paths['dst_b'] == obj)
+                    rd = paths['rd_idx_b'][mask]
+                    src = ent[paths['peer_source'][mask[:3]]] if pair == 0 else proto[rd]
+                    w = paths['prior_b'][mask]
+                    contexts.append((w / w.sum()) @ (src + lag[rd]))
+                keys = comp._condition_key(ent[ids], torch.stack(contexts))
+                logits = keys @ query[pair] / math.sqrt(8)
+                order = logits.argsort(descending=True)[:2]
+                picked = match['row_b'] == pair
+                torch.testing.assert_close(match['dst_b'][picked], ids[order])
+                expected.append(logits[order].softmax(0))
+                torch.testing.assert_close(match['peer_query_trunc_tail_mass'][pair],
+                                           1 - logits.softmax(0)[order].sum())
+            ref = torch.cat(expected)
+            torch.testing.assert_close(match['mass_b'], ref)
+            params = (query, ent, proto, lag, comp.kernel_potential[-1].weight)
+            observed = torch.autograd.grad(match['mass_b'].square().sum(), params)
+            wanted = torch.autograd.grad(ref.square().sum(), params)
+            for a, b in zip(observed, wanted, strict=True):
+                torch.testing.assert_close(a, b, atol=1e-12, rtol=1e-10)
+            with torch.no_grad():
+                other = dict(paths)
+                comp._select_peers(other, role, (None, proto, lag), ent, query)
+                for name in ('row_b', 'dst_b', 'mass_b', 'peer_lag'):
+                    torch.testing.assert_close(match[name], other[name])
+
+    def test_peer_budget_applied_after_self_and_same_exclusion(self):
+        ns = notebook_model()
+        with torch.random.fork_rng(), torch.no_grad():
+            torch.manual_seed(17)
+            comp = ns['InductiveRepresentationComposer'](
+                2, 8, peer_facets=1, kernel_mass_eps=0., use_range_basis=False).eval()
+            # No shared anchor. Only object 3 remains in the relation bridge.
+            snap = SimpleNamespace(edge_index=torch.tensor([[0, 2, 2], [1, 0, 3]]),
+                                   edge_attr=torch.zeros(3, dtype=torch.long))
+            ent = torch.eye(4, 8) * math.sqrt(8)
+            with patch.object(comp, '_compose_facets', wraps=comp._compose_facets) as compose:
+                comp(ent, ent[:2], ent[:2], torch.zeros(2, 1), [snap], torch.tensor([[0, 0]]))
+            match = compose.call_args.args[0]
+            self.assertEqual(match['dst_b'].tolist(), [3])
+            self.assertEqual(match['mass_b'].tolist(), [1.])
+
     def test_p6_peer_uses_one_neural_softmax_and_backpropagates(self):
         ns = notebook_model()
         with torch.random.fork_rng():
@@ -1789,12 +2028,13 @@ class RangeTests(unittest.TestCase):
             finally:
                 hook.remove()
                 gate_hook.remove()
-            (context, correction), = calls
+            (context, correction), (same_context, _) = calls
+            self.assertEqual(same_context.shape, (1, 8))
             evolved = diag['entity_state']
             base = bundle['precomputed_eta_comp']
-            self.assertEqual(context.shape, (3, 8))
-            torch.testing.assert_close(context[1:], evolved[[2, 3]] + comp.lag_emb.weight[0])
-            keys = ns['spherical_retract'](evolved[[4, 5]], correction[1:])
+            self.assertEqual(context.shape, (2, 8))
+            torch.testing.assert_close(context, evolved[[2, 3]] + comp.lag_emb.weight[0])
+            keys = ns['spherical_retract'](evolved[[4, 5]], correction)
             peer = (keys @ base[0]) / math.sqrt(8)
             ids = bundle['facet_ent_id'][0].tolist()
             actual = bundle['facet_log_alpha'][0, [ids.index(4), ids.index(5)]].exp()
@@ -2007,7 +2247,7 @@ class RangeTests(unittest.TestCase):
             trainer._run_epoch([batch], 'toy', train=True)
             self.assertIn('supported novel 2/6', messages[-1])
 
-    def test_shared_range_potential_horizon_memory_and_clean_persistence(self):
+    def test_shared_range_potential_local_table_and_clean_persistence(self):
         ns = notebook_model()
         with torch.random.fork_rng():
             torch.manual_seed(17)
@@ -2033,7 +2273,8 @@ class RangeTests(unittest.TestCase):
             q_sub, q_rel, bundle, diag = comp(
                 ent, rel, rel, log_k, [snap], pairs, decoder.encode_pair_representations
             )
-            # 1. K-horizon entity memory remains strictly on S_d (||q_sub|| == sqrt(d))
+            # Query updates preserve the original local candidate table.
+            self.assertIs(diag['entity_state'], ent)
             torch.testing.assert_close(q_sub.norm(dim=-1), ent.new_full((2,), math.sqrt(8.0)))
 
             # 2. Range and decoder both backpropagate through the same directional potential.
@@ -2044,7 +2285,7 @@ class RangeTests(unittest.TestCase):
             self.assertEqual(cnt, 1)
             grads = torch.autograd.grad(range_loss, (
                 comp.range_shift.weight, comp.kernel_potential[0].weight,
-                comp.kernel_potential[-1].weight, comp.horizon_ent_proj[0].weight,
+                comp.kernel_potential[-1].weight, ent,
             ), retain_graph=True)
             for grad in grads:
                 self.assertTrue(grad.isfinite().all() and grad.norm() > 0)

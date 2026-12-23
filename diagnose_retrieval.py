@@ -458,9 +458,11 @@ def audit_retrieval(trainer, test_loader, ent_answers, folder="retrieval_audit")
 
 
 def _vectors(grads, params):
-    first, second = [torch.zeros_like(p) if g is None else g for g, p in zip(grads, params, strict=True)]
-    return {"kernel": torch.cat((first.flatten(), second.flatten())),
-            "input": first.flatten(), "output": second.flatten()}
+    # Each affine layer contributes both its matrix and its bias.
+    vectors = [(torch.zeros_like(p) if g is None else g).flatten()
+               for g, p in zip(grads, params, strict=True)]
+    return {"kernel": torch.cat(vectors),
+            "input": torch.cat(vectors[:2]), "output": torch.cat(vectors[2:])}
 
 
 def _grad_norm(grads):
@@ -534,7 +536,8 @@ def audit_gradients(trainer, train_loader, folder="retrieval_audit"):
     batches, rows = [], []
     with _probe(trainer, True) as comp:
         params = tuple(comp.kernel_potential.parameters())
-        if (len(params) != 2 or any(p.shape != (comp.dim, comp.dim) for p in params)
+        expected = ((comp.dim, comp.dim), (comp.dim,)) * 2
+        if (tuple(p.shape for p in params) != expected or not all(p.requires_grad for p in params)
                 or comp.detach_retrieval_weights):
             raise ValueError("Expected two trainable shared directional projections")
         for batch in tqdm(train_loader, desc="Train gradients"):
