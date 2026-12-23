@@ -587,12 +587,18 @@ class SnapshotReuseTests(unittest.TestCase):
                     keys.update({'rel_raw', 'rel_filter'})
                 self.assertEqual(set(ranks), keys)
 
-    def test_default_neural_layers_have_trainable_bias(self):
+    def test_bias_policy_for_neural_layers_and_role_projections(self):
         ns = notebook_model()
         ds = TKGDataset(**self.cfg)
         with torch.random.fork_rng():
             model = ns['Model'].from_config(ns['model_config'], self.cfg, ds.num_nodes, ds.num_rels)
+        roles = model.evolution.roles
+        bias_free = {roles.sender_role, roles.receiver_role, roles.receiver_inverse,
+                     roles.motion, roles.signal, roles.output}
         for name, layer in model.named_modules():
+            if layer in bias_free:
+                self.assertIsNone(layer.bias, name)
+                continue
             if isinstance(layer, ns['RGCNConv']):
                 self.assertIsInstance(layer.message_value, torch.nn.Linear)
                 self.assertIsInstance(layer.message_gate, torch.nn.Linear)
@@ -708,6 +714,37 @@ class SnapshotReuseTests(unittest.TestCase):
                     unseen = inactive & ~torch.isin(torch.arange(len(table)), history[0].edge_index)
                     self.assertTrue(unseen[5])
                     torch.testing.assert_close(table[unseen], initial[unseen], rtol=0, atol=0)
+
+    def test_role_interactions_sum_independent_sender_and_receiver_messages(self):
+        ns = notebook_model()
+        with torch.random.fork_rng():
+            torch.manual_seed(37)
+            roles = ns['RolePropagation'](8, spherical=False, transport=False, euclidean_l2=False).double()
+            self.assertIsNot(roles.sender_entity.weight, roles.receiver_entity.weight)
+            self.assertIsNot(roles.sender_role.weight, roles.receiver_role.weight)
+            previous = torch.randn(5, 8, dtype=torch.double)
+            local = torch.randn_like(previous)
+            poles = torch.randn(4, 8, dtype=torch.double)
+            # Two senders share role 0. Entity 4 receives roles 0 and 1.
+            current = torch.tensor([0, 4, 10, 9, 15])
+            history = torch.cat((current, torch.tensor([16, 17])))
+            actual = roles(previous, local, poles, current, history)
+            gelu = torch.nn.functional.gelu
+
+            def send(j, r):
+                context = gelu(roles.sender_entity(previous[j]) + roles.sender_role(poles[r]))
+                return roles.motion(local[j] - previous[j]) * context
+
+            context = roles.receiver_entity(local[4])
+            def receive(r, message, projection):
+                return roles.output(roles.signal(message) * gelu(context + projection(poles[r])))
+
+            expected = (local[4]
+                        + receive(0, send(0, 0) + send(1, 0), roles.receiver_role)
+                        + receive(2, send(2, 2), roles.receiver_inverse)
+                        + receive(1, send(2, 1), roles.receiver_role)
+                        + receive(3, send(3, 3), roles.receiver_inverse))
+            torch.testing.assert_close(actual[4], expected)
 
     def test_new_tail_role_reads_only_visible_membership_and_preserves_zero_motion(self):
         ns = notebook_model()
