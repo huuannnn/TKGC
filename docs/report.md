@@ -45,7 +45,7 @@ $$
 x'=\operatorname{Retr}_x\big(\sigma(W_xx+W_\delta\delta+b)\odot\delta\big).
 $$
 
-RolePropagation tổng hợp dịch chuyển của các thực thể theo vai trò có hướng đang hoạt động. Mỗi thực thể đủ điều kiện nhận thông điệp từ vai trò tương ứng và vai trò nghịch đảo. Tập thành viên chỉ gồm những thực thể đã đảm nhiệm vai trò đó đến bước đang xét. RATK đọc bảng $E_L$ sau bước cập nhật cuối.
+RolePropagation tổng hợp dịch chuyển trung bình của các thực thể theo từng vai trò có hướng đang hoạt động để quy mô tín hiệu không bị phình đại theo tần suất vai trò, rồi lấy trung bình các thông điệp nhận được theo số vai trò lịch sử đủ điều kiện của từng nút. Tập thành viên chỉ gồm những thực thể đã đảm nhiệm vai trò đó đến bước đang xét. RATK đọc bảng $E_L$ sau bước cập nhật cuối.
 
 ## 3. Động lực quan hệ và trọng số theo độ trễ
 
@@ -94,39 +94,55 @@ Chuẩn hóa theo khối lượng nhân giữ độ lớn vector tiếp tuyến 
 
 ## 4. Tích hợp động lực quan hệ và mã hóa lịch sử
 
-### 4.1. Bảng thực thể dùng chung
+### 4.1. Bảng thực thể dùng chung và neo định danh cầu
 
-Với thực thể $i$ và vai trò có hướng $j$, đặt $w_{ij}=\sum_{\tau:\,i\text{ giữ vai trò }j}K_j(\tau)$. Mỗi vai trò được tính một lần trong một đồ thị, bất kể số cạnh tương ứng. Đặt $e_i=E_{L,i}$ và $v_{ij}=\operatorname{PT}_{R_j^0\to e_i}(\Delta R_j)$. Bảng thực thể sau tích hợp được xác định bởi
+Với thực thể $i$ và vai trò có hướng $j$, đặt $w_{ij}=\sum_{\tau:\,i\text{ giữ vai trò }j}K_j(\tau)$. Mỗi vai trò được tính một lần trong một đồ thị, bất kể số cạnh tương ứng. Đặt $e_i=E_{L,i}$ và $v_{ij}=\operatorname{PT}_{R_j^0\to e_i}(\Delta R_j)$. Trạng thái thực thể sau khi tích hợp chuyển động quan hệ $\tilde E_i$ được neo trở lại định danh cầu ban đầu $E_i^0=\operatorname{proj}_{\mathcal S_d}(E_{\text{in},i})$ qua cổng chuyển tiếp Riemann học được để ngăn các thực thể cùng vai trò co cụm về một điểm trên $\mathcal S_d$:
 
 $$
-E_i^*=\operatorname{Retr}_{e_i}\left(\sum_j w_{ij}\,\sigma(W_e e_i\odot W_v v_{ij})\odot v_{ij}\right).
+\tilde E_i=\operatorname{Retr}_{e_i}\left(\sum_j w_{ij}\,\sigma(W_e e_i\odot W_v v_{ij})\odot v_{ij}\right),\qquad
+\delta_i^0=\operatorname{Log}_{E_i^0}\tilde E_i,\qquad
+E_i^*=\operatorname{Retr}_{E_i^0}\big(\sigma(W_0 E_i^0+W_\delta^0\delta_i^0+b_0)\odot\delta_i^0\big).
 $$
+
+Thực thể chưa xuất hiện trong cả hai cửa sổ có $\tilde E_i=E_i^0$ ($\delta_i^0=0$) nên giữ nguyên $E_i^*=E_i^0$.
 
 ### 4.2. Ba nguồn thông tin lịch sử
 
-Vector $\ell_{i(\tau)}$ mã hóa vị trí của đồ thị trong cửa sổ, với chỉ số 0 ứng với đồ thị gần nhất. Mỗi bộ ba phân biệt $(u,j,o)$ trong cửa sổ có tập thời điểm xuất hiện $T_{ujo}$, khối lượng nhân thời gian $w_{ujo}=\sum_{\tau\in T_{ujo}}K_j(\tau)$, biểu diễn độ trễ $a_{ujo}=\sum_{\tau\in T_{ujo}}K_j(\tau)\ell_{i(\tau)}$ và nội dung nhạy thời gian thống nhất
+Vector $\ell_{i(\tau)}$ mã hóa vị trí của đồ thị trong cửa sổ, với chỉ số 0 ứng với đồ thị gần nhất. Mỗi bộ ba phân biệt $(u,j,o)$ trong cửa sổ có chỉ báo hiện diện nhị phân $p_{ujo}(\tau)\in\{0,1\}$ tại khe $\tau$ ($p_{ujo}(-1)=0$), tập thời điểm xuất hiện $T_{ujo}$, khối lượng nhân thời gian $w_{ujo}=\sum_{\tau\in T_{ujo}}K_j(\tau)$ và biểu diễn độ trễ có trọng số nhân $a_{ujo}=\sum_{\tau\in T_{ujo}}K_j(\tau)\ell_{i(\tau)}$.
+
+Để phân biệt ứng viên đang hoạt động hoặc mới khởi phát ở bước gần nhất với ứng viên cũ đã chấm dứt từ các bước trước (vốn có thể tích lũy $w_{ujo}$ lớn qua nhiều bước xa), mô hình trích xuất các chuyển tiếp khởi phát $p_{ujo}^+(\tau)=p_{ujo}(\tau)(1-p_{ujo}(\tau-1))$ và chấm dứt $p_{ujo}^-(\tau)=p_{ujo}(\tau-1)(1-p_{ujo}(\tau))$ trên chuỗi khe thời gian bằng ba bảng nhúng độ trễ không trộn nhân $\ell^{\rm slot},\ell^{\rm on},\ell^{\rm off}$, đồng thời tính vector chuyển đối tác loại trừ chủ thể $q_{-u,jo}^{\rm sw}$ trên các chủ thể khác $u'\ne u$ cùng chia sẻ $(j,o)$:
 
 $$
-c_{ujo}=\operatorname{GELU}\big(L_o(E_o^*)+L_J(R_j(t))+W_\tau a_{ujo}\big).
+z_{ujo}^{\rm on}=\sum_\tau p_{ujo}^+(\tau)\,\ell_{i(\tau)}^{\rm on},\qquad
+z_{ujo}=\sum_\tau p_{ujo}(\tau)\,\ell_{i(\tau)}^{\rm slot}+z_{ujo}^{\rm on}-\sum_\tau p_{ujo}^-(\tau)\,\ell_{i(\tau)}^{\rm off},
 $$
 
-Cạnh trùng trong cùng một đồ thị chỉ đặt một chỉ báo hiện diện. Khi có ít nhất một kênh căn chỉnh tọa độ, cổng sự kiện thống nhất gắn từng đích với hệ cơ sở của $E^*$ là $g_{ujo}=\sigma(L_c(c_{ujo})+L_a(a_{ujo}))$ và $\hat e_{ujo}=E_o^*\odot g_{ujo}$. Hệ số truyền trong không gian ngữ cảnh từ quan hệ $j$ sang $r$ là $m_{rj}=L_m(L_s(R_j(t))\odot\sigma(L_t(R_r(t))))$. Các phép chiếu trong phần này có tham số riêng với RATK.
+$$
+q_{-u,jo}^{\rm sw}=\begin{cases}\dfrac{1}{N_{-u,jo}}\sum_{u'\ne u:\,T_{u'jo}\ne\varnothing}z_{u'jo}^{\rm on},& N_{-u,jo}>0,\\ 0,& N_{-u,jo}=0,\end{cases}\qquad
+c_{ujo}=\operatorname{GELU}\big(L_o(E_o^*)+L_J(R_j(t))+W_\tau a_{ujo}+W_z z_{ujo}+W_{\rm sw}q_{-u,jo}^{\rm sw}\big).
+$$
 
-**Same.** Để ngăn các đích cũ từ những bước xa lấn át bước gần nhất và tránh việc cộng trung bình nhiều đích trên mặt cầu $\mathcal S_d$ trỏ nhầm vào thực thể không liên quan ở vùng giữa, kênh này vừa trọng số hóa tổng tích lũy theo độ trễ $w_{sro}\,\operatorname{softplus}(W_\rho a_{sro})$, vừa tách tuần tự $M$ hướng đích phân biệt ($h=1,\dots,M$) bằng chú ý cạnh tranh theo bán kính cầu $\sqrt d$:
+Cạnh trùng trong cùng một đồ thị chỉ đặt một chỉ báo hiện diện. Hệ số truyền trong không gian ngữ cảnh từ quan hệ $j$ sang $r$ là $m_{rj}=L_m(L_s(R_j(t))\odot\sigma(L_t(R_r(t))))$. Các phép chiếu trong phần này có tham số riêng với RATK.
+
+**Same.** Phép nhân cổng theo từng tọa độ làm quay $E_o^*$ lệch khỏi phương thực sự của ứng viên trên $\mathcal S_d$. Do đó kênh lặp trực tiếp điều biên đẳng hướng bằng hệ số vô hướng dương $\beta_{sro}=\sigma\big(L_\beta(c_{sro})+w_{\beta,a}^\top a_{sro}+w_{\beta,z}^\top z_{sro}\big)\in(0,1)$ để bảo toàn chính xác góc $0^\circ$ với $E_o^*$ ($\tilde e_{sro}=\beta_{sro}E_o^*$), kết hợp trọng số hóa quỹ đạo và bóc tách tuần tự $M$ hướng đích phân biệt ($h=1,\dots,M$) theo bán kính cầu $\sqrt d$:
 
 $$
-H_S=\sum_{o:T_{sro}\ne\varnothing}w_{sro}\,\operatorname{softplus}(W_\rho a_{sro})\,\hat e_{sro},\qquad
-\eta_{sro}^{(h)}=W_{\eta,c}^{(h)}c_{sro}+W_{\eta,a}^{(h)}a_{sro}+\log w_{sro}-\sqrt d\sum_{j<h}\alpha_{sro}^{(j)},
+\rho_{sro}=w_{sro}\,\operatorname{softplus}\big(W_\rho a_{sro}+W_{\rho,z}z_{sro}+W_{\rho,{\rm sw}}q_{-s,ro}^{\rm sw}\big),\qquad
+H_S=\sum_{o:T_{sro}\ne\varnothing}\rho_{sro}\,\tilde e_{sro},
+$$
+
+$$
+\eta_{sro}^{(h)}=W_{\eta,c}^{(h)}c_{sro}+W_{\eta,a}^{(h)}a_{sro}+W_{\eta,z}^{(h)}z_{sro}+W_{\eta,{\rm sw}}^{(h)}q_{-s,ro}^{\rm sw}+\log w_{sro}-\sqrt d\sum_{j<h}\alpha_{sro}^{(j)},
 $$
 
 $$
 \alpha_{sro}^{(h)}=\frac{\exp\eta_{sro}^{(h)}}{\sum_{o':T_{sro'}\ne\varnothing}\exp\eta_{sro'}^{(h)}},\qquad
-H_S^{(h)}=\sum_{o:T_{sro}\ne\varnothing}\alpha_{sro}^{(h)}\,\hat e_{sro}.
+H_S^{(h)}=\sum_{o:T_{sro}\ne\varnothing}\alpha_{sro}^{(h)}\,\tilde e_{sro}.
 $$
 
-Khi cặp $(s,r)$ chỉ có đúng một đích lịch sử trong cửa sổ, $\alpha_{sro}^{(h)}=1$ với mọi $h$. Khi $(s,r)$ có nhiều đích đồng thời hoặc chuyển giao qua các bước, từng đầu $h$ bóc tách một hướng ứng viên riêng trên $\mathcal S_d$ thay vì trộn chúng thành một tâm đám mây đơn đỉnh.
+Khi cặp $(s,r)$ chỉ có đúng một đích lịch sử trong cửa sổ, $\alpha_{sro}^{(h)}=1$ với mọi $h$. Khi $(s,r)$ có nhiều đích đồng thời hoặc chuyển giao qua các bước, từng đầu $h$ bóc tách một hướng ứng viên chuẩn xác trên $\mathcal S_d$ dựa trên trạng thái khởi phát/chấm dứt $z_{sro}$ và tín hiệu chuyển sang đối tác khác $q_{-s,ro}^{\rm sw}$.
 
-**Cross.** Kênh này biểu diễn thông tin liên quan hệ của chính chủ thể ở hai chế độ: tổng ngữ cảnh $H_C$ cho phép biến đổi không gian con trong $h_q$, và tổng căn chỉnh tọa độ $H_C^{\rm align}$ với hệ số truyền có dấu $T_{rj}^{\rm align}=\tanh\big(W_m^{\rm align}(\sigma(L_t^{\rm align}(R_r(t)))\odot L_s^{\rm align}(R_j(t)))\big)$:
+**Cross.** Khác với kênh lặp trực tiếp, chuyển giao giữa hai quan hệ khác nhau $j\ne r$ cần biến đổi theo từng tọa độ. Với cổng tọa độ $g_{ujo}=\sigma(L_c(c_{ujo})+L_a(a_{ujo}))$, $\hat e_{ujo}=E_o^*\odot g_{ujo}$ và hệ số truyền có dấu $T_{rj}^{\rm align}=\tanh\big(W_m^{\rm align}(\sigma(L_t^{\rm align}(R_r(t)))\odot L_s^{\rm align}(R_j(t)))\big)$, kênh này gồm tổng ngữ cảnh $H_C$ và tổng căn chỉnh tọa độ $H_C^{\rm align}$:
 
 $$
 H_C=\sum_{j\ne r}m_{rj}\odot\sum_{o:T_{sjo}\ne\varnothing}w_{sjo}\,c_{sjo},\qquad

@@ -56,10 +56,24 @@ class EmbeddingTests(unittest.TestCase):
         dst = self.ent[[1, 4]]
         timing = torch.stack((expected, .7 * m.lag_emb.weight[0]))
         mass = self.ent.new_tensor([[1.0], [0.7]])
-        x = F.gelu(m.event_object(dst) + m.event_relation(self.rel[0]) + m.event_time(timing))
-        gate = torch.sigmoid(m.content(x) + m.same_time(timing))
-        recency = mass * F.softplus(m.same_recency(timing))
-        torch.testing.assert_close(c["same"][0], (dst * gate * recency).sum(0))
+        # (0, 0, 1): active at [0, 1], onset at slot 0; (2, 0, 1) also active at [0], onset at slot 0 -> switch_vec[0] = onset_lag[1]
+        # (0, 0, 4): active at [1], onset at slot 1; no other subject shares (0, 4) -> switch_vec[1] = 0
+        traj = torch.stack((
+            m.slot_lag_emb.weight[1] + m.slot_lag_emb.weight[0] + m.onset_lag_emb.weight[1],
+            m.slot_lag_emb.weight[0] + m.onset_lag_emb.weight[0],
+        ))
+        switch = torch.stack((m.onset_lag_emb.weight[1], torch.zeros_like(m.onset_lag_emb.weight[0])))
+        x = F.gelu(
+            m.event_object(dst) + m.event_relation(self.rel[0]) + m.event_time(timing)
+            + m.event_traj(traj) + m.event_switch(switch)
+        )
+        amp = torch.sigmoid(m.same_amp_content(x) + m.same_amp_time(timing) + m.same_amp_traj(traj))
+        # Isotropic scalar binding preserves 0-degree spherical alignment with each candidate dst!
+        self.assertEqual(amp.shape, (2, 1))
+        recency = mass * F.softplus(
+            m.same_recency(timing) + m.same_traj_recency(traj) + m.same_switch_recency(switch)
+        )
+        torch.testing.assert_close(c["same"][0], (dst * amp * recency).sum(0))
         self.assertFalse(c["same"][1:].any())
         self.assertFalse(c["same_modes"][1:].any())
         self.assertFalse(c["cross"][0].any())
@@ -72,19 +86,25 @@ class EmbeddingTests(unittest.TestCase):
         k = self.ent.new_tensor([[0, 1], [.5, .5], [1, 0], [.5, .5]])
         c, activity = self.contexts([past, now], k)
         t_lag = m.lag_emb.weight[1]
-        x = F.gelu(m.event_object(self.ent[4]) + m.event_relation(self.rel[2]) + m.event_time(t_lag))
+        # (0, 2, 4) appears at slot 0 and drops at slot 1: present=[1, 0], onset=[1, 0], drop=[0, 1], no other partner
+        traj = m.slot_lag_emb.weight[1] + m.onset_lag_emb.weight[1] - m.drop_lag_emb.weight[0]
+        x = F.gelu(
+            m.event_object(self.ent[4]) + m.event_relation(self.rel[2])
+            + m.event_time(t_lag) + m.event_traj(traj)
+        )
         msg = m.relation_message(m.relation_sender(self.rel[2])
                                  * m.relation_receiver(self.rel[0]).sigmoid())
         torch.testing.assert_close(c["cross"][0], msg * x)
-        gate = torch.sigmoid(m.content(x) + m.same_time(t_lag))
+        gate_cross = torch.sigmoid(m.content(x) + m.same_time(t_lag))
         align_msg = torch.tanh(m.cross_align_msg(m.cross_align_sender(self.rel[2])
                                                  * m.cross_align_receiver(self.rel[0]).sigmoid()))
-        torch.testing.assert_close(c["cross_aligned"][0], align_msg * (self.ent[4] * gate))
-        recency = F.softplus(m.same_recency(t_lag))
-        torch.testing.assert_close(c["same"][1], self.ent[4] * gate * recency)
-        # With a single historical target in (0, 2), all M peeled modes have exact weight 1 on entity 4.
+        torch.testing.assert_close(c["cross_aligned"][0], align_msg * (self.ent[4] * gate_cross))
+        amp = torch.sigmoid(m.same_amp_content(x) + m.same_amp_time(t_lag) + m.same_amp_traj(traj))
+        recency = F.softplus(m.same_recency(t_lag) + m.same_traj_recency(traj))
+        torch.testing.assert_close(c["same"][1], self.ent[4] * amp * recency)
+        # With a single historical target in (0, 2), all M peeled modes point along exact 0-degree isotropic ent[4] * amp.
         torch.testing.assert_close(
-            c["same_modes"][1], (self.ent[4] * gate).unsqueeze(0).expand(m.num_same_modes, -1)
+            c["same_modes"][1], (self.ent[4] * amp).unsqueeze(0).expand(m.num_same_modes, -1)
         )
         torch.testing.assert_close(activity[1], t_lag)
         self.assertFalse(
@@ -114,9 +134,13 @@ class EmbeddingTests(unittest.TestCase):
         m = self.comp
         with torch.no_grad():
             m.event_time.weight.zero_()
+            m.event_traj.weight.zero_()
+            m.event_switch.weight.zero_()
             m.same_recency.weight.zero_()
-            m.same_time.weight.zero_()
-            m.same_time.bias.zero_()
+            m.same_traj_recency.weight.zero_()
+            m.same_switch_recency.weight.zero_()
+            m.same_amp_time.weight.zero_()
+            m.same_amp_traj.weight.zero_()
         graphs = [self.snap, snapshot([(0, 0, 1), (0, 0, 4)])]
         dst = self.ent[[1, 4]]
         content = F.gelu(m.event_object(dst) + m.event_relation(self.rel[0]))
@@ -124,7 +148,7 @@ class EmbeddingTests(unittest.TestCase):
         # carries total mass 1.0 while triple appearing in one slot carries mass 0.5, scaled by log(2).
         k = self.ent.new_tensor([[.5, .5]]).expand(4, 2)
         masses = self.ent.new_tensor([[1.0], [0.5]])
-        original = (dst * m.content(content).sigmoid() * masses * F.softplus(self.ent.new_tensor(0.0))).sum(0)
+        original = (dst * m.same_amp_content(content).sigmoid() * masses * F.softplus(self.ent.new_tensor(0.0))).sum(0)
         for order in (graphs, graphs[::-1]):
             contexts, _ = self.contexts(order, k)
             torch.testing.assert_close(contexts["same"][0], original)
@@ -138,9 +162,16 @@ class EmbeddingTests(unittest.TestCase):
         torch.testing.assert_close(activity, other_activity)
         for name in ("same", "same_modes", "cross", "cross_aligned", "peer"):
             self.assertFalse(torch.allclose(c[name], swapped[name]))
-        params = (k, m.lag_emb.weight, m.event_time.weight, m.same_recency.weight,
-                  m.content.weight, m.content.bias, m.same_time.weight, m.same_time.bias)
+        params = (
+            k, m.lag_emb.weight, m.slot_lag_emb.weight, m.onset_lag_emb.weight, m.drop_lag_emb.weight,
+            m.event_time.weight, m.event_traj.weight, m.event_switch.weight,
+            m.same_recency.weight, m.same_traj_recency.weight, m.same_switch_recency.weight,
+            m.same_amp_content.weight, m.same_amp_content.bias, m.same_amp_time.weight, m.same_amp_traj.weight,
+        )
         for grad in torch.autograd.grad(c["same"][0].square().sum(), params):
+            self.assertTrue(grad.isfinite().all() and grad.norm() > 0)
+        cross_params = (m.content.weight, m.content.bias, m.same_time.weight, m.same_time.bias)
+        for grad in torch.autograd.grad(c["cross_aligned"][1].square().sum(), cross_params):
             self.assertTrue(grad.isfinite().all() and grad.norm() > 0)
 
     def test_temporal_channel_uses_motion_for_unseen_and_exact_pair_activity(self):
@@ -278,6 +309,32 @@ class EmbeddingTests(unittest.TestCase):
         gradients = torch.autograd.grad(loss, (ent, rel, kernel, *self.comp.parameters(), *decoder.parameters()))
         for grad in gradients:
             self.assertTrue(torch.isfinite(grad).all() and grad.norm() > 0)
+
+    def test_isotropic_same_and_partner_switch_preserve_direction_and_unseen_identity(self):
+        # 1. Isotropic Same mode preserves 0-degree alignment with candidate on S_d
+        m = self.comp
+        past = snapshot([(0, 0, 2), (0, 0, 3)])
+        now = snapshot([(0, 0, 3), (4, 0, 2)])  # candidate 2 dropped from (0,0) AND switched to partner 4!
+        k = self.ent.new_tensor([[.4, .6]]).expand(4, 2)
+        events = history_ops.collect_window_events([past, now], self.ent.device)
+        c, _ = m._contexts(self.ent, self.rel, k, events, torch.tensor([[0, 0], [4, 0]]))
+        # For pair (4, 0), entity 2 is the unique historical target: its mode direction has cosine 1.0 with ent[2]!
+        mode_4 = c["same_modes"][1, 0]
+        cos_4 = F.cosine_similarity(mode_4.unsqueeze(0), self.ent[2].unsqueeze(0)).item()
+        self.assertAlmostEqual(cos_4, 1.0, places=12)
+        # Partner switch alters (0, 0)'s context compared to when (4, 0, 2) is absent
+        events_no_sw = history_ops.collect_window_events([past, snapshot([(0, 0, 3)])], self.ent.device)
+        c_no_sw, _ = m._contexts(self.ent, self.rel, k, events_no_sw, torch.tensor([[0, 0]]))
+        self.assertFalse(torch.allclose(c["same"][0], c_no_sw["same"][0]))
+        self.assertFalse(torch.allclose(c["same_modes"][0], c_no_sw["same_modes"][0]))
+        # 2. Identity anchor gate preserves exact initial spherical state for unseen entities
+        model = self.ns["Model"](10, 4, 8, L=1, max_global_len=2).eval()
+        q = torch.tensor([[0, 0, 3, 3]])
+        model([now], q, [2], 3, [past, now], [1, 2], _capture_qualitative=True)
+        ent_star = model.last_auxiliary["_qual_ent_state"]
+        base_init = self.ns["spherical_project"](model.ent_embedding)
+        # Entity 8 never appeared in past or now -> delta^0 == 0 -> exact base_init[8]
+        torch.testing.assert_close(ent_star[8], base_init[8], atol=0, rtol=0)
 
     def test_object_memory_matches_direct_other_subject_writes(self):
         ratk = self.ns["GlobalRelationDynamics"](2, 8).double()

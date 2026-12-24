@@ -4,7 +4,7 @@
 
 ## 1. Tiến hóa thực thể và vận chuyển song song
 
-Mỗi quan hệ xác định một cực $u$ trên mặt cầu bán kính $\sqrt d$. RGCN biểu diễn thực thể nguồn tại cực này rồi vận chuyển thông điệp đến thực thể đích $x$. Cổng chuyển trạng thái kết hợp trạng thái trước đó với dịch chuyển cục bộ. Bước truyền theo vai trò mở rộng phạm vi cập nhật tới các thực thể đã tham gia cùng vai trò trong lịch sử quan sát được.
+Mỗi quan hệ xác định một cực $u$ trên mặt cầu bán kính $\sqrt d$. RGCN biểu diễn thực thể nguồn tại cực này rồi vận chuyển thông điệp đến thực thể đích $x$. Cổng chuyển trạng thái kết hợp trạng thái trước đó với dịch chuyển cục bộ. Bước truyền theo vai trò lấy trung bình dịch chuyển của các thực thể theo từng vai trò hoạt động và trung bình thông điệp theo bậc vai trò lịch sử của nút nhận, sau đó bảng thực thể sau tích hợp quan hệ được neo về định danh cầu ban đầu $E^0$ qua cổng chuyển tiếp Riemann để ngăn hiện tượng co cụm mặt cầu giữa các thực thể cùng vai trò.
 
 **Tính chất hình học.** Giả sử $\|u\|^2=\|x\|^2=d$, $\langle m,u\rangle=0$ và $D=d+\langle u,x\rangle>0$. Với $a=\langle m,x\rangle/D$ và $m'=m-a(u+x)$, ta có
 
@@ -27,15 +27,9 @@ Short và Long tích lũy cùng chuỗi sự kiện với hai hệ số duy trì
 
 ## 3. Biểu diễn lịch sử gắn với từng đích
 
-Mọi bộ ba phân biệt $(u,j,o)$ trong cửa sổ đều tích hợp trực tiếp biểu diễn độ trễ $a_{ujo}=\sum_{\tau\in T_{ujo}}K_j(\tau)\ell_{i(\tau)}$ vào nội dung sự kiện $c_{ujo}=\operatorname{GELU}(L_o(E_o^*)+L_J(R_j(t))+W_\tau a_{ujo})$. Same trọng số hóa tổng các đích trực tiếp của $(s,r)$ theo độ trễ đồng thời bóc tách tuần tự $M$ hướng đích phân biệt $\tilde s_q^{(1)},\dots,\tilde s_q^{(M)}$ bằng chú ý cạnh tranh theo bán kính mặt cầu $\sqrt d$, tránh việc cộng trung bình nhiều điểm trên $\mathcal S_d$ chỉ hướng vào vùng thực thể không liên quan nằm giữa. Cross hoạt động ở hai chế độ: truyền ngữ cảnh sang $h_q$ để xử lý liên quan hệ khác miền và chuyển giao tọa độ có dấu $\tilde c_q=S(H_C^{\rm align})$ trong cơ sở của $E^*$. Peer chuẩn hóa đường đi 3 chặng theo khối lượng nhân của các đích đồng cấp và khối lượng nhân tại neo chung $(j,a)$ để các neo bậc cao không lấn át các neo đặc thù.
+Mọi bộ ba phân biệt $(u,j,o)$ trong cửa sổ kết hợp biểu diễn độ trễ có trọng số nhân $a_{ujo}=\sum_{\tau\in T_{ujo}}K_j(\tau)\ell_{i(\tau)}$, vector quỹ đạo hiện diện/khởi phát/chấm dứt không trộn nhân $z_{ujo}$ và vector chuyển đối tác loại trừ chủ thể $q_{-u,jo}^{\rm sw}$ trên các chủ thể khác $u'\ne u$ cùng chia sẻ $(j,o)$ vào nội dung sự kiện $c_{ujo}=\operatorname{GELU}(L_o(E_o^*)+L_J(R_j(t))+W_\tau a_{ujo}+W_z z_{ujo}+W_{\rm sw}q_{-u,jo}^{\rm sw})$. Same điều biên đẳng hướng từng ứng viên bằng hệ số vô hướng dương $\beta_{sro}\in(0,1)$ để bảo toàn góc $0^\circ$ với $E_o^*$ trên $\mathcal S_d$, trọng số hóa tổng tích lũy theo quỹ đạo và bóc tách tuần tự $M$ hướng đích phân biệt $\tilde s_q^{(1)},\dots,\tilde s_q^{(M)}$ bằng chú ý cạnh tranh theo bán kính mặt cầu $\sqrt d$. Cross hoạt động ở hai chế độ: truyền ngữ cảnh sang $h_q$ để xử lý liên quan hệ khác miền và chuyển giao tọa độ có dấu $\tilde c_q=S(H_C^{\rm align})$ trong cơ sở của $E^*$. Peer chuẩn hóa đường đi 3 chặng theo khối lượng nhân của các đích đồng cấp và khối lượng nhân tại neo chung $(j,a)$ để các neo bậc cao không lấn át các neo đặc thù.
 
-**Khả năng phân biệt lịch sử và trực giao hóa.** Xét hai đích $a,b$ có embedding $e_a,e_b$ và hai vector thời gian $u,v$. Gọi $g_o(w)=\sigma(L_c(c_{sro}(w))+L_a(w))$. Khi hoán đổi thời điểm của hai đích và giữ cố định bảng embedding cùng trọng số RATK, chênh lệch biểu diễn Same bằng
-
-$$
-e_a\odot[g_a(u)-g_a(v)]+e_b\odot[g_b(v)-g_b(u)].
-$$
-
-Tập thời điểm của cặp truy vấn vẫn như cũ. Nếu trọng số của $W_\tau$ và cả trọng số lẫn độ lệch của $L_a$ bằng không, công thức khôi phục đúng cổng chỉ dùng nội dung. Ngoài ra, phép chiếu $\tilde c_q^\perp$ lên $\operatorname{span}(\tilde s_q)^\perp$ bảo đảm $\langle\tilde c_q^\perp,\tilde s_q\rangle=0$ khi $\tilde s_q\ne 0$ và giữ nguyên $\tilde c_q^\perp=\tilde c_q$ khi $\tilde s_q=0$. [Kiểm thử](../tests/test_relation_messages.py) kiểm tra các bất biến này cùng tính bất biến với cạnh trùng trong cùng một thời điểm.
+**Bảo toàn hướng đẳng hướng, khả năng phân biệt lịch sử và trực giao hóa.** Với mọi ứng viên $o$, phép gắn kết vô hướng $\tilde e_{sro}=\beta_{sro}E_o^*$ ($\beta_{sro}>0$) thỏa mãn $\langle\tilde e_{sro},E_o^*\rangle/(\|\tilde e_{sro}\|\,\|E_o^*\|)=1$, giữ nguyên phương cầu của $E_o^*$ mà không gây quay lệch tọa độ. Khi hoán đổi thứ tự thời gian của các đích trong khi giữ cố định bảng embedding và trọng số RATK đồng nhất, cả $a_{sro},z_{sro}$ lẫn $q_{-s,ro}^{\rm sw}$ làm thay đổi trọng số quỹ đạo của từng đích trong khi vector hoạt động cấp cặp $a_q$ vẫn bất biến; khi triệt tiêu các phép chiếu thời gian và quỹ đạo, kênh Same khôi phục đúng tổng có trọng số khối lượng nhân chỉ phụ thuộc nội dung. Ngoài ra, phép chiếu $\tilde c_q^\perp$ lên $\operatorname{span}(\tilde s_q)^\perp$ bảo đảm $\langle\tilde c_q^\perp,\tilde s_q\rangle=0$ khi $\tilde s_q\ne 0$ và giữ nguyên $\tilde c_q^\perp=\tilde c_q$ khi $\tilde s_q=0$. [Kiểm thử](../tests/test_relation_messages.py) kiểm tra các bất biến này cùng tính bất biến với cạnh trùng trong cùng một thời điểm.
 
 ## 4. Giải mã song tuyến bảo toàn tọa độ và hỗn hợp von Mises–Fisher trên mặt cầu
 

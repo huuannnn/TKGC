@@ -304,7 +304,11 @@ class SnapshotReuseTests(unittest.TestCase):
         c = model.inductive_composer
         dec = model.ent_decoder
         bias_free = {c.query_subject, c.query_relation, c.same.value, c.same.gate,
-                     c.event_time, c.same_recency, c.same_head_content, c.same_head_time, c.cross_align_msg,
+                     c.event_time, c.event_traj, c.event_switch,
+                     c.same_amp_time, c.same_amp_traj,
+                     c.same_recency, c.same_traj_recency, c.same_switch_recency,
+                     c.same_head_content, c.same_head_time, c.same_head_traj, c.same_head_switch,
+                     c.cross_align_msg,
                      c.peer_sender, c.peer_receiver,
                      model.fusion.entity_gate, model.fusion.motion_gate,
                      c.cross.value, c.cross.gate, c.peer.value, c.peer.gate, roles.sender_role, roles.receiver_role, roles.receiver_inverse,
@@ -531,10 +535,10 @@ class SnapshotReuseTests(unittest.TestCase):
                 return roles.output(roles.signal(message) * gelu(context + projection(poles[r])))
 
             expected = (local[4]
-                        + receive(0, send(0, 0) + send(1, 0), roles.receiver_role)
-                        + receive(2, send(2, 2), roles.receiver_inverse)
-                        + receive(1, send(2, 1), roles.receiver_role)
-                        + receive(3, send(3, 3), roles.receiver_inverse))
+                        + 0.5 * (receive(0, 0.5 * (send(0, 0) + send(1, 0)), roles.receiver_role)
+                                 + receive(2, send(2, 2), roles.receiver_inverse)
+                                 + receive(1, send(2, 1), roles.receiver_role)
+                                 + receive(3, send(3, 3), roles.receiver_inverse)))
             torch.testing.assert_close(actual[4], expected)
 
     def test_new_tail_role_reads_only_visible_membership_and_preserves_zero_motion(self):
