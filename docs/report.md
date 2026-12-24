@@ -112,11 +112,19 @@ $$
 
 Cạnh trùng trong cùng một đồ thị chỉ đặt một chỉ báo hiện diện. Khi có ít nhất một kênh căn chỉnh tọa độ, cổng sự kiện thống nhất gắn từng đích với hệ cơ sở của $E^*$ là $g_{ujo}=\sigma(L_c(c_{ujo})+L_a(a_{ujo}))$ và $\hat e_{ujo}=E_o^*\odot g_{ujo}$. Hệ số truyền trong không gian ngữ cảnh từ quan hệ $j$ sang $r$ là $m_{rj}=L_m(L_s(R_j(t))\odot\sigma(L_t(R_r(t))))$. Các phép chiếu trong phần này có tham số riêng với RATK.
 
-**Same.** Kênh này tổng hợp các đích đã quan sát trực tiếp của chính cặp $(s,r)$ trong cơ sở của $E^*$:
+**Same.** Để ngăn các đích cũ từ những bước xa lấn át bước gần nhất và tránh việc cộng trung bình nhiều đích trên mặt cầu $\mathcal S_d$ trỏ nhầm vào thực thể không liên quan ở vùng giữa, kênh này vừa trọng số hóa tổng tích lũy theo độ trễ $w_{sro}\,\operatorname{softplus}(W_\rho a_{sro})$, vừa tách tuần tự $M$ hướng đích phân biệt ($h=1,\dots,M$) bằng chú ý cạnh tranh theo bán kính cầu $\sqrt d$:
 
 $$
-H_S=\sum_{o:T_{sro}\ne\varnothing}\hat e_{sro}.
+H_S=\sum_{o:T_{sro}\ne\varnothing}w_{sro}\,\operatorname{softplus}(W_\rho a_{sro})\,\hat e_{sro},\qquad
+\eta_{sro}^{(h)}=W_{\eta,c}^{(h)}c_{sro}+W_{\eta,a}^{(h)}a_{sro}+\log w_{sro}-\sqrt d\sum_{j<h}\alpha_{sro}^{(j)},
 $$
+
+$$
+\alpha_{sro}^{(h)}=\frac{\exp\eta_{sro}^{(h)}}{\sum_{o':T_{sro'}\ne\varnothing}\exp\eta_{sro'}^{(h)}},\qquad
+H_S^{(h)}=\sum_{o:T_{sro}\ne\varnothing}\alpha_{sro}^{(h)}\,\hat e_{sro}.
+$$
+
+Khi cặp $(s,r)$ chỉ có đúng một đích lịch sử trong cửa sổ, $\alpha_{sro}^{(h)}=1$ với mọi $h$. Khi $(s,r)$ có nhiều đích đồng thời hoặc chuyển giao qua các bước, từng đầu $h$ bóc tách một hướng ứng viên riêng trên $\mathcal S_d$ thay vì trộn chúng thành một tâm đám mây đơn đỉnh.
 
 **Cross.** Kênh này biểu diễn thông tin liên quan hệ của chính chủ thể ở hai chế độ: tổng ngữ cảnh $H_C$ cho phép biến đổi không gian con trong $h_q$, và tổng căn chỉnh tọa độ $H_C^{\rm align}$ với hệ số truyền có dấu $T_{rj}^{\rm align}=\tanh\big(W_m^{\rm align}(\sigma(L_t^{\rm align}(R_r(t)))\odot L_s^{\rm align}(R_j(t)))\big)$:
 
@@ -143,13 +151,13 @@ $$
 
 ### 4.3. Điều kiện hóa theo truy vấn
 
-Đặt $p_q=W_sE_s^*\odot\tanh(W_rR_r(t))$. Với $k\in\{S,C,P\}$, mô hình co từng tổng $H_k$ một lần qua $S(H_k)$ rồi tính $u_k=U_kS(H_k)$. Biểu diễn ngữ cảnh lịch sử và hai nhánh căn chỉnh tọa độ là
+Đặt $p_q=W_sE_s^*\odot\tanh(W_rR_r(t))$. Với $k\in\{S,C,P\}$, mô hình co từng tổng $H_k$ một lần qua $S(H_k)$ rồi tính $u_k=U_kS(H_k)$. Biểu diễn ngữ cảnh lịch sử và các nhánh căn chỉnh tọa độ là
 
 $$
-h_q=\sum_k u_k\odot\sigma((V_kp_q)\odot u_k),\qquad \tilde s_q=S(H_S),\qquad \tilde c_q=S(H_C^{\rm align}).
+h_q=\sum_k u_k\odot\sigma((V_kp_q)\odot u_k),\qquad \tilde s_q=S(H_S),\qquad \tilde s_q^{(h)}=S\big(H_S^{(h)}\big),\qquad \tilde c_q=S(H_C^{\rm align}).
 $$
 
-Kênh không có quan sát đóng góp vector không. Phép co hướng tâm giữ nguyên hướng tọa độ của $\tilde s_q$ và $\tilde c_q$ trong cơ sở của $E^*$ đồng thời chặn chuẩn khi chủ thể có nhiều sự kiện lịch sử.
+Kênh không có quan sát đóng góp vector không. Phép co hướng tâm giữ nguyên hướng tọa độ của $\tilde s_q$, $\{\tilde s_q^{(h)}\}_{h=1}^M$ và $\tilde c_q$ trong cơ sở của $E^*$ đồng thời chặn chuẩn khi chủ thể có nhiều sự kiện lịch sử.
 
 ## 5. Biểu diễn thời gian, giải mã và hàm mục tiêu
 
@@ -186,13 +194,18 @@ $$
 $$
 
 $$
-z_q=\operatorname{softplus}(L_\kappa(c_q))\odot\operatorname{LN}(g_q)
-+\operatorname{softplus}(L_\alpha(c_q)+W_\alpha\tilde s_q)\odot\tilde s_q
-+\gamma_q\odot\tilde c_q^\perp,\qquad
-f_q(v)=\frac{\langle z_q,E_v^*\rangle}{\sqrt d}.
+z_q^{\rm base}=\operatorname{softplus}(L_\kappa(c_q))\odot\operatorname{LN}(g_q)+\gamma_q\odot\tilde c_q^\perp,\qquad
+z_q^{(0)}=z_q^{\rm base}+\operatorname{softplus}(L_\alpha(c_q)+W_\alpha\tilde s_q)\odot\tilde s_q.
 $$
 
-Cổng $\gamma_q\in(0,1)^d$ nhận trực tiếp hoạt động cặp $a_q$, cho phép các cặp $(s,r)$ đã có lịch sử trực tiếp ($a_q\ne 0$) điều tiết hoặc đóng nhánh sao chép liên quan hệ trong khi các cặp chưa có lịch sử trực tiếp ($a_q=0,\tilde s_q=0$) nhận chuyển giao tọa độ $E_o^*$ từ các quan hệ khác của cùng chủ thể.
+Để biểu diễn phân phối đa đỉnh trên mặt cầu $\mathcal S_d$ khi cặp $(s,r)$ có nhiều đích lịch sử mà không bị suy biến về một vector trung bình đơn đỉnh, bộ giải mã kết hợp nhánh cơ sở $z_q^{(0)}$ với $M$ hướng hỗn hợp von Mises–Fisher $z_q^{(h)}$ ($h=1,\dots,M$) cùng trọng số trộn $\pi_q=\operatorname{softmax}(L_\pi(c_q))\in\Delta^M$ trên cùng bảng ứng viên $E^*$:
+
+$$
+z_q^{(h)}=z_q^{\rm base}+\operatorname{softplus}\big(L_{\alpha,h}(c_q)+W_\beta\tilde s_q^{(h)}\big)\odot\tilde s_q^{(h)},\qquad
+f_q(v)=\log\sum_{m=0}^M\pi_{q,m}\exp\frac{\langle z_q^{(m)},E_v^*\rangle}{\sqrt d}.
+$$
+
+Khi cặp $(s,r)$ chưa có lịch sử trực tiếp ($\tilde s_q=0,\tilde s_q^{(h)}=0$), mọi thành phần $z_q^{(m)}$ đều trùng khít $z_q^{\rm base}$ và $\sum_{m=0}^M\pi_{q,m}=1$ khôi phục chính xác $\langle z_q^{\rm base},E_v^*\rangle/\sqrt d$. Cổng $\gamma_q\in(0,1)^d$ nhận trực tiếp hoạt động cặp $a_q$, cho phép các cặp đã hoạt động ($a_q\ne 0$) điều tiết nhánh liên quan hệ trong khi các cặp chưa có lịch sử trực tiếp nhận chuyển giao tọa độ $E_o^*$ từ các quan hệ khác của cùng chủ thể.
 
 Với hàng đích $i$, gọi $A_t(s_i,r_i)$ là tập đáp án đúng tại thời điểm $t$ và $D_i=\mathcal E\setminus(A_t(s_i,r_i)\setminus\{o_i\})$. PredictionNLL lấy trung bình trên $N_t$ hàng của đồ thị đích.
 

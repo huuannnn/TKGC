@@ -55,10 +55,13 @@ class EmbeddingTests(unittest.TestCase):
         self.assertFalse(activity[1:].any())
         dst = self.ent[[1, 4]]
         timing = torch.stack((expected, .7 * m.lag_emb.weight[0]))
+        mass = self.ent.new_tensor([[1.0], [0.7]])
         x = F.gelu(m.event_object(dst) + m.event_relation(self.rel[0]) + m.event_time(timing))
         gate = torch.sigmoid(m.content(x) + m.same_time(timing))
-        torch.testing.assert_close(c["same"][0], (dst * gate).sum(0))
+        recency = mass * F.softplus(m.same_recency(timing))
+        torch.testing.assert_close(c["same"][0], (dst * gate * recency).sum(0))
         self.assertFalse(c["same"][1:].any())
+        self.assertFalse(c["same_modes"][1:].any())
         self.assertFalse(c["cross"][0].any())
         self.assertFalse(c["cross_aligned"][0].any())
 
@@ -77,11 +80,16 @@ class EmbeddingTests(unittest.TestCase):
         align_msg = torch.tanh(m.cross_align_msg(m.cross_align_sender(self.rel[2])
                                                  * m.cross_align_receiver(self.rel[0]).sigmoid()))
         torch.testing.assert_close(c["cross_aligned"][0], align_msg * (self.ent[4] * gate))
-        torch.testing.assert_close(c["same"][1], self.ent[4] * gate)
+        recency = F.softplus(m.same_recency(t_lag))
+        torch.testing.assert_close(c["same"][1], self.ent[4] * gate * recency)
+        # With a single historical target in (0, 2), all M peeled modes have exact weight 1 on entity 4.
+        torch.testing.assert_close(
+            c["same_modes"][1], (self.ent[4] * gate).unsqueeze(0).expand(m.num_same_modes, -1)
+        )
         torch.testing.assert_close(activity[1], t_lag)
         self.assertFalse(
-            activity[0].any() or c["same"][0].any() or c["cross"][1].any()
-            or c["cross_aligned"][1].any() or c["peer"].any()
+            activity[0].any() or c["same"][0].any() or c["same_modes"][0].any()
+            or c["cross"][1].any() or c["cross_aligned"][1].any() or c["peer"].any()
         )
 
     def test_timing_tracks_slots_not_multiplicity_or_object_identity(self):
@@ -106,13 +114,17 @@ class EmbeddingTests(unittest.TestCase):
         m = self.comp
         with torch.no_grad():
             m.event_time.weight.zero_()
+            m.same_recency.weight.zero_()
             m.same_time.weight.zero_()
             m.same_time.bias.zero_()
         graphs = [self.snap, snapshot([(0, 0, 1), (0, 0, 4)])]
         dst = self.ent[[1, 4]]
         content = F.gelu(m.event_object(dst) + m.event_relation(self.rel[0]))
-        original = (dst * m.content(content).sigmoid()).sum(0)
-        k = self.ent.new_tensor([[.3, .7]]).expand(4, 2)
+        # Under uniform kernel 0.5 per slot and zero temporal projections, triple appearing in both slots
+        # carries total mass 1.0 while triple appearing in one slot carries mass 0.5, scaled by log(2).
+        k = self.ent.new_tensor([[.5, .5]]).expand(4, 2)
+        masses = self.ent.new_tensor([[1.0], [0.5]])
+        original = (dst * m.content(content).sigmoid() * masses * F.softplus(self.ent.new_tensor(0.0))).sum(0)
         for order in (graphs, graphs[::-1]):
             contexts, _ = self.contexts(order, k)
             torch.testing.assert_close(contexts["same"][0], original)
@@ -124,10 +136,10 @@ class EmbeddingTests(unittest.TestCase):
         c, activity = self.contexts(graphs, k)
         swapped, other_activity = self.contexts(list(reversed(graphs)), k)
         torch.testing.assert_close(activity, other_activity)
-        for name in ("same", "cross", "cross_aligned", "peer"):
+        for name in ("same", "same_modes", "cross", "cross_aligned", "peer"):
             self.assertFalse(torch.allclose(c[name], swapped[name]))
-        params = (k, m.lag_emb.weight, m.event_time.weight, m.content.weight, m.content.bias,
-                  m.same_time.weight, m.same_time.bias)
+        params = (k, m.lag_emb.weight, m.event_time.weight, m.same_recency.weight,
+                  m.content.weight, m.content.bias, m.same_time.weight, m.same_time.bias)
         for grad in torch.autograd.grad(c["same"][0].square().sum(), params):
             self.assertTrue(grad.isfinite().all() and grad.norm() > 0)
 
@@ -248,17 +260,21 @@ class EmbeddingTests(unittest.TestCase):
 
     def test_all_three_contexts_receive_prediction_gradients(self):
         ent, rel = self.ent.requires_grad_(), self.rel.requires_grad_()
-        kernel = self.kernel.log().requires_grad_()
-        snap = snapshot([(0, 0, 1), (0, 2, 4), (2, 0, 1), (2, 0, 3), (1, 2, 5)])
+        kernel = self.ent.new_tensor([[.3, .7]]).expand(4, 2).log().requires_grad_()
+        early = snapshot([(0, 0, 1), (0, 2, 4), (2, 0, 1)])
+        late = snapshot([(0, 0, 3), (2, 0, 3), (1, 2, 5)])
         ratk = self.ns["GlobalRelationDynamics"](2, 8).double()
-        dyn, aux = ratk(rel, [snap], entity_state=ent)
+        dyn, aux = ratk(rel, [early, late], entity_state=ent)
         step = ratk.read_object_memory(aux["object_memory"], self.pairs, rel, dyn, True)
-        h, r, history, temporal, same, cross, activity = self.comp(
-            ent, dyn, kernel, [snap], self.pairs,
+        h, r, history, temporal, same, same_modes, cross, activity = self.comp(
+            ent, dyn, kernel, [early, late], self.pairs,
             relation_delta=aux["relation_delta"], object_step=step, return_aligned=True,
         )
         decoder = self.ns["SphericalQueryDecoder"](8).double().eval()
-        loss = -decoder(h, r, history, ent, temporal=temporal, same=same, cross=cross, activity=activity)[:, 4].mean()
+        loss = -decoder(
+            h, r, history, ent, temporal=temporal, same=same, same_modes=same_modes,
+            cross=cross, activity=activity,
+        )[:, 4].mean()
         gradients = torch.autograd.grad(loss, (ent, rel, kernel, *self.comp.parameters(), *decoder.parameters()))
         for grad in gradients:
             self.assertTrue(torch.isfinite(grad).all() and grad.norm() > 0)
@@ -334,14 +350,19 @@ class EmbeddingTests(unittest.TestCase):
         self.assertEqual(len(subject), 2)
         temporal = decode.call_args.kwargs["temporal"]
         same = decode.call_args.kwargs["same"]
+        same_modes = decode.call_args.kwargs["same_modes"]
         cross = decode.call_args.kwargs["cross"]
         activity = decode.call_args.kwargs["activity"]
         self.assertTrue(same[0].norm() > 0)
         self.assertFalse(same[1].any())
-        emb = model.ent_decoder.compose_query(
-            subject, relation, history, temporal=temporal, same=same, cross=cross, activity=activity
+        self.assertTrue(same_modes[0].norm() > 0)
+        self.assertFalse(same_modes[1].any())
+        modes, log_w, _ = model.ent_decoder.compose_modes(
+            subject, relation, history, temporal=temporal, same=same, same_modes=same_modes,
+            cross=cross, activity=activity,
         )
-        reference = ((emb @ entities.T) / 8**.5).log_softmax(1)[[0, 0, 0, 1]]
+        mode_logits = torch.einsum("qhd,vd->qhv", modes, entities) / 8**.5
+        reference = torch.logsumexp(mode_logits + log_w.unsqueeze(-1), dim=1).log_softmax(1)[[0, 0, 0, 1]]
         torch.testing.assert_close(full, reference)
         altered = q.clone()
         altered[:, 2] = 9
@@ -402,3 +423,13 @@ class EmbeddingTests(unittest.TestCase):
         torch.testing.assert_close(q_zero_cross, q_batch)
         self.assertFalse(torch.allclose(q_cross[:2], q_batch[:2]))
         torch.testing.assert_close(q_cross[2], q_batch[2], atol=1e-12, rtol=0)
+        # When Same is inactive (row 1: same=0, same_modes=0), multi-mode vMF collapses identically to single-mode!
+        same_modes = torch.zeros(3, dec.num_same_modes, 8, dtype=torch.double)
+        same_modes[0, 0] = ent[5]
+        same_modes[0, 1] = ent[6]
+        scores_vmf = dec(sub, rel, hist, ent, temporal=temp, same=same, same_modes=same_modes,
+                         cross=cross, activity=act)
+        scores_single_mode = dec(sub, rel, hist, ent, temporal=temp, same=same, same_modes=None,
+                                 cross=cross, activity=act)
+        torch.testing.assert_close(scores_vmf[1], scores_single_mode[1])
+        self.assertFalse(torch.allclose(scores_vmf[0], scores_single_mode[0]))

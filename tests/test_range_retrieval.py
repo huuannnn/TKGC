@@ -304,14 +304,15 @@ class SnapshotReuseTests(unittest.TestCase):
         c = model.inductive_composer
         dec = model.ent_decoder
         bias_free = {c.query_subject, c.query_relation, c.same.value, c.same.gate,
-                     c.event_time, c.cross_align_msg, c.peer_sender, c.peer_receiver,
+                     c.event_time, c.same_recency, c.same_head_content, c.same_head_time, c.cross_align_msg,
+                     c.peer_sender, c.peer_receiver,
                      model.fusion.entity_gate, model.fusion.motion_gate,
                      c.cross.value, c.cross.gate, c.peer.value, c.peer.gate, roles.sender_role, roles.receiver_role, roles.receiver_inverse,
                      roles.motion, roles.signal, roles.output, *model.ratk.temporal_proj,
                      model.ratk.phase_cos, model.ratk.phase_sin, model.ratk.content_gate,
                      model.ratk.base_lag, model.ratk.dynamic_lag,
                      dec.u_hist, dec.v_temp, dec.diag_ctx, dec.hist_res, dec.temp_res,
-                     dec.ctx_rel, dec.ctx_temp, dec.same_value_scale,
+                     dec.ctx_rel, dec.ctx_temp, dec.same_value_scale, dec.same_head_val,
                      dec.cross_gate_act, dec.cross_gate_val}
         for name, layer in model.named_modules():
             if layer in bias_free:
