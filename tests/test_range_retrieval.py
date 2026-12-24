@@ -423,7 +423,8 @@ class SnapshotReuseTests(unittest.TestCase):
             model = ns['Model'].from_config(ns['model_config'], self.cfg, ds.num_nodes, ds.num_rels)
         roles = model.evolution.roles
         c = model.inductive_composer
-        bias_free = {c.query_subject, c.query_relation, c.peer_sender, c.peer_receiver,
+        bias_free = {c.query_subject, c.query_relation, c.same.value, c.same.gate,
+                     c.peer_sender, c.peer_receiver,
                      model.fusion.entity_gate, model.fusion.motion_gate,
                      c.cross.value, c.cross.gate, c.peer.value, c.peer.gate, roles.sender_role, roles.receiver_role, roles.receiver_inverse,
                      roles.motion, roles.signal, roles.output, *model.ratk.temporal_proj,
@@ -519,7 +520,8 @@ class SnapshotReuseTests(unittest.TestCase):
                 self.assertEqual(model.fusion is not None, dynamic)
                 adapted = model.ratk is not None and model.use_adaptive_lag_kernel
                 torch.testing.assert_close(inputs["rel_norm"], state if dynamic else base)
-                self.assertNotIn("relation_delta", inputs)
+                torch.testing.assert_close(inputs["relation_delta"],
+                                           trace["relation_delta"] if dynamic else torch.zeros_like(base))
                 torch.testing.assert_close(inputs["log_kernel"],
                                            trace["evidence_log_kernel"] if adapted else uniform)
 
@@ -694,8 +696,9 @@ class SnapshotReuseTests(unittest.TestCase):
         ent = ns['spherical_project'](torch.randn(4, 8))
         rel = ent[:2]
         for pairs in (torch.tensor([[0, 1]]), torch.empty(0, 2, dtype=torch.long)):
-            subject, relation, history, facets = comp(ent, rel, torch.empty(2, 0), [], pairs)
-            self.assertIsNone(facets)
+            subject, relation, history, temporal = comp(
+                ent, rel, torch.empty(2, 0), [], pairs, relation_delta=torch.zeros_like(rel))
+            torch.testing.assert_close(temporal, torch.zeros_like(subject))
             torch.testing.assert_close(history, torch.zeros_like(subject))
             torch.testing.assert_close(subject, ent[pairs[:, 0]])
             torch.testing.assert_close(relation, rel[pairs[:, 1]])
