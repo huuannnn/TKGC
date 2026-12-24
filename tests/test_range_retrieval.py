@@ -423,8 +423,7 @@ class SnapshotReuseTests(unittest.TestCase):
             model = ns['Model'].from_config(ns['model_config'], self.cfg, ds.num_nodes, ds.num_rels)
         roles = model.evolution.roles
         c = model.inductive_composer
-        bias_free = {c.query_subject, c.query_relation, c.same.value, c.same.gate,
-                     c.content, c.persistence, c.peer_sender, c.peer_receiver,
+        bias_free = {c.query_subject, c.query_relation, c.peer_sender, c.peer_receiver,
                      model.fusion.entity_gate, model.fusion.motion_gate,
                      c.cross.value, c.cross.gate, c.peer.value, c.peer.gate, roles.sender_role, roles.receiver_role, roles.receiver_inverse,
                      roles.motion, roles.signal, roles.output, *model.ratk.temporal_proj,
@@ -695,7 +694,8 @@ class SnapshotReuseTests(unittest.TestCase):
         ent = ns['spherical_project'](torch.randn(4, 8))
         rel = ent[:2]
         for pairs in (torch.tensor([[0, 1]]), torch.empty(0, 2, dtype=torch.long)):
-            subject, relation, history = comp(ent, rel, torch.empty(2, 0), [], pairs)
+            subject, relation, history, facets = comp(ent, rel, torch.empty(2, 0), [], pairs)
+            self.assertIsNone(facets)
             torch.testing.assert_close(history, torch.zeros_like(subject))
             torch.testing.assert_close(subject, ent[pairs[:, 0]])
             torch.testing.assert_close(relation, rel[pairs[:, 1]])
