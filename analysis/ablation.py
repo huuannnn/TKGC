@@ -263,17 +263,6 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
             model_overrides={"inductive_kwargs": {"use_peer_bridge": False}},
         ),
         AblationSpec(
-            variant_id="C3b_without_role_proto",
-            display_name="w/o Orthogonal Relation Role Prototype",
-            contribution_group="C3: Historical Context",
-            research_hypothesis="Removing orthogonal leave-subject-out relation target prototype in E* degrades non-repeat generalization within fixed K = 16.",
-            target_regimes=("new_tail", "unseen_pair", "cross_relation"),
-            manipulation_check_metric="mrr",
-            primary_evidence_metric="new_tail_mrr",
-            expected_mechanistic_signature="Disables coordinate-aligned relation domain prototype while keeping Same/Cross/Peer intact.",
-            model_overrides={"inductive_kwargs": {"use_role_prototype": False}},
-        ),
-        AblationSpec(
             variant_id="C4_no_inductive_composer",
             display_name="w/o Inductive Composer (No History, Timing, or Object Memory)",
             contribution_group="C3: Historical Context",

@@ -127,26 +127,15 @@ $$
 m_{rj}\odot\big(w_{sja}\,\sigma(W_A D_{sja})\big)\odot\big(w_{pja}\,\sigma(W_B D_{pja})\big)\odot\big(w_{pjb}\,D_{pjb}\big).
 $$
 
-### 4.3. Điều kiện hóa theo truy vấn và nguyên mẫu miền đích trực giao
+### 4.3. Điều kiện hóa theo truy vấn
 
-**Role Prototype.** Tận dụng mật độ xuất hiện cao của quan hệ $r$ trên toàn bộ các chủ thể khác $p\ne s$ trong cửa sổ $K$, mô hình trích xuất nguyên mẫu miền đích của quan hệ trực tiếp trong cơ sở của $E^*$:
-
-$$
-a_{pro}=\sum_{\tau\in T_{pro}}K_r(\tau)\ell_{i(\tau)},\qquad
-P_{-s,r}=\sum_{p\ne s}\sum_{o:T_{pro}\ne\varnothing}w_{pro}\,E_o^*\odot\sigma(L_p(c_{pro})+L_\tau(a_{pro})),\qquad
-W_{-s,r}=\sum_{p\ne s}\sum_{o:T_{pro}\ne\varnothing}w_{pro}.
-$$
-
-Khi có ít nhất một bộ ba từ chủ thể khác ($N_{-s,r}>0$), trung bình chuẩn hóa theo khối lượng nhân $\bar P_{-s,r}=P_{-s,r}/W_{-s,r}$ được co hướng tâm thành $\tilde r_q=S(\bar P_{-s,r})$ (ngược lại $\tilde r_q=0$).
-
-Đặt $p_q=W_sE_s^*\odot\tanh(W_rR_r(t))$. Với $k\in\{S,C,P\}$, mô hình co từng tổng $H_k$ một lần qua $S(H_k)$ rồi tính $u_k=U_kS(H_k)$. Biểu diễn ngữ cảnh lịch sử và hai nhánh căn chỉnh tọa độ trong cơ sở $E^*$ là
+Đặt $p_q=W_sE_s^*\odot\tanh(W_rR_r(t))$. Với $k\in\{S,C,P\}$, mô hình co từng tổng $H_k$ một lần qua $S(H_k)$ rồi tính $u_k=U_kS(H_k)$. Biểu diễn ngữ cảnh lịch sử và nhánh căn chỉnh tọa độ Same là
 
 $$
-h_q=\sum_k u_k\odot\sigma((V_kp_q)\odot u_k),\qquad \tilde s_q=S(H_S),\qquad
-\tilde r_q^\perp=\tilde r_q-\frac{\langle\tilde r_q,\tilde s_q\rangle}{\max(\|\tilde s_q\|^2,\varepsilon)}\tilde s_q.
+h_q=\sum_k u_k\odot\sigma((V_kp_q)\odot u_k),\qquad \tilde s_q=S(H_S).
 $$
 
-Kênh không có quan sát đóng góp vector không. Phép chiếu trực giao $\tilde r_q^\perp\in\operatorname{span}(\tilde s_q)^\perp$ bảo đảm nguyên mẫu miền đích của quan hệ cung cấp tín hiệu suy diễn cho đích mới và cặp mới mà không làm suy giảm biên độ phân biệt của $\tilde s_q$ trên các sự kiện lặp.
+Kênh không có quan sát đóng góp vector không. Phép co hướng tâm $\tilde s_q=S(H_S)$ giữ nguyên hướng tọa độ trong cơ sở của $E^*$ đồng thời chặn chuẩn khi truy vấn có nhiều đích lịch sử.
 
 ## 5. Biểu diễn thời gian, giải mã và hàm mục tiêu
 
@@ -171,13 +160,12 @@ v_q=\tanh(V_rR_q^{\rm obj}+V_tT_q+b_v),
 $$
 
 $$
-g_q=W_o\,\operatorname{Drop}(u_q\odot v_q)+W_d(E_s^*\odot R_q^{\rm obj})+W_rR_q^{\rm obj}+W_hh_q+W_tT_q,\qquad
+g_q=W_o\,\operatorname{Drop}(u_q\odot v_q)+W_d(E_s^*\odot R_q^{\rm obj})+W_hh_q+W_tT_q,\qquad
 c_q=\operatorname{GELU}(C_sE_s^*+C_rR_q^{\rm obj}+C_tT_q+b_c),
 $$
 
 $$
 z_q=\operatorname{softplus}(L_\kappa(c_q))\odot\operatorname{LN}(g_q)
-+\operatorname{softplus}(L_\beta(c_q)+W_\beta\tilde r_q^\perp)\odot\tilde r_q^\perp
 +\operatorname{softplus}(L_\alpha(c_q)+W_\alpha\tilde s_q)\odot\tilde s_q,\qquad
 f_q(v)=\frac{\langle z_q,E_v^*\rangle}{\sqrt d}.
 $$
@@ -231,4 +219,4 @@ Biểu đồ RATK trình bày trọng số theo độ trễ của bốn quan h�
 
 ## 9. Thí nghiệm loại bỏ từng nguồn lịch sử
 
-Ô cuối tạo năm cấu hình gồm mô hình đầy đủ và bốn biến thể lần lượt bỏ Same, Cross, Peer hoặc Role Prototype. Mỗi cấu hình cần được khởi tạo và huấn luyện độc lập với cùng phân hoạch dữ liệu, tập hạt giống ngẫu nhiên và quy tắc chọn mô hình. Việc bỏ Same vẫn giữ kênh thời gian cấp truy vấn. So sánh MRR chung và MRR từng nhóm để đánh giá ảnh hưởng của mỗi nguồn.
+Ô cuối tạo bốn cấu hình gồm mô hình đầy đủ và ba biến thể lần lượt bỏ Same, Cross hoặc Peer. Mỗi cấu hình cần được khởi tạo và huấn luyện độc lập với cùng phân hoạch dữ liệu, tập hạt giống ngẫu nhiên và quy tắc chọn mô hình. Việc bỏ Same vẫn giữ kênh thời gian cấp truy vấn. So sánh MRR chung và MRR từng nhóm để đánh giá ảnh hưởng của mỗi nguồn.
