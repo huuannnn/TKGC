@@ -27,19 +27,19 @@ Short và Long tích lũy cùng chuỗi sự kiện với hai hệ số duy trì
 
 ## 3. Biểu diễn lịch sử gắn với từng đích
 
-Same tổng hợp thời gian xuất hiện của từng bộ ba trước khi gộp các đích. Cross khai thác lịch sử của cùng chủ thể dưới quan hệ khác và Peer khai thác đường đi qua đối tượng chung, mỗi bộ ba đều được trọng số hóa theo khối lượng nhân thời gian RATK $w_{ujo}=\sum_{\tau\in T_{ujo}}K_j(\tau)$. Mỗi kênh tạo một vector ngữ cảnh cho cặp truy vấn, đồng thời nhánh $\tilde s_q=S(H_S)$ giữ nguyên căn chỉnh tọa độ với bảng $E^*$.
+Mọi bộ ba phân biệt $(u,j,o)$ trong cửa sổ đều tích hợp trực tiếp biểu diễn độ trễ $a_{ujo}=\sum_{\tau\in T_{ujo}}K_j(\tau)\ell_{i(\tau)}$ vào nội dung sự kiện $c_{ujo}=\operatorname{GELU}(L_o(E_o^*)+L_J(R_j(t))+W_\tau a_{ujo})$. Same tổng hợp các đích trực tiếp của $(s,r)$ trong cơ sở của $E^*$. Cross hoạt động ở hai chế độ: truyền ngữ cảnh sang $h_q$ để xử lý liên quan hệ khác miền và chuyển giao tọa độ có dấu $\tilde c_q=S(H_C^{\rm align})$ trong cơ sở của $E^*$. Peer chuẩn hóa đường đi 3 chặng theo khối lượng nhân của các đích đồng cấp và khối lượng nhân tại neo chung $(j,a)$ để các neo bậc cao không lấn át các neo đặc thù.
 
-**Khả năng phân biệt lịch sử.** Xét hai đích $a,b$ có embedding $e_a,e_b$ và hai vector thời gian $u,v$. Gọi $g_o(w)=\sigma(L_c(c_{sro})+L_a(w))$. Khi hoán đổi thời điểm của hai đích và giữ cố định bảng embedding cùng trọng số RATK, chênh lệch biểu diễn Same bằng
+**Khả năng phân biệt lịch sử và trực giao hóa.** Xét hai đích $a,b$ có embedding $e_a,e_b$ và hai vector thời gian $u,v$. Gọi $g_o(w)=\sigma(L_c(c_{sro}(w))+L_a(w))$. Khi hoán đổi thời điểm của hai đích và giữ cố định bảng embedding cùng trọng số RATK, chênh lệch biểu diễn Same bằng
 
 $$
 e_a\odot[g_a(u)-g_a(v)]+e_b\odot[g_b(v)-g_b(u)].
 $$
 
-Tập thời điểm của cặp truy vấn vẫn như cũ. Same phân biệt hai lịch sử khi biểu thức trên khác không. Nếu cả trọng số và độ lệch của $L_a$ bằng không, công thức khôi phục đúng cổng chỉ dùng nội dung. [Kiểm thử](../tests/test_relation_messages.py) kiểm tra hai trường hợp này và tính bất biến với cạnh trùng trong cùng một thời điểm.
+Tập thời điểm của cặp truy vấn vẫn như cũ. Nếu trọng số của $W_\tau$ và cả trọng số lẫn độ lệch của $L_a$ bằng không, công thức khôi phục đúng cổng chỉ dùng nội dung. Ngoài ra, phép chiếu $\tilde c_q^\perp$ lên $\operatorname{span}(\tilde s_q)^\perp$ bảo đảm $\langle\tilde c_q^\perp,\tilde s_q\rangle=0$ khi $\tilde s_q\ne 0$ và giữ nguyên $\tilde c_q^\perp=\tilde c_q$ khi $\tilde s_q=0$. [Kiểm thử](../tests/test_relation_messages.py) kiểm tra các bất biến này cùng tính bất biến với cạnh trùng trong cùng một thời điểm.
 
 ## 4. Giải mã song tuyến bảo toàn tọa độ và mục tiêu dự đoán
 
-SphericalQueryDecoder nhận biểu diễn chủ thể, quan hệ đã điều kiện hóa theo bộ nhớ, nội dung lịch sử, động lực thời gian và nhánh lịch sử căn chỉnh tọa độ $\tilde s_q$. Không dùng tích chập một chiều trên chỉ số tọa độ hay BatchNorm1d, bộ giải mã kết hợp tương tác song tuyến phân rã hạng với hệ số tập trung dương học theo truy vấn. Mọi ứng viên dùng cùng bảng thực thể $E^*$. Mỗi cặp chủ thể và quan hệ tại cùng thời điểm chỉ cần một lần chấm điểm.
+SphericalQueryDecoder nhận biểu diễn chủ thể, quan hệ đã điều kiện hóa theo bộ nhớ, nội dung lịch sử, động lực thời gian và hai nhánh căn chỉnh tọa độ $(\tilde s_q,\tilde c_q^\perp)$, trong đó nhánh liên quan hệ $\tilde c_q^\perp$ được điều tiết bởi cổng bị chặn điều kiện hóa theo hoạt động cặp $a_q$. Không dùng tích chập một chiều trên chỉ số tọa độ hay BatchNorm1d, bộ giải mã kết hợp tương tác song tuyến phân rã hạng với hệ số tập trung dương học theo truy vấn. Mọi ứng viên dùng cùng bảng thực thể $E^*$. Mỗi cặp chủ thể và quan hệ tại cùng thời điểm chỉ cần một lần chấm điểm.
 
 **Tương đương khi lọc.** Gọi $f(v)$ là điểm của ứng viên $v$ và $D_i$ là miền giữ lại cho hàng $i$. Xác suất sau khi lọc thỏa mãn
 

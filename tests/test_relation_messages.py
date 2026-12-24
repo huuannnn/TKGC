@@ -54,12 +54,13 @@ class EmbeddingTests(unittest.TestCase):
         torch.testing.assert_close(activity[0], expected)
         self.assertFalse(activity[1:].any())
         dst = self.ent[[1, 4]]
-        x = F.gelu(m.event_object(dst) + m.event_relation(self.rel[0]))
         timing = torch.stack((expected, .7 * m.lag_emb.weight[0]))
+        x = F.gelu(m.event_object(dst) + m.event_relation(self.rel[0]) + m.event_time(timing))
         gate = torch.sigmoid(m.content(x) + m.same_time(timing))
         torch.testing.assert_close(c["same"][0], (dst * gate).sum(0))
         self.assertFalse(c["same"][1:].any())
         self.assertFalse(c["cross"][0].any())
+        self.assertFalse(c["cross_aligned"][0].any())
 
     def test_out_of_phase_cross_and_same_separate_time_from_content(self):
         m = self.comp
@@ -67,14 +68,21 @@ class EmbeddingTests(unittest.TestCase):
         now = snapshot([(1, 0, 3)])
         k = self.ent.new_tensor([[0, 1], [.5, .5], [1, 0], [.5, .5]])
         c, activity = self.contexts([past, now], k)
-        x = F.gelu(m.event_object(self.ent[4]) + m.event_relation(self.rel[2]))
+        t_lag = m.lag_emb.weight[1]
+        x = F.gelu(m.event_object(self.ent[4]) + m.event_relation(self.rel[2]) + m.event_time(t_lag))
         msg = m.relation_message(m.relation_sender(self.rel[2])
                                  * m.relation_receiver(self.rel[0]).sigmoid())
         torch.testing.assert_close(c["cross"][0], msg * x)
-        gate = torch.sigmoid(m.content(x) + m.same_time(m.lag_emb.weight[1]))
+        gate = torch.sigmoid(m.content(x) + m.same_time(t_lag))
+        align_msg = torch.tanh(m.cross_align_msg(m.cross_align_sender(self.rel[2])
+                                                 * m.cross_align_receiver(self.rel[0]).sigmoid()))
+        torch.testing.assert_close(c["cross_aligned"][0], align_msg * (self.ent[4] * gate))
         torch.testing.assert_close(c["same"][1], self.ent[4] * gate)
-        torch.testing.assert_close(activity[1], m.lag_emb.weight[1])
-        self.assertFalse(activity[0].any() or c["same"][0].any() or c["cross"][1].any() or c["peer"].any())
+        torch.testing.assert_close(activity[1], t_lag)
+        self.assertFalse(
+            activity[0].any() or c["same"][0].any() or c["cross"][1].any()
+            or c["cross_aligned"][1].any() or c["peer"].any()
+        )
 
     def test_timing_tracks_slots_not_multiplicity_or_object_identity(self):
         single = snapshot([(0, 0, 1)])
@@ -85,12 +93,10 @@ class EmbeddingTests(unittest.TestCase):
         repeated = self.contexts([single, single], k)
         duplicate = self.contexts([twice, snapshot([])], k)
         torch.testing.assert_close(previous, duplicate)
-        for name in ("cross", "peer"):
-            torch.testing.assert_close(previous[0][name], current[0][name])
-        # Under uniform 0.5 kernel per slot, appearing in both slots doubles RATK lag mass vs one slot.
-        torch.testing.assert_close(repeated[0]["cross"], 2.0 * previous[0]["cross"])
         for other in (current, repeated):
             self.assertFalse(torch.allclose(previous[0]["same"], other[0]["same"]))
+            self.assertFalse(torch.allclose(previous[0]["cross"], other[0]["cross"]))
+            self.assertFalse(torch.allclose(previous[0]["cross_aligned"], other[0]["cross_aligned"]))
             self.assertFalse(torch.allclose(previous[1], other[1]))
         other_objects = self.contexts([snapshot([(0, 0, 3), (0, 0, 4)]), snapshot([])], k)
         torch.testing.assert_close(previous[1], other_objects[1])
@@ -99,6 +105,7 @@ class EmbeddingTests(unittest.TestCase):
     def test_zero_temporal_projection_recovers_original_same(self):
         m = self.comp
         with torch.no_grad():
+            m.event_time.weight.zero_()
             m.same_time.weight.zero_()
             m.same_time.bias.zero_()
         graphs = [self.snap, snapshot([(0, 0, 1), (0, 0, 4)])]
@@ -117,10 +124,9 @@ class EmbeddingTests(unittest.TestCase):
         c, activity = self.contexts(graphs, k)
         swapped, other_activity = self.contexts(list(reversed(graphs)), k)
         torch.testing.assert_close(activity, other_activity)
-        for name in ("cross", "peer"):
-            torch.testing.assert_close(c[name], swapped[name])
-        self.assertFalse(torch.allclose(c["same"][0], swapped["same"][0]))
-        params = (k, m.lag_emb.weight, m.content.weight, m.content.bias,
+        for name in ("same", "cross", "cross_aligned", "peer"):
+            self.assertFalse(torch.allclose(c[name], swapped[name]))
+        params = (k, m.lag_emb.weight, m.event_time.weight, m.content.weight, m.content.bias,
                   m.same_time.weight, m.same_time.bias)
         for grad in torch.autograd.grad(c["same"][0].square().sum(), params):
             self.assertTrue(grad.isfinite().all() and grad.norm() > 0)
@@ -161,13 +167,25 @@ class EmbeddingTests(unittest.TestCase):
         result = self.comp._peer_history(x, mass, sr, inv, len(pairs), len(ro))
         ref = []
         for s, j in pairs.tolist():
-            paths = [(mass[i] * self.comp.peer_receiver(x[i]).sigmoid())
-                     * (mass[k] * self.comp.peer_sender(x[k]).sigmoid())
-                     * (mass[l] * x[l])
-                     for i, (u, r, a) in enumerate(triples) if (u, r) == (s, j)
-                     for k, (p, t, b) in enumerate(triples) if p != s and (t, b) == (j, a)
-                     for l, (q, h, c) in enumerate(triples) if (q, h) == (p, j) and c != a]
-            ref.append(sum(paths, torch.zeros_like(x[0])))
+            total = torch.zeros_like(x[0])
+            for i, (u, r, a) in enumerate(triples):
+                if (u, r) != (s, j):
+                    continue
+                peer_indices = [k for k, (p, t, b) in enumerate(triples) if p != s and (t, b) == (j, a)]
+                if not peer_indices:
+                    continue
+                anchor_mass = sum(mass[k] for k in peer_indices)
+                anchor_acc = torch.zeros_like(x[0])
+                for k in peer_indices:
+                    p = triples[k][0]
+                    target_indices = [l for l, (q, h, c) in enumerate(triples) if (q, h) == (p, j) and c != a]
+                    if not target_indices:
+                        continue
+                    target_mass = sum(mass[l] for l in target_indices)
+                    mean_targets = sum((mass[l] * x[l] for l in target_indices), torch.zeros_like(x[0])) / target_mass
+                    anchor_acc = anchor_acc + (mass[k] * self.comp.peer_sender(x[k]).sigmoid()) * mean_targets
+                total = total + (mass[i] * self.comp.peer_receiver(x[i]).sigmoid()) * (anchor_acc / anchor_mass)
+            ref.append(total)
         expected = torch.stack(ref)
         torch.testing.assert_close(result, expected)
         torch.testing.assert_close(torch.autograd.grad(result.square().sum(), (x, mass)),
@@ -231,14 +249,16 @@ class EmbeddingTests(unittest.TestCase):
     def test_all_three_contexts_receive_prediction_gradients(self):
         ent, rel = self.ent.requires_grad_(), self.rel.requires_grad_()
         kernel = self.kernel.log().requires_grad_()
+        snap = snapshot([(0, 0, 1), (0, 2, 4), (2, 0, 1), (2, 0, 3), (1, 2, 5)])
         ratk = self.ns["GlobalRelationDynamics"](2, 8).double()
-        dyn, aux = ratk(rel, [self.snap], entity_state=ent)
+        dyn, aux = ratk(rel, [snap], entity_state=ent)
         step = ratk.read_object_memory(aux["object_memory"], self.pairs, rel, dyn, True)
-        h, r, history, temporal, same = self.comp(ent, dyn, kernel, [self.snap], self.pairs,
-                                                  relation_delta=aux["relation_delta"], object_step=step,
-                                                  return_same=True)
+        h, r, history, temporal, same, cross, activity = self.comp(
+            ent, dyn, kernel, [snap], self.pairs,
+            relation_delta=aux["relation_delta"], object_step=step, return_aligned=True,
+        )
         decoder = self.ns["SphericalQueryDecoder"](8).double().eval()
-        loss = -decoder(h, r, history, ent, temporal=temporal, same=same)[:, 4].mean()
+        loss = -decoder(h, r, history, ent, temporal=temporal, same=same, cross=cross, activity=activity)[:, 4].mean()
         gradients = torch.autograd.grad(loss, (ent, rel, kernel, *self.comp.parameters(), *decoder.parameters()))
         for grad in gradients:
             self.assertTrue(torch.isfinite(grad).all() and grad.norm() > 0)
@@ -314,9 +334,13 @@ class EmbeddingTests(unittest.TestCase):
         self.assertEqual(len(subject), 2)
         temporal = decode.call_args.kwargs["temporal"]
         same = decode.call_args.kwargs["same"]
+        cross = decode.call_args.kwargs["cross"]
+        activity = decode.call_args.kwargs["activity"]
         self.assertTrue(same[0].norm() > 0)
         self.assertFalse(same[1].any())
-        emb = model.ent_decoder.compose_query(subject, relation, history, temporal=temporal, same=same)
+        emb = model.ent_decoder.compose_query(
+            subject, relation, history, temporal=temporal, same=same, cross=cross, activity=activity
+        )
         reference = ((emb @ entities.T) / 8**.5).log_softmax(1)[[0, 0, 0, 1]]
         torch.testing.assert_close(full, reference)
         altered = q.clone()
@@ -363,3 +387,18 @@ class EmbeddingTests(unittest.TestCase):
         # Empty query batch returns empty scores cleanly.
         empty_scores = dec(sub[:0], rel[:0], hist[:0], ent, temporal=temp[:0], same=same[:0])
         self.assertEqual(empty_scores.shape, (0, 12))
+        # Orthogonal Cross projection eliminates collinearity with Same while preserving inactive Same.
+        ortho_fn = self.ns["orthogonal_to_same"]
+        cross = torch.stack((2.5 * ent[5] + 0.5 * ent[2], ent[4], ent[9]))
+        ortho = ortho_fn(cross, same)
+        torch.testing.assert_close((ortho[0] * same[0]).sum(), ent.new_tensor(0.0), atol=1e-12, rtol=0)
+        torch.testing.assert_close(ortho[1], cross[1], atol=0, rtol=0)
+        torch.testing.assert_close(ortho[2], torch.zeros_like(ortho[2]), atol=1e-12, rtol=0)
+        act = torch.randn(3, 8, dtype=torch.double)
+        _, q_cross = dec(sub, rel, hist, ent, temporal=temp, same=same, cross=cross, activity=act,
+                         return_embedding=True)
+        _, q_zero_cross = dec(sub, rel, hist, ent, temporal=temp, same=same, cross=torch.zeros_like(cross),
+                              activity=act, return_embedding=True)
+        torch.testing.assert_close(q_zero_cross, q_batch)
+        self.assertFalse(torch.allclose(q_cross[:2], q_batch[:2]))
+        torch.testing.assert_close(q_cross[2], q_batch[2], atol=1e-12, rtol=0)

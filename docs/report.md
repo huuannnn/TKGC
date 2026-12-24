@@ -104,49 +104,63 @@ $$
 
 ### 4.2. Ba nguồn thông tin lịch sử
 
-Mỗi bộ ba phân biệt $(u,j,o)$ trong cửa sổ có tập thời điểm xuất hiện $T_{ujo}$, khối lượng nhân thời gian $w_{ujo}=\sum_{\tau\in T_{ujo}}K_j(\tau)$ và biểu diễn $c_{ujo}=\operatorname{GELU}(L_o(E_o^*)+L_J(R_j(t)))$. Hệ số truyền từ quan hệ $j$ đến $r$ là $m_{rj}=L_m(L_s(R_j(t))\odot\sigma(L_t(R_r(t))))$. Các phép chiếu trong phần này có tham số riêng với RATK.
-
-**Same.** Vector $\ell_{i(\tau)}$ mã hóa vị trí của đồ thị trong cửa sổ, với chỉ số 0 ứng với đồ thị gần nhất. Nội dung và thời gian cùng điều tiết một cổng vector.
+Vector $\ell_{i(\tau)}$ mã hóa vị trí của đồ thị trong cửa sổ, với chỉ số 0 ứng với đồ thị gần nhất. Mỗi bộ ba phân biệt $(u,j,o)$ trong cửa sổ có tập thời điểm xuất hiện $T_{ujo}$, khối lượng nhân thời gian $w_{ujo}=\sum_{\tau\in T_{ujo}}K_j(\tau)$, biểu diễn độ trễ $a_{ujo}=\sum_{\tau\in T_{ujo}}K_j(\tau)\ell_{i(\tau)}$ và nội dung nhạy thời gian thống nhất
 
 $$
-a_{sro}=\sum_{\tau\in T_{sro}} K_r(\tau)\ell_{i(\tau)},\qquad
-H_S=\sum_{o:T_{sro}\ne\varnothing}E_o^*\odot\sigma(L_c(c_{sro})+L_a(a_{sro})).
+c_{ujo}=\operatorname{GELU}\big(L_o(E_o^*)+L_J(R_j(t))+W_\tau a_{ujo}\big).
 $$
 
-Mỗi đích đóng góp một lần. Cạnh trùng trong cùng một đồ thị chỉ đặt một chỉ báo hiện diện. Phép nhân theo tọa độ giữ căn chỉnh trực tiếp với hệ cơ sở của $E^*$.
+Cạnh trùng trong cùng một đồ thị chỉ đặt một chỉ báo hiện diện. Khi có ít nhất một kênh căn chỉnh tọa độ, cổng sự kiện thống nhất gắn từng đích với hệ cơ sở của $E^*$ là $g_{ujo}=\sigma(L_c(c_{ujo})+L_a(a_{ujo}))$ và $\hat e_{ujo}=E_o^*\odot g_{ujo}$. Hệ số truyền trong không gian ngữ cảnh từ quan hệ $j$ sang $r$ là $m_{rj}=L_m(L_s(R_j(t))\odot\sigma(L_t(R_r(t))))$. Các phép chiếu trong phần này có tham số riêng với RATK.
 
-**Cross.** Kênh này tổng hợp các đích của chính chủ thể dưới những quan hệ khác theo khối lượng nhân RATK:
-
-$$
-H_C=\sum_{j\ne r}m_{rj}\odot\sum_{o:T_{sjo}\ne\varnothing}w_{sjo}\,c_{sjo}.
-$$
-
-**Peer.** Xét các đường $(s,j,a),(p,j,a),(p,j,b)$ với $p\ne s$ và $b\ne a$. Đặt $D_{ujo}=\operatorname{GELU}(c_{ujo})$. Mỗi đường được trọng số hóa theo khối lượng nhân thời gian của ba chặng và đóng góp vào $H_P$ một vector
+**Same.** Kênh này tổng hợp các đích đã quan sát trực tiếp của chính cặp $(s,r)$ trong cơ sở của $E^*$:
 
 $$
-m_{rj}\odot\big(w_{sja}\,\sigma(W_A D_{sja})\big)\odot\big(w_{pja}\,\sigma(W_B D_{pja})\big)\odot\big(w_{pjb}\,D_{pjb}\big).
+H_S=\sum_{o:T_{sro}\ne\varnothing}\hat e_{sro}.
+$$
+
+**Cross.** Kênh này biểu diễn thông tin liên quan hệ của chính chủ thể ở hai chế độ: tổng ngữ cảnh $H_C$ cho phép biến đổi không gian con trong $h_q$, và tổng căn chỉnh tọa độ $H_C^{\rm align}$ với hệ số truyền có dấu $T_{rj}^{\rm align}=\tanh\big(W_m^{\rm align}(\sigma(L_t^{\rm align}(R_r(t)))\odot L_s^{\rm align}(R_j(t)))\big)$:
+
+$$
+H_C=\sum_{j\ne r}m_{rj}\odot\sum_{o:T_{sjo}\ne\varnothing}w_{sjo}\,c_{sjo},\qquad
+H_C^{\rm align}=\sum_{j\ne r}T_{rj}^{\rm align}\odot\sum_{o:T_{sjo}\ne\varnothing}w_{sjo}\,\hat e_{sjo}.
+$$
+
+**Peer.** Xét các đường cộng tác $(s,j,a),(p,j,a),(p,j,b)$ với $p\ne s$ và $b\ne a$. Để ngăn các neo bậc cao lấn át các neo đặc thù, mô hình chuẩn hóa theo tổng khối lượng nhân của các đích khác tại đồng cấp $(p,j)$ và tổng khối lượng nhân của các chủ thể đồng cấp khác tại neo chung $(j,a)$:
+
+$$
+M_{pj,-a}^{\rm tgt}=\sum_{b\ne a}w_{pjb},\qquad
+\bar c_{pj,-a}=\begin{cases}\frac{1}{M_{pj,-a}^{\rm tgt}}\sum_{b\ne a}w_{pjb}\,c_{pjb},& N_{pj,-a}^{\rm tgt}>0,\\ 0,& N_{pj,-a}^{\rm tgt}=0,\end{cases}
+$$
+
+$$
+M_{-s,ja}^{\rm anc}=\sum_{p\ne s}w_{pja},\qquad
+\bar q_{-s,ja}=\begin{cases}\frac{1}{M_{-s,ja}^{\rm anc}}\sum_{p\ne s}\big(w_{pja}\,\sigma(W_Bc_{pja})\big)\odot\bar c_{pj,-a},& N_{-s,ja}^{\rm anc}>0,\\ 0,& N_{-s,ja}^{\rm anc}=0,\end{cases}
+$$
+
+$$
+H_P=\sum_j m_{rj}\odot\sum_{a:T_{sja}\ne\varnothing}\big(w_{sja}\,\sigma(W_Ac_{sja})\big)\odot\bar q_{-s,ja}.
 $$
 
 ### 4.3. Điều kiện hóa theo truy vấn
 
-Đặt $p_q=W_sE_s^*\odot\tanh(W_rR_r(t))$. Với $k\in\{S,C,P\}$, mô hình co từng tổng $H_k$ một lần qua $S(H_k)$ rồi tính $u_k=U_kS(H_k)$. Biểu diễn ngữ cảnh lịch sử và nhánh căn chỉnh tọa độ Same là
+Đặt $p_q=W_sE_s^*\odot\tanh(W_rR_r(t))$. Với $k\in\{S,C,P\}$, mô hình co từng tổng $H_k$ một lần qua $S(H_k)$ rồi tính $u_k=U_kS(H_k)$. Biểu diễn ngữ cảnh lịch sử và hai nhánh căn chỉnh tọa độ là
 
 $$
-h_q=\sum_k u_k\odot\sigma((V_kp_q)\odot u_k),\qquad \tilde s_q=S(H_S).
+h_q=\sum_k u_k\odot\sigma((V_kp_q)\odot u_k),\qquad \tilde s_q=S(H_S),\qquad \tilde c_q=S(H_C^{\rm align}).
 $$
 
-Kênh không có quan sát đóng góp vector không. Phép co hướng tâm $\tilde s_q=S(H_S)$ giữ nguyên hướng tọa độ trong cơ sở của $E^*$ đồng thời chặn chuẩn khi truy vấn có nhiều đích lịch sử.
+Kênh không có quan sát đóng góp vector không. Phép co hướng tâm giữ nguyên hướng tọa độ của $\tilde s_q$ và $\tilde c_q$ trong cơ sở của $E^*$ đồng thời chặn chuẩn khi chủ thể có nhiều sự kiện lịch sử.
 
 ## 5. Biểu diễn thời gian, giải mã và hàm mục tiêu
 
-Gọi $\mathcal A_{sr}=\bigcup_o T_{sro}$. Kênh thời gian đếm mỗi thời điểm hoạt động của cặp $(s,r)$ một lần, kể cả khi có nhiều đích đồng thời. Same giữ riêng tập thời điểm của từng đích.
+Gọi $\mathcal A_{sr}=\bigcup_o T_{sro}$. Kênh thời gian đếm mỗi thời điểm hoạt động của cặp $(s,r)$ một lần, kể cả khi có nhiều đích đồng thời. Các bộ ba lịch sử giữ riêng biểu diễn độ trễ của từng đích.
 
 $$
-u_q=\sum_{\tau\in\mathcal A_{sr}}K_r(\tau)\ell_{i(\tau)},\qquad
-T_q=\sigma(L_B(p_q))\odot\Delta R_r+\sigma(L_C(p_q))\odot u_q.
+a_q=\sum_{\tau\in\mathcal A_{sr}}K_r(\tau)\ell_{i(\tau)},\qquad
+T_q=\sigma(L_B(p_q))\odot\Delta R_r+\sigma(L_C(p_q))\odot a_q.
 $$
 
-Cặp chưa xuất hiện có $u_q=0$ và vẫn có thể nhận tín hiệu từ quan hệ. Mô hình tính $p_q$ trước khi đọc bộ nhớ đối tượng. Quan hệ cấp truy vấn được xác định bởi
+Cặp chưa xuất hiện có $a_q=0$ và vẫn có thể nhận tín hiệu từ quan hệ. Mô hình tính $p_q$ trước khi đọc bộ nhớ đối tượng. Quan hệ cấp truy vấn được xác định bởi
 
 $$
 R_q^{\rm obj}=\operatorname{Retr}_{R_r(t)}\big(\sigma(L_Q(p_q))\odot b_q\big).
@@ -161,14 +175,24 @@ $$
 
 $$
 g_q=W_o\,\operatorname{Drop}(u_q\odot v_q)+W_d(E_s^*\odot R_q^{\rm obj})+W_hh_q+W_tT_q,\qquad
-c_q=\operatorname{GELU}(C_sE_s^*+C_rR_q^{\rm obj}+C_tT_q+b_c),
+c_q=\operatorname{GELU}(C_sE_s^*+C_rR_q^{\rm obj}+C_tT_q+b_c).
+$$
+
+Nhánh liên quan hệ căn chỉnh tọa độ $\tilde c_q$ được chiếu lên phần bù trực giao của $\tilde s_q$ để không can thiệp dọc theo hướng lặp trực tiếp:
+
+$$
+\tilde c_q^\perp=\begin{cases}\tilde c_q-\dfrac{\langle\tilde c_q,\tilde s_q\rangle}{\|\tilde s_q\|^2}\tilde s_q,& \|\tilde s_q\|^2>\varepsilon,\\ \tilde c_q,& \|\tilde s_q\|^2\le\varepsilon,\end{cases}\qquad
+\gamma_q=\sigma\big(L_\gamma(c_q)+W_{\gamma,a}a_q+W_{\gamma,c}\tilde c_q^\perp\big),
 $$
 
 $$
 z_q=\operatorname{softplus}(L_\kappa(c_q))\odot\operatorname{LN}(g_q)
-+\operatorname{softplus}(L_\alpha(c_q)+W_\alpha\tilde s_q)\odot\tilde s_q,\qquad
++\operatorname{softplus}(L_\alpha(c_q)+W_\alpha\tilde s_q)\odot\tilde s_q
++\gamma_q\odot\tilde c_q^\perp,\qquad
 f_q(v)=\frac{\langle z_q,E_v^*\rangle}{\sqrt d}.
 $$
+
+Cổng $\gamma_q\in(0,1)^d$ nhận trực tiếp hoạt động cặp $a_q$, cho phép các cặp $(s,r)$ đã có lịch sử trực tiếp ($a_q\ne 0$) điều tiết hoặc đóng nhánh sao chép liên quan hệ trong khi các cặp chưa có lịch sử trực tiếp ($a_q=0,\tilde s_q=0$) nhận chuyển giao tọa độ $E_o^*$ từ các quan hệ khác của cùng chủ thể.
 
 Với hàng đích $i$, gọi $A_t(s_i,r_i)$ là tập đáp án đúng tại thời điểm $t$ và $D_i=\mathcal E\setminus(A_t(s_i,r_i)\setminus\{o_i\})$. PredictionNLL lấy trung bình trên $N_t$ hàng của đồ thị đích.
 
