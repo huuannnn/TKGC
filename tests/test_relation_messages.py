@@ -56,7 +56,8 @@ class EmbeddingTests(unittest.TestCase):
         dst = self.ent[[1, 4]]
         x = F.gelu(m.event_object(dst) + m.event_relation(self.rel[0]))
         timing = torch.stack((expected, .7 * m.lag_emb.weight[0]))
-        torch.testing.assert_close(c["same"][0], (m.content(x) * m.same_time(timing).sigmoid()).sum(0))
+        gate = torch.sigmoid(m.content(x) + m.same_time(timing))
+        torch.testing.assert_close(c["same"][0], (dst * gate).sum(0))
         self.assertFalse(c["same"][1:].any())
         self.assertFalse(c["cross"][0].any())
 
@@ -70,7 +71,8 @@ class EmbeddingTests(unittest.TestCase):
         msg = m.relation_message(m.relation_sender(self.rel[2])
                                  * m.relation_receiver(self.rel[0]).sigmoid())
         torch.testing.assert_close(c["cross"][0], msg * x)
-        torch.testing.assert_close(c["same"][1], m.content(x) * m.same_time(m.lag_emb.weight[1]).sigmoid())
+        gate = torch.sigmoid(m.content(x) + m.same_time(m.lag_emb.weight[1]))
+        torch.testing.assert_close(c["same"][1], self.ent[4] * gate)
         torch.testing.assert_close(activity[1], m.lag_emb.weight[1])
         self.assertFalse(activity[0].any() or c["same"][0].any() or c["cross"][1].any() or c["peer"].any())
 
@@ -91,6 +93,20 @@ class EmbeddingTests(unittest.TestCase):
         other_objects = self.contexts([snapshot([(0, 0, 3), (0, 0, 4)]), snapshot([])], k)
         torch.testing.assert_close(previous[1], other_objects[1])
         self.assertFalse(torch.allclose(previous[0]["same"], other_objects[0]["same"]))
+
+    def test_zero_temporal_projection_recovers_original_same(self):
+        m = self.comp
+        with torch.no_grad():
+            m.same_time.weight.zero_()
+            m.same_time.bias.zero_()
+        graphs = [self.snap, snapshot([(0, 0, 1), (0, 0, 4)])]
+        dst = self.ent[[1, 4]]
+        content = F.gelu(m.event_object(dst) + m.event_relation(self.rel[0]))
+        original = (dst * m.content(content).sigmoid()).sum(0)
+        k = self.ent.new_tensor([[.3, .7]]).expand(4, 2)
+        for order in (graphs, graphs[::-1]):
+            contexts, _ = self.contexts(order, k)
+            torch.testing.assert_close(contexts["same"][0], original)
 
     def test_same_binds_objects_to_slots_without_changing_pair_activity(self):
         m = self.comp
