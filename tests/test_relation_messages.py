@@ -55,7 +55,8 @@ class EmbeddingTests(unittest.TestCase):
         self.assertFalse(activity[1:].any())
         dst = self.ent[[1, 4]]
         x = F.gelu(m.event_object(dst) + m.event_relation(self.rel[0]))
-        torch.testing.assert_close(c["same"][0], (dst * m.content(x).sigmoid()).sum(0))
+        timing = torch.stack((expected, .7 * m.lag_emb.weight[0]))
+        torch.testing.assert_close(c["same"][0], (m.content(x) * m.same_time(timing).sigmoid()).sum(0))
         self.assertFalse(c["same"][1:].any())
         self.assertFalse(c["cross"][0].any())
 
@@ -69,7 +70,7 @@ class EmbeddingTests(unittest.TestCase):
         msg = m.relation_message(m.relation_sender(self.rel[2])
                                  * m.relation_receiver(self.rel[0]).sigmoid())
         torch.testing.assert_close(c["cross"][0], msg * x)
-        torch.testing.assert_close(c["same"][1], m.content(x).sigmoid() * self.ent[4])
+        torch.testing.assert_close(c["same"][1], m.content(x) * m.same_time(m.lag_emb.weight[1]).sigmoid())
         torch.testing.assert_close(activity[1], m.lag_emb.weight[1])
         self.assertFalse(activity[0].any() or c["same"][0].any() or c["cross"][1].any() or c["peer"].any())
 
@@ -83,11 +84,28 @@ class EmbeddingTests(unittest.TestCase):
         duplicate = self.contexts([twice, snapshot([])], k)
         torch.testing.assert_close(previous, duplicate)
         for other in (current, repeated):
-            torch.testing.assert_close(previous[0], other[0])
+            self.assertFalse(torch.allclose(previous[0]["same"], other[0]["same"]))
+            for name in ("cross", "peer"):
+                torch.testing.assert_close(previous[0][name], other[0][name])
             self.assertFalse(torch.allclose(previous[1], other[1]))
         other_objects = self.contexts([snapshot([(0, 0, 3), (0, 0, 4)]), snapshot([])], k)
         torch.testing.assert_close(previous[1], other_objects[1])
         self.assertFalse(torch.allclose(previous[0]["same"], other_objects[0]["same"]))
+
+    def test_same_binds_objects_to_slots_without_changing_pair_activity(self):
+        m = self.comp
+        graphs = [self.snap, snapshot([(0, 0, 4)])]
+        k = self.ent.new_full((4, 2), .5, requires_grad=True)
+        c, activity = self.contexts(graphs, k)
+        swapped, other_activity = self.contexts(list(reversed(graphs)), k)
+        torch.testing.assert_close(activity, other_activity)
+        for name in ("cross", "peer"):
+            torch.testing.assert_close(c[name], swapped[name])
+        self.assertFalse(torch.allclose(c["same"][0], swapped["same"][0]))
+        params = (k, m.lag_emb.weight, m.content.weight, m.content.bias,
+                  m.same_time.weight, m.same_time.bias)
+        for grad in torch.autograd.grad(c["same"][0].square().sum(), params):
+            self.assertTrue(grad.isfinite().all() and grad.norm() > 0)
 
     def test_temporal_channel_uses_motion_for_unseen_and_exact_pair_activity(self):
         m = self.comp
