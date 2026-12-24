@@ -5,10 +5,10 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
-from diagnose_retrieval import (
+from diagnostics.diagnose_retrieval import (
     _filtered, _fmt, _mean, _probe, _save, _se, _snapshot, _trace, summarize_retrieval,
 )
-from evaluation import HistoricalRegimeEvaluator, SnapshotCoverage, build_filter_answers_from_quads, compute_raw_ranks
+from training.evaluation import HistoricalRegimeEvaluator, SnapshotCoverage, build_filter_answers_from_quads, compute_raw_ranks
 
 
 def _responsibilities(base, post, pairs, objects, entities, bundle):

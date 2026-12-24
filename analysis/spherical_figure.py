@@ -77,8 +77,8 @@ def facet_coordinates(target, reference, base, eta, log_prior, valid, eps):
 @torch.no_grad()
 def collect_spherical_data(trainer, test_loader, eps=1e-6):
     """Single pass for the portable notebook cell. No ranking or training needed."""
-    from diagnose_retrieval import _Coverage
-    from evaluation import HistoricalRegimeEvaluator
+    from diagnostics.diagnose_retrieval import _Coverage
+    from training.evaluation import HistoricalRegimeEvaluator
     from tqdm.auto import tqdm
 
     model = trainer.model

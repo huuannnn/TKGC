@@ -11,16 +11,16 @@ import torch
 import yaml
 from tqdm import tqdm
 
-from evaluation import (
+from training.evaluation import (
     HistoricalRegimeEvaluator,
     RankingEvaluator,
     build_filter_answers_from_quads,
     compute_filtered_ranks,
     compute_raw_ranks,
 )
-from losses import PredictionNLL, TKGLossComposer, TrueAnswerMasker
+from training.losses import PredictionNLL, TKGLossComposer, TrueAnswerMasker
 from profiling import EfficiencyProfiler
-from training_diagnostics import EpochDiagnostics
+from training.training_diagnostics import EpochDiagnostics
 
 
 class Trainer:
@@ -780,7 +780,7 @@ class Trainer:
         if retrieval_audit:
             if getattr(self.model, "_prediction_only", False):
                 raise ValueError("The facet retrieval audit requires a mixture decoder. Use regime_dataset for prediction reports.")
-            from diagnose_retrieval import capture_retrieval, summarize_retrieval
+            from diagnostics.diagnose_retrieval import capture_retrieval, summarize_retrieval
 
             if regime_dataset is None or ent_answers is None:
                 raise ValueError("Retrieval audit requires regime_dataset and ent_answers")

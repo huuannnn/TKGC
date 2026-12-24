@@ -12,12 +12,12 @@ from unittest.mock import patch
 
 import torch
 
-from diagnose_retrieval import _gate_context, _range, _subject_history
-from dataset import TKGDataset
-from evaluation import HistoricalRegimeEvaluator, build_filter_answers_from_quads
-from history_ops import RangeScores, WindowDiffusionIndex
-from losses import TKGLossComposer, TrueAnswerMasker
-from trainer import Trainer
+from diagnostics.diagnose_retrieval import _gate_context, _range, _subject_history
+from datasets.dataset import TKGDataset
+from training.evaluation import HistoricalRegimeEvaluator, build_filter_answers_from_quads
+from datasets.history_ops import RangeScores, WindowDiffusionIndex
+from training.losses import TKGLossComposer, TrueAnswerMasker
+from training.trainer import Trainer
 from profiling.notebook import notebook_model
 
 
@@ -30,8 +30,17 @@ class FunctionalModelTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         cells = json.loads((root / 'main.ipynb').read_text())['cells']
         sources = {f'cell {i}': ''.join(c['source']) for i, c in enumerate(cells) if c['cell_type'] == 'code'}
-        for name in ('history_ops.py', 'losses.py', 'trainer.py', 'evaluation.py', 'diagnose_retrieval.py',
-                     'dataset.py', 'TKG/tkg.py', 'analysis.py', 'ablation.py'):
+        for name in (
+            'datasets/history_ops.py',
+            'training/losses.py',
+            'training/trainer.py',
+            'training/evaluation.py',
+            'diagnostics/diagnose_retrieval.py',
+            'datasets/dataset.py',
+            'datasets/tkg.py',
+            'analysis/profiles.py',
+            'analysis/ablation.py',
+        ):
             sources[name] = (root / name).read_text()
         for name, source in sources.items():
             for node in ast.walk(ast.parse(source)):
@@ -197,7 +206,7 @@ class SnapshotReuseTests(unittest.TestCase):
         self.cfg = dict(dataset='toy', data_root=self.root, history_len=2, max_global_len=3)
 
     def test_log_geometry_history_and_trace_cleanup(self):
-        from relation_geometry import collect_relation_geometry
+        from analysis.relation_geometry import collect_relation_geometry
         ns = notebook_model()
         ds = TKGDataset(**dict(self.cfg, mode='test'))
         logger = SimpleNamespace(get_log_dir=lambda: self.root, log=lambda *args: None)
@@ -214,7 +223,7 @@ class SnapshotReuseTests(unittest.TestCase):
                 self.assertGreater(layer['messages'], layer['pairs'])
                 self.assertEqual(len(layer['radius']), layer['pairs'])
                 self.assertEqual(len(layer['span']), layer['multi'])
-            with patch('relation_geometry._measure', side_effect=RuntimeError('trace error')):
+            with patch('analysis.relation_geometry._measure', side_effect=RuntimeError('trace error')):
                 with self.assertRaisesRegex(RuntimeError, 'trace error'):
                     collect_relation_geometry(trainer, ds.get_loader())
             self.assertTrue(model.training)
@@ -348,7 +357,7 @@ class SnapshotReuseTests(unittest.TestCase):
             self.assertTrue(torch.isnan(parts[name]))
 
     def test_option_c_default_and_loss_ablations(self):
-        from ablation import build_ablation_suite
+        from analysis.ablation import build_ablation_suite
         cfg = notebook_model()['train_config']
         self.assertNotIn('base_weight', cfg)
         self.assertNotIn('range_weight', cfg)
@@ -376,7 +385,7 @@ class SnapshotReuseTests(unittest.TestCase):
                 self.assertIsNone(base.grad)
 
     def test_entity_only_default_and_d4_relation_supervision(self):
-        from ablation import build_ablation_suite
+        from analysis.ablation import build_ablation_suite
         d4 = next(v for v in build_ablation_suite("decoder") if v.variant_id == "D4_with_rel_aux_loss")
         ns = notebook_model()
         ds = TKGDataset(**self.cfg)
@@ -491,7 +500,7 @@ class SnapshotReuseTests(unittest.TestCase):
 
     @torch.no_grad()
     def test_ratk_factorial_routes_state_delta_and_kernel(self):
-        from ablation import build_ablation_suite
+        from analysis.ablation import build_ablation_suite
         ns = notebook_model()
         ds = TKGDataset(**dict(self.cfg, mode="valid"))
         _, _, q, _, _, t, graphs, times = ds[0]
@@ -526,7 +535,7 @@ class SnapshotReuseTests(unittest.TestCase):
                                            trace["evidence_log_kernel"] if adapted else uniform)
 
     def test_ratk_audit_restores_modes_and_reports_empty_windows(self):
-        from analysis import RelationDynamicsVisualizer
+        from analysis.profiles import RelationDynamicsVisualizer
         ns = notebook_model()
         ds = TKGDataset(**dict(self.cfg, mode="test"))
         model = ns["Model"].from_config(ns["model_config"], self.cfg, ds.num_nodes, ds.num_rels)

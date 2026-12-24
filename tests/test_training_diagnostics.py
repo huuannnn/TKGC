@@ -6,7 +6,9 @@ from unittest.mock import Mock
 
 import torch
 
-from test_range_retrieval import notebook_model, TKGDataset, Trainer
+from profiling.notebook import notebook_model
+from datasets.dataset import TKGDataset
+from training.trainer import Trainer
 
 
 class DiagnosticsTests(unittest.TestCase):
@@ -85,7 +87,7 @@ class DiagnosticsTests(unittest.TestCase):
                                            h['diagnostics'][-1][f"{split}_{name}_nll"], places=5)
 
     def test_zero_norm_has_no_cosine_and_probe_does_not_write_grad(self):
-        from training_diagnostics import eta_metrics
+        from training.training_diagnostics import eta_metrics
         eta = torch.tensor([[2., 3.]], requires_grad=True)
         post = eta.sum()
         metrics = eta_metrics(dict(post=post, base=-post, filtered=post, range_objective=0*post), eta)

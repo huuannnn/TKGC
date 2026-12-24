@@ -6,9 +6,9 @@ from types import SimpleNamespace
 
 import torch
 
-from dataset import TKGDataset
+from datasets.dataset import TKGDataset
 from profiling.notebook import notebook_model
-from trainer import Trainer
+from training.trainer import Trainer
 
 
 def main():

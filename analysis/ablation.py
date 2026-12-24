@@ -19,7 +19,7 @@ import torch
 import torch.nn.functional as F
 from tqdm import tqdm
 
-from evaluation import (
+from training.evaluation import (
     HistoricalRegimeEvaluator,
     RankingEvaluator,
     as_quad_tuples,
@@ -28,9 +28,9 @@ from evaluation import (
     compute_filtered_ranks,
     compute_raw_ranks,
 )
-from logger import Logger
-from losses import TrueAnswerMasker
-from trainer import Trainer
+from training.logger import Logger
+from training.losses import TrueAnswerMasker
+from training.trainer import Trainer
 
 # 5 diverse, widely separated prime / uncorrelated seeds across [10^1, 10^6)
 DEFAULT_ABLATION_SEEDS: tuple[int, ...] = (17, 1337, 2029, 86753, 999983)

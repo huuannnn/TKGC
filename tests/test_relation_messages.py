@@ -6,8 +6,8 @@ from unittest.mock import patch
 import torch
 from torch.nn import functional as F
 
-import history_ops
-from losses import PredictionNLL
+from datasets import history_ops
+from training.losses import PredictionNLL
 from profiling.notebook import notebook_model
 
 

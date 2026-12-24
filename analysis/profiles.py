@@ -14,8 +14,8 @@ import numpy as np
 import torch
 from tqdm import tqdm
 
-from dataset import build_readable_maps
-from evaluation import (
+from datasets.dataset import build_readable_maps
+from training.evaluation import (
     RankingEvaluator,
     compute_raw_ranks,
     mask_filtered_scores,
@@ -275,7 +275,7 @@ class RelationDynamicsVisualizer:
 
     @torch.no_grad()
     def collect_dynamics(self, loader, max_batches=None):
-        from evaluation import SnapshotCoverage
+        from training.evaluation import SnapshotCoverage
         model = self.trainer.model
         if model.ratk is None or not model.use_dynamic_rel_state:
             raise ValueError("Enable dynamic relation states for displacement diagnostics")

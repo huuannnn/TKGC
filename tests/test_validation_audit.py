@@ -11,12 +11,12 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
-from dataset import TKGDataset
-from diagnose_validation import (
+from datasets.dataset import TKGDataset
+from diagnostics.diagnose_validation import (
     _comparison_summary, _mixed_hits, _mixed_summary, _previous_reference, _responsibilities, _transitions, audit_validation,
 )
-from test_range_retrieval import notebook_model
-from trainer import Trainer
+from profiling.notebook import notebook_model
+from training.trainer import Trainer
 
 
 class ValidationDiagnostics(unittest.TestCase):

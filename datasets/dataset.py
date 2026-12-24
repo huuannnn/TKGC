@@ -8,8 +8,8 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset
 
-from TKG import Quadruple, TemporalKnowledgeGraph
-import utils
+from . import Quadruple, TemporalKnowledgeGraph
+from . import readers
 
 
 def load_id_map_from_files(data_path: str, kind: str = "entity") -> dict[int, str]:
@@ -98,7 +98,7 @@ class TKGDataset(Dataset):
         self.max_global_len = int(max_global_len)
 
         self.data_path = os.path.join(data_root, dataset)
-        self.num_nodes, self.raw_num_rels, self.num_times = utils.get_total_number(
+        self.num_nodes, self.raw_num_rels, self.num_times = readers.get_total_number(
             self.data_path, "stat.txt"
         )
 
@@ -182,7 +182,7 @@ class TKGDataset(Dataset):
             if required:
                 raise FileNotFoundError(f"Required split file not found: {split_file}")
             return []
-        data, _ = utils.load_quadruples(self.data_path, f"{split}.txt")
+        data, _ = readers.load_quadruples(self.data_path, f"{split}.txt")
         return [Quadruple(int(r[0]), int(r[1]), int(r[2]), int(r[3])) for r in data]
 
     def _make_graph(self, quadruples: list[Quadruple], add_inverse: bool) -> TemporalKnowledgeGraph:

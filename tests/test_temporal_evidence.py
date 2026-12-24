@@ -66,7 +66,7 @@ class TemporalEvidenceTests(unittest.TestCase):
     def test_l1_heatmap_preserves_ratios_and_marks_undefined(self):
         import numpy as np
         from unittest.mock import patch
-        from analysis import RelationDynamicsVisualizer
+        from analysis.profiles import RelationDynamicsVisualizer
         viz = RelationDynamicsVisualizer(None)
         norms = np.array([[0., 1., 2., 7.], [0., 0., 0., 0.]])
         stats = dict(active_windows=np.array([2, 1]), components=self.m.COMPONENTS,

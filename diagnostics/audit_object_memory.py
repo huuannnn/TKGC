@@ -12,8 +12,8 @@ from types import SimpleNamespace
 import torch
 import numpy as np
 import yaml
-from dataset import TKGDataset
-from evaluation import (SnapshotCoverage, HistoricalRegimeEvaluator,
+from datasets.dataset import TKGDataset
+from training.evaluation import (SnapshotCoverage, HistoricalRegimeEvaluator,
                         compute_filtered_ranks, build_filter_answers_from_quads)
 from profiling.notebook import notebook_model
 

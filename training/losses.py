@@ -7,7 +7,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from history_ops import group_counts
+from datasets.history_ops import group_counts
 
 
 class TrueAnswerMasker:

@@ -4,7 +4,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from diagnose_retrieval import _Coverage
+from diagnostics.diagnose_retrieval import _Coverage
 
 
 def _measure(trace):

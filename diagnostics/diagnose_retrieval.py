@@ -7,7 +7,7 @@ from unittest.mock import patch
 import numpy as np
 import torch
 from tqdm.auto import tqdm
-from evaluation import (
+from training.evaluation import (
     HistoricalRegimeEvaluator, RankingEvaluator, SnapshotCoverage, compute_filtered_ranks, compute_raw_ranks,
 )
 

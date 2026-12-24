@@ -6,12 +6,12 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 
-from spherical_figure import facet_coordinates, paired_coordinates, plot_alignment, plot_spherical_maps
+from analysis.spherical_figure import facet_coordinates, paired_coordinates, plot_alignment, plot_spherical_maps
 
 
 class TestSphericalMaps(unittest.TestCase):
     def test_log_span_uses_unique_roles_and_complete_sources(self):
-        from relation_geometry import _measure, plot_relation_geometry
+        from analysis.relation_geometry import _measure, plot_relation_geometry
         trace = dict(src=torch.tensor([2, 1, 2, 2, 1]), edge_type=torch.tensor([0, 0, 0, 1, 1]),
                      source_log=torch.tensor([[1., 0.], [0., 1.], [1., 0.], [0., 2.], [0., 0.]]),
                      log_cut=torch.tensor([False, False, False, False, True]), u_pole=torch.eye(2))
@@ -30,7 +30,7 @@ class TestSphericalMaps(unittest.TestCase):
 
     def test_log_case_uses_global_ids_and_preserves_pair_geometry(self):
         from types import SimpleNamespace
-        from relation_geometry import _paired_logs, _case, _coordinates, plot_relation_geometry
+        from analysis.relation_geometry import _paired_logs, _case, _coordinates, plot_relation_geometry
         graph = SimpleNamespace(edge_index=torch.tensor([[80, 80, 80, 5], [1, 2, 3, 1]]),
                                 edge_attr=torch.tensor([0, 0, 1, 2]))
         trace = dict(src=torch.tensor([4, 4, 4, 0]), edge_type=graph.edge_attr, u_pole=torch.eye(3),

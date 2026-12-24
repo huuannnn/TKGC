@@ -14,7 +14,8 @@ from typing import Any, Optional
 import torch
 from torch import nn
 import torch.nn.functional as F
-import history_ops, losses
+from datasets import history_ops
+from training import losses
 """, namespace)
     for cell in cells:
         src = ''.join(cell['source'])

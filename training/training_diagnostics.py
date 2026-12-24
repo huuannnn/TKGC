@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
-from evaluation import HistoricalRegimeEvaluator, SnapshotCoverage
+from training.evaluation import HistoricalRegimeEvaluator, SnapshotCoverage
 
 
 def eta_metrics(trace, eta):
