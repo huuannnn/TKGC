@@ -1,6 +1,8 @@
-loguru
-scipy
-torch_geometric
+torch
+numpy
+PyYAML
 tqdm
+loguru
 matplotlib
-SciencePlots
+pandas
+torch_geometric

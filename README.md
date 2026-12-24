@@ -1,17 +1,41 @@
-# RELATE
+# RELATE — Dự đoán thực thể trên đồ thị tri thức theo thời gian
 
-Run [main.ipynb](main.ipynb) from the repository root. The default configuration uses YAGO. Restart the kernel and train a fresh checkpoint. The three-channel convolution and historical encoder are incompatible with earlier checkpoints.
+RELATE ước lượng phân phối xác suất của thực thể đích cho truy vấn $(s,r,?,t)$ từ các đồ thị đã quan sát trước $t$. Mô hình biểu diễn thực thể và quan hệ trên mặt cầu bán kính $\sqrt d$. Một bộ giải mã ConvTransE xếp hạng toàn bộ thực thể bằng cùng một bảng biểu diễn ứng viên.
 
-Evolution produces the entity table. RATK reads that table and predicts dynamic relations and lag weights. Entity-Relation Fusion transports RATK displacements from the base relation poles to entities with matching directed roles. One retraction produces the shared table for subjects, historical targets and candidates.
+[Notebook thực nghiệm](main.ipynb) trình bày công thức, cấu hình và quy trình đánh giá. Cấu hình mặc định dùng YAGO, số chiều $d=32$, cửa sổ cục bộ $L=2$ và cửa sổ toàn cục $K=16$.
 
-The Historical Query Encoder builds one vector per subject–relation pair from three channels.
+## Phương pháp
 
-- **Same** gates historical target embeddings using event content and the lag embeddings of distinct active snapshots.
-- **Cross** transfers the subject's history under other relations using each source relation's lag kernel.
-- **Peer** aggregates paths through shared historical objects, excluding the same subject and the shared object as the final target.
+[Báo cáo phương pháp](docs/report.md) trình bày chi tiết các phép biến đổi. [Phân tích lý thuyết và thiết kế đối chứng](docs/METHODOLOGY_CONTRIBUTIONS.md) nêu các tính chất hình học và giả thuyết thực nghiệm.
 
-Query-ConvTransE stacks the fused subject, dynamic relation and history vector. A single dot product against the fused table followed by scaled log-softmax produces the entity distribution. Training uses filtered prediction NLL. The final notebook cell defines three leave-one-channel-out configurations.
+1. **Tiến hóa thực thể.** Hai lớp RGCN xử lý từng đồ thị cục bộ. Mô hình vận chuyển thông điệp từ không gian tiếp tuyến tại cực quan hệ đến không gian tiếp tuyến tại thực thể đích. Cổng chuyển trạng thái và bước truyền theo vai trò cập nhật bảng thực thể.
+2. **Động lực quan hệ.** RATK mã hóa chuỗi sự kiện bằng bốn toán tử Short, Long, Burst và Periodic. Các dịch chuyển thành phần xác định trạng thái quan hệ và trọng số theo độ trễ. Bộ nhớ đối tượng loại phần đóng góp trực tiếp của chủ thể truy vấn trước khi điều chỉnh quan hệ.
+3. **Mã hóa lịch sử.** Same điều tiết embedding của từng đích theo nội dung và thời điểm xuất hiện. Cross truyền thông tin từ các quan hệ khác của chủ thể. Peer tổng hợp thông tin từ những chủ thể có chung đối tượng lịch sử.
+4. **Dự đoán.** ConvTransE nhận bốn kênh gồm chủ thể, quan hệ đã điều kiện hóa, nội dung lịch sử và động lực thời gian của truy vấn. Các hàng có cùng cặp $(s,r)$ tại một thời điểm dùng chung điểm dự đoán. [PredictionNLL](losses.py) giữ lại đích của từng hàng và loại các đáp án đúng khác tại cùng thời điểm khỏi mẫu số.
 
-Validation and test reports include regime breakdowns and coverage. The previous facet-specific audits and ablation suite target the [earlier implementation](https://github.com/huuannnn/TKGC/tree/68f644d).
+## Tái lập thí nghiệm
 
-Run the regression suite with `python3 -m unittest discover -s tests`.
+Dùng môi trường Python 3.11 có Jupyter. Nếu cần CUDA, cài bản PyTorch phù hợp với máy chủ trước khi chạy lệnh cài đặt từ thư mục gốc của kho mã.
+
+```sh
+sh setup.sh
+python3 -m unittest discover -s tests
+```
+
+Mở [main.ipynb](main.ipynb) trong cùng môi trường, chọn tập dữ liệu tại `dataset_config` và chạy các ô theo thứ tự. [Trình đọc dữ liệu](dataset.py) đọc trực tiếp bốn cột đầu của mỗi dòng theo thứ tự chủ thể, quan hệ, đối tượng và thời điểm. Thư mục [data](data/) chứa YAGO, WIKI, ICEWS14, ICEWS18 và GDELT. Bản ICEWS14 trong kho thiếu `valid.txt`.
+
+[Trainer](trainer.py) lưu cấu hình và trọng số dưới `SAVE/version_*/`. Khi có tập xác thực, quy trình mặc định chọn `chkpt/best.pt` theo MRR thực thể đã lọc. Nếu thiếu tệp này, notebook đánh giá trạng thái cuối. Khi so sánh các kiến trúc, cần ghi lại phiên bản mã nguồn và huấn luyện riêng từng cấu hình. Hai mô hình có thể dùng tham số cùng kích thước nhưng khác công thức tính.
+
+## Đánh giá
+
+[Bộ đánh giá](evaluation.py) báo cáo độ phủ, MRR và Hits@1, Hits@3, Hits@10. Năm nhóm lịch sử loại trừ lẫn nhau gồm lặp trong cửa sổ, lặp ngoài cửa sổ, đã gặp dưới quan hệ khác, đích mới của cặp đã biết và cặp chưa xuất hiện. MRR toàn tập tính theo truy vấn. Macro-MRR cho mỗi nhóm có quan sát trọng số bằng nhau.
+
+Ô cuối của notebook tạo các cấu hình loại lần lượt Same, Cross và Peer. Các cấu hình này cần được huấn luyện riêng. [Phân tích RATK](analysis.py) mô tả trọng số theo độ trễ và độ lớn của các dịch chuyển. [Phân tích hình học](relation_geometry.py) minh họa biến thiên giữa hai thời điểm theo quy tắc chọn mẫu trong notebook.
+
+Để kiểm tra đường huấn luyện trên một mô hình tạm thời, chạy lệnh sau. Có thể đổi `cpu` thành `cuda` trên máy có GPU.
+
+```sh
+python3 -m profiling.benchmark_training --dataset ICEWS18 --device cpu --steps 1
+```
+
+Một số kiểm thử tương thích vẫn sử dụng các hàm trong `ablation.py`, `diagnose_retrieval.py` và `spherical_figure.py`. Các thí nghiệm dùng bộ giải mã hỗn hợp thuộc phiên bản trước. Quy trình hiện tại được xác định bởi notebook và lớp `PredictionNLL`.

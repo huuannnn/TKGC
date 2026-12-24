@@ -1,4 +1,4 @@
-"""YAGO B2.1a diagnostic. Run from TKGC after checking out 2dca5df."""
+"""Audit subject exclusion and relation conditioning in the YAGO object memory."""
 import csv
 import json
 import math
@@ -288,7 +288,7 @@ def audit(checkpoint, device=None):
     del state
     if not (model.spherical_manifold and model.use_parallel_transport and
             hasattr(model.ratk, "object_memory_gate") and hasattr(model.inductive_composer, "object_query_gate")):
-        raise ValueError("Expected spherical RATK B2.1a with parallel transport")
+        raise ValueError("Expected spherical RATK object memory with parallel transport")
     model.to(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     answers,_ = build_filter_answers_from_quads(ds.train_quads,ds.valid_quads,ds.test_quads,
                            raw_num_rels=ds.raw_num_rels,add_inverse=True,include_relations=False)

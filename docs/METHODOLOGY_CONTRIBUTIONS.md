@@ -1,0 +1,64 @@
+# RELATE — Bốn thành phần phương pháp và giả thuyết thực nghiệm
+
+[Báo cáo phương pháp](report.md) trình bày luồng tính toán của [mô hình hiện tại](../main.ipynb). Các tính chất dưới đây suy ra từ công thức trong số học chính xác. Mỗi giả thuyết về chất lượng dự đoán cần được kiểm tra bằng thí nghiệm đối chứng.
+
+## 1. Tiến hóa thực thể và vận chuyển song song
+
+Mỗi quan hệ xác định một cực $u$ trên mặt cầu bán kính $\sqrt d$. RGCN biểu diễn thực thể nguồn tại cực này rồi vận chuyển thông điệp đến thực thể đích $x$. Cổng chuyển trạng thái kết hợp trạng thái trước đó với dịch chuyển cục bộ. Bước truyền theo vai trò mở rộng phạm vi cập nhật tới các thực thể đã tham gia cùng vai trò trong lịch sử quan sát được.
+
+**Tính chất hình học.** Giả sử $\|u\|^2=\|x\|^2=d$, $\langle m,u\rangle=0$ và $D=d+\langle u,x\rangle>0$. Với $a=\langle m,x\rangle/D$ và $m'=m-a(u+x)$, ta có
+
+$$
+\langle m',x\rangle=\langle m,x\rangle-aD=0,\qquad
+\|m'\|^2=\|m\|^2-2a\langle m,x\rangle+2a^2D=\|m\|^2.
+$$
+
+Phép vận chuyển bảo toàn chuẩn và đưa thông điệp vào đúng không gian tiếp tuyến. Công thức áp dụng cho nhánh vận chuyển thông thường. Gần điểm đối cực, chương trình dùng nhánh ổn định số được mô tả trong báo cáo.
+
+**Giả thuyết.** Căn chỉnh không gian tiếp tuyến trước khi gộp thông điệp có thể cải thiện xếp hạng. Cần so sánh với cấu hình tắt vận chuyển trong khi giữ phép chiếu tiếp tuyến.
+
+## 2. Động lực quan hệ và bộ nhớ đối tượng
+
+Short và Long tích lũy cùng chuỗi sự kiện với hai hệ số duy trì có thứ tự. Burst so sánh quan sát hiện tại với nền dài hạn của bước trước. Periodic mô tả biến thiên theo pha. RATK tổng hợp các dịch chuyển để tạo quan hệ động và trọng số độ trễ.
+
+**Thứ tự duy trì.** Theo từng tọa độ, $\rho_S=\rho_L\sigma(z)$ nên $0\leq\rho_S\leq\rho_L\leq1$. Sau $h$ bước có đầu vào bằng không, tỷ lệ trạng thái được giữ lại là $\rho^h$. Do đó $\rho_S^h\leq\rho_L^h$. Kết quả này chỉ ràng buộc tốc độ suy giảm của bộ nhớ. Trọng số độ trễ cuối cùng còn phụ thuộc vào các toán tử khác và phép chiếu học được.
+
+**Loại đóng góp trực tiếp.** Gọi $B_{pr}$ là phần ghi của chủ thể $p$ cho quan hệ $r$. Phép đọc $\sum_p B_{pr}-B_{sr}=\sum_{p\ne s} B_{pr}$ loại phần ghi của $s$. Trạng thái thực thể và trọng số thời gian được tính chung nên các sự kiện của $s$ vẫn có thể tác động gián tiếp.
+
+## 3. Biểu diễn lịch sử gắn với từng đích
+
+Same tổng hợp thời gian xuất hiện của từng bộ ba trước khi gộp các đích. Cross khai thác lịch sử của cùng chủ thể dưới quan hệ khác. Peer khai thác đường đi qua đối tượng chung. Mỗi kênh tạo một vector cho cặp truy vấn.
+
+**Khả năng phân biệt lịch sử.** Xét hai đích $a,b$ có embedding $e_a,e_b$ và hai vector thời gian $u,v$. Gọi $g_o(w)=\sigma(L_c(c_{sro})+L_a(w))$. Khi hoán đổi thời điểm của hai đích và giữ cố định bảng embedding cùng trọng số RATK, chênh lệch biểu diễn Same bằng
+
+$$
+e_a\odot[g_a(u)-g_a(v)]+e_b\odot[g_b(v)-g_b(u)].
+$$
+
+Tập thời điểm của cặp truy vấn vẫn như cũ. Same phân biệt hai lịch sử khi biểu thức trên khác không. Nếu cả trọng số và độ lệch của $L_a$ bằng không, công thức khôi phục đúng cổng chỉ dùng nội dung. [Kiểm thử](../tests/test_relation_messages.py) kiểm tra hai trường hợp này và tính bất biến với cạnh trùng trong cùng một thời điểm.
+
+## 4. Giải mã bốn kênh và mục tiêu dự đoán
+
+ConvTransE nhận biểu diễn chủ thể, quan hệ đã điều kiện hóa theo bộ nhớ, nội dung lịch sử và động lực thời gian. Mọi ứng viên dùng cùng bảng thực thể $E^*$. Mỗi cặp chủ thể và quan hệ tại cùng thời điểm chỉ cần một lần chấm điểm.
+
+**Tương đương khi lọc.** Gọi $f(v)$ là điểm của ứng viên $v$ và $D_i$ là miền giữ lại cho hàng $i$. Xác suất sau khi lọc thỏa mãn
+
+$$
+\frac{P(o_i)}{\sum_{v\in D_i}P(v)}
+=\frac{\exp f(o_i)}{\sum_{v\in D_i}\exp f(v)}.
+$$
+
+Hằng số chuẩn hóa toàn miền triệt tiêu. Vì vậy, các hàng dùng chung điểm vẫn có thể sử dụng miền lọc riêng. Hàm mất mát lấy trung bình theo hàng, nên cặp có nhiều đáp án đóng góp nhiều số hạng.
+
+## Thiết kế đối chứng
+
+| Câu hỏi | Thay đổi duy nhất so với mô hình đầy đủ | Đại lượng cần báo cáo |
+|---|---|---|
+| Vận chuyển song song đóng góp bao nhiêu trên toàn mô hình? | Đặt `use_parallel_transport=False` | MRR, Hits@10 và sai lệch tiếp tuyến |
+| Trọng số độ trễ học được có hữu ích? | Đặt `use_adaptive_lag_kernel=False` | MRR theo nhóm và độ phủ |
+| Mỗi nguồn lịch sử đóng góp bao nhiêu? | Huấn luyện riêng `without_same`, `without_cross`, `without_peer` | MRR lặp, MRR không lặp và MRR từng nhóm |
+| Việc dùng chung điểm có giữ nguyên mục tiêu? | So sánh hai đường tính PredictionNLL trên cùng điểm và nhãn | Sai lệch giá trị mất mát và gradient |
+
+Hai đối chứng đầu tác động tới mọi đường tính dùng cờ tương ứng. Đối chứng bỏ Same vẫn giữ hoạt động theo thời gian của cặp. Đối chứng cuối kiểm tra tính đúng của phép tính và không cần huấn luyện lại.
+
+Dùng cùng phân hoạch, cùng tập hạt giống và cùng tiêu chí chọn mô hình cho các biến thể. Chọn cấu hình trên tập xác thực trước khi đánh giá tập kiểm thử. Báo cáo số truy vấn và số thời điểm thực sự được đánh giá, các nhóm rỗng và độ biến thiên qua các lần huấn luyện. Không suy diễn mức cải thiện từ một lần chạy đơn lẻ.
