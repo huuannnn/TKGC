@@ -23,11 +23,11 @@ Short và Long tích lũy cùng chuỗi sự kiện với hai hệ số duy trì
 
 **Thứ tự duy trì.** Theo từng tọa độ, $\rho_S=\rho_L\sigma(z)$ nên $0\leq\rho_S\leq\rho_L\leq1$. Sau $h$ bước có đầu vào bằng không, tỷ lệ trạng thái được giữ lại là $\rho^h$. Do đó $\rho_S^h\leq\rho_L^h$. Kết quả này chỉ ràng buộc tốc độ suy giảm của bộ nhớ. Trọng số độ trễ cuối cùng còn phụ thuộc vào các toán tử khác và phép chiếu học được.
 
-**Loại đóng góp trực tiếp.** Gọi $B_{pr}$ là phần ghi của chủ thể $p$ cho quan hệ $r$. Phép đọc $\sum_p B_{pr}-B_{sr}=\sum_{p\ne s} B_{pr}$ loại phần ghi của $s$. Trạng thái thực thể và trọng số thời gian được tính chung nên các sự kiện của $s$ vẫn có thể tác động gián tiếp.
+**Loại đóng góp trực tiếp và chuẩn hóa theo khối lượng nhân.** Gọi $B_{pr}$ và $M_{pr}$ lần lượt là tổng ghi có trọng số và tổng khối lượng nhân của chủ thể $p$ cho quan hệ $r$. Phép đọc loại phần ghi của $s$ qua $B_{-s,r}=\sum_{p\ne s} B_{pr}$ và chia cho $M_{-s,r}=\sum_{p\ne s}M_{pr}$ khi có ít nhất một sự kiện từ chủ thể khác. Chuẩn hóa theo khối lượng nhân giữ chuẩn tiếp tuyến bất biến với tần suất sự kiện của quan hệ. Trạng thái thực thể và trọng số thời gian được tính chung nên các sự kiện của $s$ vẫn có thể tác động gián tiếp.
 
 ## 3. Biểu diễn lịch sử gắn với từng đích
 
-Same tổng hợp thời gian xuất hiện của từng bộ ba trước khi gộp các đích. Cross khai thác lịch sử của cùng chủ thể dưới quan hệ khác. Peer khai thác đường đi qua đối tượng chung. Mỗi kênh tạo một vector cho cặp truy vấn.
+Same tổng hợp thời gian xuất hiện của từng bộ ba trước khi gộp các đích. Cross khai thác lịch sử của cùng chủ thể dưới quan hệ khác và Peer khai thác đường đi qua đối tượng chung, mỗi bộ ba đều được trọng số hóa theo khối lượng nhân thời gian RATK $w_{ujo}=\sum_{\tau\in T_{ujo}}K_j(\tau)$. Mỗi kênh tạo một vector ngữ cảnh cho cặp truy vấn, đồng thời nhánh $\tilde s_q=S(H_S)$ giữ nguyên căn chỉnh tọa độ với bảng $E^*$.
 
 **Khả năng phân biệt lịch sử.** Xét hai đích $a,b$ có embedding $e_a,e_b$ và hai vector thời gian $u,v$. Gọi $g_o(w)=\sigma(L_c(c_{sro})+L_a(w))$. Khi hoán đổi thời điểm của hai đích và giữ cố định bảng embedding cùng trọng số RATK, chênh lệch biểu diễn Same bằng
 
@@ -37,9 +37,9 @@ $$
 
 Tập thời điểm của cặp truy vấn vẫn như cũ. Same phân biệt hai lịch sử khi biểu thức trên khác không. Nếu cả trọng số và độ lệch của $L_a$ bằng không, công thức khôi phục đúng cổng chỉ dùng nội dung. [Kiểm thử](../tests/test_relation_messages.py) kiểm tra hai trường hợp này và tính bất biến với cạnh trùng trong cùng một thời điểm.
 
-## 4. Giải mã bốn kênh và mục tiêu dự đoán
+## 4. Giải mã song tuyến bảo toàn tọa độ và mục tiêu dự đoán
 
-ConvTransE nhận biểu diễn chủ thể, quan hệ đã điều kiện hóa theo bộ nhớ, nội dung lịch sử và động lực thời gian. Mọi ứng viên dùng cùng bảng thực thể $E^*$. Mỗi cặp chủ thể và quan hệ tại cùng thời điểm chỉ cần một lần chấm điểm.
+SphericalQueryDecoder nhận biểu diễn chủ thể, quan hệ đã điều kiện hóa theo bộ nhớ, nội dung lịch sử, động lực thời gian và nhánh lịch sử căn chỉnh tọa độ $\tilde s_q$. Không dùng tích chập một chiều trên chỉ số tọa độ hay BatchNorm1d, bộ giải mã kết hợp tương tác song tuyến phân rã hạng với hệ số tập trung dương học theo truy vấn. Mọi ứng viên dùng cùng bảng thực thể $E^*$. Mỗi cặp chủ thể và quan hệ tại cùng thời điểm chỉ cần một lần chấm điểm.
 
 **Tương đương khi lọc.** Gọi $f(v)$ là điểm của ứng viên $v$ và $D_i$ là miền giữ lại cho hàng $i$. Xác suất sau khi lọc thỏa mãn
 

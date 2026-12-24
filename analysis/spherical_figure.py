@@ -27,7 +27,7 @@ def paired_coordinates(pole, reference, before, after, eps, *extra):
     v = unit(torch.stack([before, after, *extra], dim=1).double())
     x = (v * t[:, None]).sum(-1)
     y = (v * u[:, None]).sum(-1)
-    z = (v - x[..., None]*t[:, None] - y[..., None]*u[:, None]).norm(dim=-1)
+    z = (v - x[..., None] * t[:, None] - y[..., None] * u[:, None]).norm(dim=-1)
     xyz = torch.stack((x, y, z), dim=-1)
     valid = torch.isfinite(xyz).all(dim=(1, 2), keepdim=True)
     return xyz.masked_fill(~valid, float("nan")).cpu().numpy()
@@ -44,7 +44,7 @@ def entry_radii(model):
     radii = torch.stack((raw.double().norm(dim=1), projected.double().norm(dim=1)), dim=1)
     if not torch.isfinite(radii).all():
         raise FloatingPointError("Non-finite entity radius")
-    return (radii / raw.shape[1]**.5).cpu().numpy()
+    return (radii / raw.shape[1] ** 0.5).cpu().numpy()
 
 
 def transport_coordinates(trace, eps):
@@ -58,38 +58,21 @@ def transport_coordinates(trace, eps):
     return coords, error.cpu().numpy(), trace["pt_near_antipodal"].cpu().numpy()
 
 
-def facet_coordinates(target, reference, base, eta, log_prior, valid, eps):
-    """The prior selection does not see the target. The oracle is diagnostic only."""
-    if not valid.any(dim=1).all():
-        raise ValueError("Expected at least one valid facet per active query")
-    if not torch.isfinite(log_prior[valid]).all():
-        raise FloatingPointError("Invalid prior on an active facet")
-    rows = torch.arange(len(base), device=base.device)
-    top = log_prior.masked_fill(~valid, -torch.inf).argmax(1)
-    # The target norm is constant across all facets of a query.
-    direction = eta.double()
-    length = direction.norm(dim=-1)
-    cosine = torch.einsum("nkd,nd->nk", direction, target.double()) / length.masked_fill(length <= eps, 1.)
-    oracle = cosine.masked_fill(~valid | (length <= eps), -torch.inf).argmax(1)
-    return paired_coordinates(target, reference, base, eta[rows, top], eps, eta[rows, oracle])
-
-
 @torch.no_grad()
 def collect_spherical_data(trainer, test_loader, eps=1e-6):
-    """Single pass for the portable notebook cell. No ranking or training needed."""
-    from diagnostics.diagnose_retrieval import _Coverage
-    from training.evaluation import HistoricalRegimeEvaluator
+    """Single pass collecting native RGCN geometry and decoder query-to-target alignment."""
+    from training.evaluation import HistoricalRegimeEvaluator, SnapshotCoverage
     from tqdm.auto import tqdm
 
     model = trainer.model
     local = model.evolution.evolution_blocks.local_extractor
-    coverage = _Coverage(test_loader, "test")
+    coverage = SnapshotCoverage(test_loader.dataset, "test")
     regimes = HistoricalRegimeEvaluator(coverage.ds)
     modes = [(m, m.training) for m in model.modules()]
     flags = [(m, m.capture_transport_trace, m.last_transport_trace) for m in (local.rgcn, local.rgcn1)]
     old_aux = model.last_auxiliary
     messages, transports, errors, near = [], [], [], []
-    queries, hits, ids, groups = [], [], [], []
+    queries, ids, groups = [], [], []
 
     def observe(layer, inputs, output):
         tr = layer.last_transport_trace
@@ -113,42 +96,16 @@ def collect_spherical_data(trainer, test_loader, eps=1e-6):
                 continue
             model(history_graphs=hg, target_quads=q, history_times=ht, target_time=t,
                   global_history=gh, global_history_times=gt, _return_pair_only=True,
-                  _capture_qualitative=True)
+                  _capture_qualitative=True, _capture_eta=True)
             aux = model.last_auxiliary
-            bundle = aux["_qual_facet_bundle"]
-            base = bundle["precomputed_eta_comp"]
+            ent_state = aux["_qual_ent_state"]
             pair = aux["q_to_pair"]
-            active = bundle["active_pairs"]
-            index = torch.full((len(base),), -1, dtype=torch.long, device=q.device)
-            index = index.index_copy(0, active, torch.arange(len(active), device=q.device))
-            positions = index[pair]
-            coords = torch.full((len(q), 3, 3), torch.nan, dtype=torch.float64, device="cpu")
-            hit = torch.zeros(len(q), dtype=torch.bool, device="cpu")
-            coord_rows, coord_values, hit_rows, hit_values = [], [], [], []
-            for rows in (positions >= 0).nonzero().flatten().split(512):
-                if not len(rows):
-                    continue
-                ix = positions[rows]
-                mask = bundle["facet_valid"][ix].bool()
-                target_ids = q[rows, 2]
-                hit_rows.append(rows.cpu())
-                hit_values.append(((bundle["facet_ent_id"][ix] == target_ids[:, None]) & mask).any(1).cpu())
-                keep = mask.any(1)
-                if not keep.any():
-                    continue
-                r, a = rows[keep], ix[keep]
-                coord_rows.append(r.cpu())
-                measured = facet_coordinates(
-                    aux["_qual_ent_state"][q[r, 2]], aux["_qual_q_sub_state"][pair[r]], base[pair[r]],
-                    bundle["facet_eta"][a], bundle["facet_log_alpha"][a], mask[keep], eps,
-                )
-                coord_values.append(torch.from_numpy(measured))
-            if coord_rows:
-                coords = coords.index_copy(0, torch.cat(coord_rows), torch.cat(coord_values))
-            if hit_rows:
-                hit = hit.index_copy(0, torch.cat(hit_rows), torch.cat(hit_values))
-            queries.append(coords.numpy())
-            hits.append(hit.numpy())
+            sub_dir = aux["_qual_q_sub_state"][pair]
+            rel_ref = aux["_qual_q_rel_state"][pair]
+            query_dir = aux["_eta"][pair]
+            target_dir = ent_state[q[:, 2]]
+            coords = paired_coordinates(target_dir, rel_ref, sub_dir, query_dir, eps)
+            queries.append(coords)
             ids.append(q[:, :4].cpu().numpy())
             groups.extend(regimes.classify_query(*row, start)["regime"] for row in ids[-1].tolist())
     finally:
@@ -159,17 +116,24 @@ def collect_spherical_data(trainer, test_loader, eps=1e-6):
             mod.training = training
         model.last_auxiliary = old_aux
 
-    counts = coverage.report(len(groups), len(queries))
+    counts = coverage.report(len(groups), len(queries), verbose=True)
     if not queries:
         raise ValueError("No test queries evaluated")
     if not messages:
         raise RuntimeError("No RGCN message traces recorded")
-    triplets = np.concatenate(queries)
-    return dict(radii=radii, messages=np.concatenate(messages), total_messages=sum(map(len, messages)),
-                transport=np.concatenate(transports), norm_error=np.concatenate(errors),
-                near_antipodal=np.concatenate(near), queries=triplets[:, :2], oracle=triplets[:, 2],
-                facet_hit=np.concatenate(hits), regimes=np.asarray(groups), quadruples=np.concatenate(ids),
-                full_test=counts["full"], **{f"coverage_{k}": v for k, v in counts.items()})
+    return dict(
+        radii=radii,
+        messages=np.concatenate(messages),
+        total_messages=sum(map(len, messages)),
+        transport=np.concatenate(transports),
+        norm_error=np.concatenate(errors),
+        near_antipodal=np.concatenate(near),
+        queries=np.concatenate(queries),
+        regimes=np.asarray(groups),
+        quadruples=np.concatenate(ids),
+        full_test=counts["full"],
+        **{f"coverage_{k}": v for k, v in counts.items()},
+    )
 
 
 def _disk(xyz):
@@ -183,20 +147,20 @@ def _globe(ax, dark, *, target):
     ax.set(aspect="equal", xlim=(-1.3, 1.3), ylim=(-1.09, 1.09))
     ax.axis("off")
     ax.add_patch(Circle((0, 0), 1, fc="#17283c" if dark else "#f4f8fc", ec=ink, lw=.75))
-    a = np.linspace(-np.pi/2, np.pi/2, 181)
+    a = np.linspace(-np.pi / 2, np.pi / 2, 181)
     for deg in (-60, -30, 0, 30, 60):
         b = np.deg2rad(deg)
-        xyz = np.stack((np.cos(b)*np.sin(a), np.full_like(a, np.sin(b)), np.cos(b)*np.cos(a)), axis=1)
+        xyz = np.stack((np.cos(b) * np.sin(a), np.full_like(a, np.sin(b)), np.cos(b) * np.cos(a)), axis=1)
         ax.plot(*_disk(xyz).T, color=ink if deg == 0 else grid, lw=.8 if deg == 0 else .45)
         ax.plot(*_disk(xyz[:, [1, 0, 2]]).T, color=grid, lw=.45)
         tick = 90 - deg if target else deg
-        ax.text(1.21*np.cos(b), 1.15*np.sin(b), rf"${tick}^\circ$", ha="center", va="center",
+        ax.text(1.21 * np.cos(b), 1.15 * np.sin(b), rf"${tick}^\circ$", ha="center", va="center",
                 fontsize=7.5, color=ink)
 
 
 def _mass(xy, bins):
     """Percentage in each equal-area grid cell, with all observations retained."""
-    edges = np.linspace(-1, 1, bins+1)
+    edges = np.linspace(-1, 1, bins + 1)
     hist, _, _ = np.histogram2d(*xy.T, bins=(edges, edges))
     if hist.sum() != len(xy):
         raise ValueError("Observation outside hemisphere map")
@@ -222,7 +186,7 @@ def _panel(xyz, target):
         stat = f"Median {np.median(angle):.2f}°   ·   {np.mean(angle <= 30):.1%} within 30°"
     else:
         lat = np.degrees(np.arcsin(cosine))
-        stat = f"RMS latitude {np.sqrt(np.mean(lat**2)):.3g}°"
+        stat = f"RMS latitude {np.sqrt(np.mean(lat ** 2)):.3g}°"
     return stat, xy, _mass(xy, 81)
 
 
@@ -241,7 +205,7 @@ def _scale(fig, panels, dark, fg, muted, bottom):
     cb.ax.tick_params(colors=muted, labelsize=7.5, length=2)
     cb.ax.minorticks_off()
     if lo < hi:
-        ticks = 10.**np.arange(np.ceil(np.log10(lo)), np.floor(np.log10(hi))+1)
+        ticks = 10. ** np.arange(np.ceil(np.log10(lo)), np.floor(np.log10(hi)) + 1)
         if len(ticks) < 2:
             ticks = np.geomspace(lo, hi, 3)
         cb.set_ticks(ticks, labels=[f"{v:.3g}" for v in ticks])
@@ -260,7 +224,7 @@ def _draw_panel(fig, box, panel, scale, dark, fg, target):
                    s=2.4, lw=0, rasterized=True, zorder=4)
     else:
         ax.text(0, 0, "N/A", ha="center", color=fg)
-    fig.text(box[0]+box[2]/2, box[1]-.018, stat, ha="center", fontsize=8.2, color=fg)
+    fig.text(box[0] + box[2] / 2, box[1] - .018, stat, ha="center", fontsize=8.2, color=fg)
 
 
 def _heading(fig, data, title, muted, fg):
@@ -276,7 +240,7 @@ _STYLE = {"font.family": "DejaVu Sans", "mathtext.fontset": "stix", "pdf.fonttyp
 
 
 def plot_spherical_maps(data, *, theme="light", figsize=None, title=None):
-    """Original 2 x 3 overview, including all non-repeats in the last column."""
+    """2 x 3 overview: equatorial projection and subject-to-query alignment on Repeat and Novel."""
     dark = theme == "dark"
     bg, fg, muted = _paper(theme)
     regimes = data["regimes"]
@@ -295,17 +259,17 @@ def plot_spherical_maps(data, *, theme="light", figsize=None, title=None):
         fig = plt.figure(figsize=figsize or (9.4, 7.1), facecolor=bg, dpi=160)
         _heading(fig, data, title, muted, fg)
         for col, (name, _, total) in enumerate(groups):
-            cx = .18 + .32*col
-            count = len(panels[2*col][1])
+            cx = .18 + .32 * col
+            count = len(panels[2 * col][1])
             fig.text(cx, .915, name, ha="center", weight="bold", fontsize=11, color=fg)
-            fig.text(cx, .885, f"{count:,} paired   ·   {total-count:,} excluded", ha="center", fontsize=8, color=muted)
+            fig.text(cx, .885, f"{count:,} paired   ·   {total - count:,} excluded", ha="center", fontsize=8, color=muted)
         scale = _scale(fig, panels, dark, fg, muted, .103)
         for k, panel in enumerate(panels):
             col, row = divmod(k, 2)
-            cx, y = .18 + .32*col, .535 - .355*row
-            label = ("Base direction", r"Facet with highest prior $\alpha_j$") if col else ("Before projection", "After projection")
-            fig.text(cx, y+.301, label[row], color=fg, ha="center", fontsize=9, weight="bold")
-            _draw_panel(fig, [cx-.147, y+.013, .294, .277], panel, scale, dark, fg, col > 0)
+            cx, y = .18 + .32 * col, .535 - .355 * row
+            label = ("Subject direction", r"Decoded query $z_q$") if col else ("Before projection", "After projection")
+            fig.text(cx, y + .301, label[row], color=fg, ha="center", fontsize=9, weight="bold")
+            _draw_panel(fig, [cx - .147, y + .013, .294, .277], panel, scale, dark, fg, col > 0)
         fig.text(.045, .035, "Left grid     latitude relative to the relation equator", color=muted, fontsize=7.6)
         fig.text(.955, .035, "Center and right grids     angle to the true target at the north pole",
                  ha="right", color=muted, fontsize=7.6)
@@ -317,7 +281,7 @@ def _cdf(fig, box, series, xlabel, fg, muted):
     for values, name, color in series:
         if len(values):
             x, count = np.unique(values, return_counts=True)
-            ax.step(np.r_[x[0], x], np.r_[0, count.cumsum()/len(values)], where="post",
+            ax.step(np.r_[x[0], x], np.r_[0, count.cumsum() / len(values)], where="post",
                     color=color, label=name, lw=1.7)
     if not ax.lines:
         ax.text(.5, .5, "N/A", transform=ax.transAxes, ha="center", color=muted)
@@ -325,7 +289,7 @@ def _cdf(fig, box, series, xlabel, fg, muted):
         ax.legend(loc="center left", bbox_to_anchor=(0., 1.105), ncol=2, borderaxespad=0,
                   frameon=False, labelcolor=fg, fontsize=7.5, columnspacing=1.)
     ax.set_xlabel(xlabel, fontsize=8, color=fg)
-    ax.set_yticks([0,.25,.5,.75,1], ["0", "25", "50", "75", "100%"])
+    ax.set_yticks([0, .25, .5, .75, 1], ["0", "25", "50", "75", "100%"])
     ax.tick_params(colors=muted, labelsize=7.5, length=0, pad=4)
     ax.xaxis.set_major_locator(mpl.ticker.MaxNLocator(4))
     ax.xaxis.set_major_formatter(mpl.ticker.FuncFormatter(lambda v, _: f"{v:.2g}"))
@@ -345,28 +309,28 @@ def plot_geometry(data, *, theme="light", title=None):
         _heading(fig, data, title, muted, fg)
         scale = _scale(fig, panels, dark, fg, muted, .098)
         for col, name in enumerate(("Radius and length", "Equatorial projection", "Parallel transport")):
-            cx = .18 + .32*col
+            cx = .18 + .32 * col
             fig.text(cx, .915, name, ha="center", fontsize=11, weight="bold", color=fg)
             if col == 0:
                 sub = f"{len(data['radii']):,} entities   ·   empirical CDFs"
             else:
-                n = int(masks[col-1].sum())
-                sub = f"{n:,} messages   ·   {data['total_messages']-n:,} excluded"
+                n = int(masks[col - 1].sum())
+                sub = f"{n:,} messages   ·   {data['total_messages'] - n:,} excluded"
             fig.text(cx, .884, sub, ha="center", fontsize=8, color=muted)
         labels = ("Incoming message", "Projected message", "Before transport", "Transported message")
         for k, panel in enumerate(panels):
             col, row = divmod(k, 2)
-            cx, y = .50 + .32*col, .548 - .355*row
-            fig.text(cx, y+.287, labels[k], ha="center", fontsize=9, weight="bold", color=fg)
-            _draw_panel(fig, [cx-.145, y, .29, .277], panel, scale, dark, fg, False)
+            cx, y = .50 + .32 * col, .548 - .355 * row
+            fig.text(cx, y + .287, labels[k], ha="center", fontsize=9, weight="bold", color=fg)
+            _draw_panel(fig, [cx - .145, y, .29, .277], panel, scale, dark, fg, False)
         raw, projected = data["radii"].T
         blue, teal = ("#79bbff", "#66e7c0") if dark else ("#215f9c", "#00826f")
-        _cdf(fig, [.08,.599,.226,.18], [(raw, "Raw", blue), (projected, "Projected", teal)],
+        _cdf(fig, [.08, .599, .226, .18], [(raw, "Raw", blue), (projected, "Projected", teal)],
              r"Entity radius $\|e\|/\sqrt{d}$", fg, muted)
         fig.text(.184, .836, "Spherical normalization", ha="center", fontsize=9, weight="bold", color=fg)
         err = data["norm_error"]
         valid = np.isfinite(err)
-        _cdf(fig, [.08,.284,.226,.16], [(err[valid], "Transport", teal)],
+        _cdf(fig, [.08, .284, .226, .16], [(err[valid], "Transport", teal)],
              r"Relative length error $|\|m'\|/\|m\|-1|$", fg, muted)
         fig.text(.184, .481, "Length preservation", ha="center", fontsize=9, weight="bold", color=fg)
         fig.text(.184, .193, f"{valid.sum():,} measured   ·   {(~valid).sum():,} excluded",
@@ -378,46 +342,13 @@ def plot_geometry(data, *, theme="light", title=None):
         return fig
 
 
-def plot_alignment(data, *, theme="light", title=None):
-    """Base, selected facet and oracle in the same query frame, on matched rows."""
-    bg, fg, muted = _paper(theme)
-    dark = theme == "dark"
-    regimes = data["regimes"]
-    groups = [("Repeat", np.isin(regimes, ("repeat_in_window", "repeat_out_window"))),
-              ("New tail", regimes == "new_tail"), ("Unseen pair", regimes == "unseen_pair")]
-    xyz = np.concatenate((data["queries"], data["oracle"][:, None]), axis=1)
-    valid = np.isfinite(xyz).all(axis=(1, 2))
-    panels = [_panel(xyz[mask & valid, j], True) for _, mask in groups for j in range(3)]
-    with mpl.rc_context(_STYLE):
-        fig = plt.figure(figsize=(10., 9.4), facecolor=bg, dpi=160)
-        _heading(fig, data, title, muted, fg)
-        scale = _scale(fig, panels, dark, fg, muted, .083)
-        for j, label in enumerate(("Base direction", r"Highest prior $\alpha_j$", "Nearest facet (oracle)")):
-            fig.text(.293+.275*j, .918, label, ha="center", fontsize=11, weight="bold", color=fg)
-        for i, (name, mask) in enumerate(groups):
-            y = .661 - i*.261
-            paired = mask & valid
-            n = int(paired.sum())
-            recall = f"{data['facet_hit'][paired].mean():.1%}" if n else "N/A"
-            fig.text(.023, y+.139, name, color=fg, weight="bold", fontsize=10)
-            for k, line in enumerate((f"{n:,} paired", f"{mask.sum()-n:,} excluded", "Candidate recall", recall)):
-                fig.text(.023, y+.108-.023*k, line, color=muted if k<3 else fg, fontsize=8)
-            for j in range(3):
-                _draw_panel(fig, [.158+j*.275, y, .27, .234], panels[3*i+j], scale, dark, fg, True)
-        cross = int((regimes == "cross_relation").sum())
-        fig.text(.045, .031, "North pole = true target. Recall counts explicit facet IDs. Oracle uses the target only after prediction.",
-                 color=muted, fontsize=7.5)
-        fig.text(.955, .031, f"Cross-relation omitted   n = {cross:,}", ha="right", color=muted, fontsize=7.5)
-        return fig
-
-
 def save_spherical_figures(data, out_dir="figures/corpus_analysis", *, theme="light",
                            dpi=300, title=None, show=True):
-    """Render two figures without additional inference."""
+    """Render geometry and query-alignment overview figures without additional inference."""
     folder = Path(out_dir)
     folder.mkdir(parents=True, exist_ok=True)
     figures = {}
-    for name, draw in (("spherical_geometry", plot_geometry), ("spherical_alignment", plot_alignment)):
+    for name, draw in (("spherical_geometry", plot_geometry), ("spherical_overview", plot_spherical_maps)):
         fig = draw(data, theme=theme, title=title)
         figures[name] = fig
         try:

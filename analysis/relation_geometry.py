@@ -4,7 +4,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from diagnostics.diagnose_retrieval import _Coverage
+from training.evaluation import SnapshotCoverage
 
 
 def _measure(trace):
@@ -85,7 +85,7 @@ def collect_relation_geometry(trainer, test_loader):
     layers = (local.rgcn, local.rgcn1)
     modes = [(m, m.training) for m in model.modules()]
     saved = [(m, m.capture_transport_trace, m.last_transport_trace) for m in layers]
-    coverage = _Coverage(test_loader, "test")
+    coverage = SnapshotCoverage(test_loader.dataset, "test")
     rows = {m: [] for m in layers}
     hooks = []
     n = batches = matched = population = excluded = 0
@@ -139,7 +139,7 @@ def collect_relation_geometry(trainer, test_loader):
         for m, mode in modes:
             m.training = mode
 
-    data = dict(coverage=coverage.report(n, batches), layers=[], case=best,
+    data = dict(coverage=coverage.report(n, batches, verbose=True), layers=[], case=best,
                 matched=matched, population=population, excluded=excluded,
                 dataset=test_loader.dataset.dataset_name, raw_num_rels=test_loader.dataset.raw_num_rels)
     share = matched / population if population else float("nan")

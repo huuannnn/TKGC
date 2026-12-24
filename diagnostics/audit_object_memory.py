@@ -17,7 +17,7 @@ from training.evaluation import (SnapshotCoverage, HistoricalRegimeEvaluator,
                         compute_filtered_ranks, build_filter_answers_from_quads)
 from profiling.notebook import notebook_model
 
-VARIANTS = ("Full", "NoMemory", "WeightedAvg", "NoGate")
+VARIANTS = ("Full", "NoMemory", "UnnormalizedSum", "NoGate")
 REGIMES = HistoricalRegimeEvaluator.REGIME_ORDER
 EPS = torch.finfo(torch.float32).eps
 
@@ -93,25 +93,32 @@ def snapshot(model, ns, batch, answers, evaluator, start, errors):
     pole, dyn = base[r], rel[r]
     log_k = aux["evidence_log_kernel"]
     keys, heads, idx, values = captured["writes"]
-    _, by_sr, total = captured["memory"]
+    _, by_sr, total, m_sr, m_tot, c_sr, c_tot = captured["memory"]
     ids = s*len(base)+r
     pos = torch.searchsorted(keys, ids).clamp_max(len(keys)-1)
     found = keys[pos] == ids
-    raw = total[r] - torch.where(found[:, None], by_sr[pos], 0.)
+    raw_sum = total[r] - torch.where(found[:, None], by_sr[pos], 0.)
     project, retract = ns["tangent_project"], ns["spherical_retract"]
-    tangent = project(pole, raw)
-    check(errors, "transport", moved, ns["spherical_parallel_transport"](pole, dyn, tangent))
-    gated = gate*moved
-    update = project(dyn, gated)
-    check(errors, "relation", conditioned, retract(dyn, gated))
     # One occurrence per native directed write. Compute the denominator in FP64.
-    role = keys[heads] % len(base)
     def exclusive(weights):
         per_sr = weights.new_zeros(len(keys)).index_add(0, heads, weights)
         per_r = weights.new_zeros(len(base)).index_add(0, keys % len(base), per_sr)
         return per_r[r] - torch.where(found, per_sr[pos], 0.)
     mass = exclusive(log_k.exp().flatten()[idx].double())
     count = exclusive(torch.ones_like(idx))
+    check(errors, "mass", m_tot[r] - torch.where(found, m_sr[pos], 0.), mass)
+    check(errors, "count", (c_tot[r] - torch.where(found, c_sr[pos], 0)).double(), count.double())
+    if ((mass <= 0) & (count > 0)).any():
+        raise ArithmeticError("Nonpositive kernel mass for a nonempty history")
+    denom = torch.where(count > 0, mass, 1.).to(raw_sum.dtype)
+    raw = torch.where((count > 0)[:, None], raw_sum / denom[:, None], 0.)
+    tangent = project(pole, raw)
+    moved_ref = ns["spherical_parallel_transport"](pole, dyn, tangent)
+    check(errors, "transport", moved, moved_ref)
+    gated = gate*moved
+    update = project(dyn, gated)
+    check(errors, "relation", conditioned, retract(dyn, gated))
+    unnorm_moved = ns["spherical_parallel_transport"](pole, dyn, project(pole, raw_sum))
     # Count distinct objects after removing all events of this subject.
     # Unique (subject, role, object) from forward rows, mirrored once.
     triples = set()
@@ -128,12 +135,8 @@ def snapshot(model, ns, batch, answers, evaluator, start, errors):
     pair_list = pairs.cpu().tolist()
     nobj = [len(objects[j])-sum(len(owners[j,b]) == 1 for b in by_pair[a,j])
             for a,j in pair_list]
-    if ((mass <= 0) & (count > 0)).any():
-        raise ArithmeticError("Nonpositive kernel mass for a nonempty history")
-    denom = torch.where(count > 0, mass, 1.).to(moved.dtype)
-    avg = torch.where((count > 0)[:, None], moved / denom[:, None], 0.)
     variants = dict(Full=conditioned, NoMemory=dyn,
-                    WeightedAvg=retract(dyn, gate*avg), NoGate=retract(dyn, moved))
+                    UnnormalizedSum=retract(dyn, gate*unnorm_moved), NoGate=retract(dyn, moved))
     quads = q.cpu().tolist()
     filters = [answers[a,j,time] for a,j,b,time in quads]
     if any(row[2] not in filt for row,filt in zip(quads, filters)):
@@ -148,10 +151,10 @@ def snapshot(model, ns, batch, answers, evaluator, start, errors):
         if not scores.isfinite().all():
             raise ArithmeticError(f"Nonfinite scores: {name}")
         ranks[name] = compute_filtered_ranks(scores[inv], target, filters).cpu().tolist()
-    fields = dict(events=count, mass=mass, raw=raw.norm(dim=1), tangent=tangent.norm(dim=1),
-                  transported=moved.norm(dim=1), gated=gated.norm(dim=1),
+    fields = dict(events=count, mass=mass, raw=raw.norm(dim=1), raw_sum=raw_sum.norm(dim=1),
+                  tangent=tangent.norm(dim=1), transported=moved.norm(dim=1), gated=gated.norm(dim=1),
                   update=update.norm(dim=1), rotation=angle(dyn, conditioned),
-                  avg_rotation=angle(dyn, variants["WeightedAvg"]),
+                  unnorm_rotation=angle(dyn, variants["UnnormalizedSum"]),
                   nogate_rotation=angle(dyn, variants["NoGate"]), gate_mean=gate.mean(1))
     arrays = {k:v.cpu().tolist() for k,v in fields.items()}
     rows = []
@@ -161,7 +164,7 @@ def snapshot(model, ns, batch, answers, evaluator, start, errors):
                          objects=nobj[p],supported=bool(owners[j,b]-{a}),
                          **{k:v[p] for k,v in arrays.items()}, **{k:v[i] for k,v in ranks.items()}))
     vectors = {name:values.double().cpu().numpy() for name,values in
-               dict(Full=conditioned, NoMemory=dyn, WeightedAvg=variants["WeightedAvg"],
+               dict(Full=conditioned, NoMemory=dyn, UnnormalizedSum=variants["UnnormalizedSum"],
                     NoGate=variants["NoGate"], Update=update, Gate=gate).items()}
     return rows, {(int(t),j,a):{name:x[i] for name,x in vectors.items()}
                   for i,(a,j) in enumerate(pair_list)}
@@ -197,8 +200,8 @@ def summarize(rows, vectors, folder):
         ids = [(x["t"],x["r"],x["s"]) for x in block]
         meta = dict(group=group,N=n,small_n=n<50)
         d = dict(meta)
-        for k in ("events","objects","mass","raw","tangent","transported","gated","update",
-                  "rotation","avg_rotation","nogate_rotation","gate_mean","gate"):
+        for k in ("events","objects","mass","raw","raw_sum","tangent","transported","gated","update",
+                  "rotation","unnorm_rotation","nogate_rotation","gate_mean","gate"):
             a = (np.asarray([vectors[i]["Gate"] for i in ids]).ravel() if k=="gate"
                  else np.asarray([x[k] for x in block]))
             valid = a[np.isfinite(a)]
@@ -208,7 +211,7 @@ def summarize(rows, vectors, folder):
                 d[k+str(pct)] = float(np.percentile(valid,pct)) if len(valid) else math.nan
         p1.append(d)
         print(f"{group:23} {n:6}  objects={d['objects50']:6g}  raw={d['raw50']:8.2f}  "
-              f"update={d['update50']:8.2f}  rot={d['rotation50']:6.2f}  avg_rot={d['avg_rotation50']:6.2f}  "
+              f"update={d['update50']:8.2f}  rot={d['rotation50']:6.2f}  unnorm_rot={d['unnorm_rotation50']:6.2f}  "
               f"gate={d['gate_mean']:.3f} [{'%.3f'%d['gate10']}, {'%.3f'%d['gate90']}]")
         full = np.array([x["Full"] for x in block],float)
         for name in VARIANTS:

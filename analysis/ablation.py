@@ -1,6 +1,8 @@
+"""Ceteris paribus ablation runner and mechanistic evaluator for RELATE (single-decoder PredictionNLL)."""
 from __future__ import annotations
 
 import copy
+import csv
 from dataclasses import asdict, dataclass, field
 from itertools import islice
 import json
@@ -16,14 +18,12 @@ import matplotlib as mpl
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
-import torch.nn.functional as F
 from tqdm import tqdm
 
 from training.evaluation import (
     HistoricalRegimeEvaluator,
     RankingEvaluator,
     as_quad_tuples,
-    with_rows,
     build_filter_answers_from_quads,
     compute_filtered_ranks,
     compute_raw_ranks,
@@ -32,7 +32,7 @@ from training.logger import Logger
 from training.losses import TrueAnswerMasker
 from training.trainer import Trainer
 
-# 5 diverse, widely separated prime / uncorrelated seeds across [10^1, 10^6)
+# 5 diverse, widely separated seeds across [10^1, 10^6)
 DEFAULT_ABLATION_SEEDS: tuple[int, ...] = (17, 1337, 2029, 86753, 999983)
 
 
@@ -56,11 +56,7 @@ def set_deterministic_seed(seed: int) -> None:
 
 
 def copy_shared_parameters(source_model: torch.nn.Module, target_model: torch.nn.Module) -> dict[str, int]:
-    """Copy exact initial parameter tensors for all matching `(name, shape)` parameters.
-
-    Guarantees identical starting coordinates for every shared weight matrix / embedding table
-    even when module topology or instantiation order differs across ablation variants.
-    """
+    """Copy exact initial parameter tensors for all matching `(name, shape)` parameters."""
     src_state = source_model.state_dict()
     tgt_state = target_model.state_dict()
     shared = {
@@ -72,13 +68,7 @@ def copy_shared_parameters(source_model: torch.nn.Module, target_model: torch.nn
 
 
 def measure_active_trainable_parameters(trainer: Trainer, sample_batch: Any) -> dict[str, int]:
-    """Count total `requires_grad` parameters vs. parameters actually participating in the loss graph.
-
-    Evaluates a non-mutating forward+backward probe on `sample_batch` (restoring `model.training`
-    and clearing gradients in `finally:`) so inactive branches (e.g., `rel_normal_weight` when
-    spherical geometry is disabled, or `rel_decoder` when
-    `rel_weight == 0`) are transparently separated from active parameters.
-    """
+    """Count total `requires_grad` parameters vs. parameters receiving gradients in a single forward+backward probe."""
     model = trainer.model
     was_training = bool(model.training)
     total_trainable = sum(int(p.numel()) for p in model.parameters() if p.requires_grad)
@@ -87,7 +77,7 @@ def measure_active_trainable_parameters(trainer: Trainer, sample_batch: Any) -> 
         model.train()
         trainer.optimizer.zero_grad(set_to_none=True)
         ent_score, rel_score, target_quads = trainer._forward_batch(
-            sample_batch, return_pair_only=True, sparse_loss_targets=True
+            sample_batch, return_pair_only=True
         )
         loss, _ = trainer.loss_composer(
             ent_score=ent_score,
@@ -126,492 +116,212 @@ class AblationSpec:
     dataset_overrides: dict[str, Any] = field(default_factory=dict)
     is_reference: bool = False
 
-    @property
-    def primary_proof_metric(self) -> str:
-        return self.primary_evidence_metric
-
 
 def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
-    """Construct the systematic ablation matrix covering all RELATE mechanisms and reviewer controls.
+    """Construct the ablation matrix aligned with RELATE's current single-decoder architecture.
 
     Presets:
-      - `"full"`     : All 34 variants (`Reference` + Groups `A`, `B`, `C`, `D`, `E`)
-      - `"core"`     : 31 fixed-window `(L=2, K=16)` architectural, retrieval, and objective variants (`A..D`)
+      - `"full"`     : All 16 variants (`Reference` + Groups `A`, `B`, `C`, `D`, `E`)
+      - `"core"`     : 13 fixed-window `(L=4, K=16)` architectural & supervision variants (`A..D`)
       - `"geometry"` : `Reference` + 4-step Riemannian ladder (`A1`, `A4`, `A2`, `A3`)
-      - `"dynamics"` : `Reference` + `2x2` relation-evolution/kernel factorial (`B1`, `B1a`, `B1b`)
-      - `"channels"` : `Reference` + retrieval channels, tilting triad, sojourn/ortho split & detached coupling (`C1..C10`)
-      - `"decoder"`  : `Reference` + single-vector pooling, concentration, tail triad & losses (`D0..D4`)
+      - `"dynamics"` : `Reference` + `2x2` RATK relation-state/kernel factorial (`B1`, `B1a`, `B1b`)
+      - `"channels"` : `Reference` + historical channels (`C1_without_same`, `C2_without_cross`, `C3_without_peer`, `C4_no_inductive_composer`)
+      - `"decoder"`  : `Reference` + auxiliary relation supervision (`D4_with_rel_aux_loss`)
       - `"horizons"` : `Reference` + temporal horizon sensitivity (`E1..E3`)
     """
     ref = AblationSpec(
         variant_id="00_full_relate",
-        display_name="RELATE (Full V8)",
+        display_name="RELATE (Full)",
         contribution_group="Reference",
         research_hypothesis=(
-            "Unified spherical Riemannian evolution, event-conditioned relation displacement and lag kernels, "
-            "pair-sojourn regime gating, channel-conditional conjugate tail compression, and zero-hyperparameter "
-            "population-consistent predictive + pre-cut Range NLL jointly improve extraction and induction."
+            "Spherical Riemannian evolution, RATK relation dynamics and mass-normalized object memory, "
+            "Same/Cross/Peer historical encoding, and coordinate-preserving SphericalQueryDecoder with filtered PredictionNLL "
+            "jointly improve repeat and non-repeat entity prediction."
         ),
         target_regimes=("all", "repeat_in_window", "cross_relation", "new_tail", "unseen_pair"),
         manipulation_check_metric="max_candidate_norm_sd_err",
-        primary_evidence_metric="post_mrr",
-        expected_mechanistic_signature=(
-            "Candidate radius on S_d (~1e-7 err), zero polar message latitude, rho_transport = 1.0."
-        ),
+        primary_evidence_metric="mrr",
+        expected_mechanistic_signature="Candidate radius on S_d (~1e-7 err), zero polar message latitude, rho_transport = 1.0.",
         is_reference=True,
     )
 
-    # Group A: 4-Step Geometric Ladder: Ambient (A1) -> Euclidean+L2 (A4) -> Spherical Retraction (A2) -> +Equatorial (A3) -> +Parallel Transport (Full)
     group_a = [
         AblationSpec(
             variant_id="A1_euclidean_ambient",
             display_name="w/o Spherical Manifold (Unconstrained Ambient R^d)",
             contribution_group="C1: Spherical Geometry",
-            research_hypothesis=(
-                "Unconstrained Euclidean representations allow entity norm inflation (||e_o||_2 drift), "
-                "confounding directional vMF scoring."
-            ),
+            research_hypothesis="Unconstrained Euclidean states allow entity norm drift, confounding dot-product scoring.",
             target_regimes=("all", "new_tail", "unseen_pair"),
             manipulation_check_metric="max_candidate_norm_sd_err",
-            primary_evidence_metric="base_mrr",
-            expected_mechanistic_signature="max_candidate_norm_sd_err > 0; hypothesized decrease in Base and Mixture MRR.",
+            primary_evidence_metric="mrr",
+            expected_mechanistic_signature="max_candidate_norm_sd_err > 0.",
             model_overrides={"spherical_manifold": False, "euclidean_l2_norm": False},
         ),
         AblationSpec(
             variant_id="A4_euclidean_l2_norm",
-            display_name="Euclidean Evolution + Stepwise Clamped L2 Norm",
+            display_name="Euclidean Evolution + Stepwise L2 Norm",
             contribution_group="C1: Spherical Geometry",
-            research_hypothesis=(
-                "Riemannian tangent-space gating, relation equatorial projection, and parallel transport provide "
-                "geometric gains beyond cosine/vMF scoring and stepwise L2 normalization x <- proj_{S_d}(x + v)."
-            ),
+            research_hypothesis="Riemannian tangent gating, equatorial projection, and parallel transport add value beyond L2 normalization.",
             target_regimes=("all", "new_tail", "unseen_pair"),
             manipulation_check_metric="max_candidate_norm_sd_err",
-            primary_evidence_metric="post_mrr",
-            expected_mechanistic_signature=(
-                "Candidate norms remain on S_d. Tangent gating, equatorial projection, PT and the Range exponential map are disabled."
-            ),
+            primary_evidence_metric="mrr",
+            expected_mechanistic_signature="Candidate norms stay on S_d while equatorial projection and parallel transport are disabled.",
             model_overrides={"spherical_manifold": False, "euclidean_l2_norm": True},
         ),
         AblationSpec(
             variant_id="A2_no_equatorial_proj",
             display_name="Spherical Retraction Only (w/o Equatorial Proj. & PT)",
             contribution_group="C1: Spherical Geometry",
-            research_hypothesis=(
-                "Comparing A2 against A3 isolates relation-conditioned equatorial projection Pi_{u_hat_r(t)}^perp "
-                "(since Levi-Civita PT from T_{u_hat_r} S_d is naturally disabled when messages are not equatorial)."
-            ),
+            research_hypothesis="Isolates relation-conditioned equatorial projection Pi_{u_r} against direct destination tangent projection.",
             target_regimes=("all", "repeat_in_window", "new_tail"),
             manipulation_check_metric="eq_rms_lat_post_deg",
-            primary_evidence_metric="post_mrr",
-            expected_mechanistic_signature=(
-                "eq_rms_lat_post_deg equals pre-projection latitude (> 0 deg); ambient messages projected directly onto T_{x_i} S_d."
-            ),
+            primary_evidence_metric="mrr",
+            expected_mechanistic_signature="eq_rms_lat_post_deg > 0 deg.",
             model_overrides={"use_equatorial_projection": False},
         ),
         AblationSpec(
             variant_id="A3_double_proj_no_pt",
             display_name="w/o Levi-Civita Parallel Transport (Double Projection)",
             contribution_group="C1: Spherical Geometry",
-            research_hypothesis=(
-                "Comparing A3 against Full RELATE isolates isometric Levi-Civita parallel transport "
-                "Gamma_{u_hat_r -> x_hat_i} vs. double orthogonal projection Pi_{x_hat_i}^perp(Pi_{u_hat_r}^perp(z)), "
-                "which attenuates equatorial message norms by rho_transport = ||Pi_{x_i}^perp(m)||_2 / ||m||_2 <= 1."
-            ),
+            research_hypothesis="Isolates isometric Levi-Civita parallel transport vs. norm-attenuating double projection.",
             target_regimes=("all", "new_tail", "unseen_pair"),
             manipulation_check_metric="pt_rho_transport_mean",
             primary_evidence_metric="pt_rho_transport_mean",
-            expected_mechanistic_signature=(
-                "pt_rho_transport_mean < 1.0 (norm attenuation under double projection vs. exact 1.0000 under Levi-Civita PT)."
-            ),
+            expected_mechanistic_signature="pt_rho_transport_mean < 1.0 under double projection vs. 1.0 under parallel transport.",
             model_overrides={"use_parallel_transport": False},
         ),
     ]
 
-    # Group B: 2x2 Factorial on GlobalRelationDynamics and adaptive lag readout
     group_b = [
         AblationSpec(
             variant_id="B1_no_global_dynamics",
-            display_name="Static Relation R_base + Uniform Lag Kernel 1/H",
+            display_name="Static Relation R^0 + Uniform Lag Kernel 1/H",
             contribution_group="C2: Relation Dynamics",
-            research_hypothesis=(
-                "Jointly disabling dynamic relation states R_hat(t) and adaptive lag kernels K_r(tau | t) "
-                "(using 1/H over actual window length H <= K) degrades temporal recency and relation drift modeling."
-            ),
+            research_hypothesis="Jointly disabling RATK relation evolution, fusion, object memory, and adaptive lag kernels degrades temporal modeling.",
             target_regimes=("all", "repeat_in_window", "new_tail"),
             manipulation_check_metric="kernel_uniform_tv_mean",
-            primary_evidence_metric="post_mrr",
-            expected_mechanistic_signature="kernel_uniform_tv_mean = 0 and static R_base; hypothesized decrease in MRR.",
+            primary_evidence_metric="mrr",
+            expected_mechanistic_signature="kernel_uniform_tv_mean = 0 and rel_state_drift_deg_mean = 0.",
             model_overrides={"use_ratk": False},
         ),
         AblationSpec(
             variant_id="B1a_static_rel_adaptive_kernel",
-            display_name="Static Relation R_base + Adaptive Lag Kernel K_r(tau|t)",
+            display_name="Static Relation R^0 + Adaptive Lag Kernel K_r(tau|t)",
             contribution_group="C2: Relation Dynamics",
-            research_hypothesis=(
-                "2x2 Factorial Arm 1: Freezing downstream relation representations at R_base = proj_{S_d}(R_raw) "
-                "while keeping GlobalRelationDynamics active for adaptive lag kernels K_r(tau | t) isolates R_hat(t) evolution."
-            ),
+            research_hypothesis="Freezes downstream relation states at R^0 while keeping adaptive lag weights K_r(tau|t).",
             target_regimes=("all", "new_tail", "unseen_pair"),
             manipulation_check_metric="rel_state_drift_deg_mean",
-            primary_evidence_metric="post_mrr",
+            primary_evidence_metric="mrr",
             expected_mechanistic_signature="rel_state_drift_deg_mean = 0 deg while kernel_uniform_tv_mean > 0.",
             model_overrides={"use_ratk": True, "use_dynamic_rel_state": False, "use_adaptive_lag_kernel": True},
         ),
         AblationSpec(
             variant_id="B1b_dynamic_rel_uniform_kernel",
-            display_name="Dynamic Relation R_hat(t) + Uniform Lag Kernel 1/H",
+            display_name="Dynamic Relation R(t) + Uniform Lag Kernel 1/H",
             contribution_group="C2: Relation Dynamics",
-            research_hypothesis=(
-                "2x2 Factorial Arm 2: Preserving dynamic relation evolution R_hat(t) while replacing K_r(tau | t) "
-                "in retrieval and historical context with uniform 1/H isolates the contribution of learned multi-process lag kernels."
-            ),
+            research_hypothesis="Preserves dynamic relation evolution R(t) while replacing K_r(tau|t) with uniform 1/H.",
             target_regimes=("all", "repeat_in_window", "new_tail"),
             manipulation_check_metric="kernel_uniform_tv_mean",
-            primary_evidence_metric="post_mrr",
-            expected_mechanistic_signature="rel_state_drift_deg_mean > 0 deg while retrieval lag kernel is uniform 1/H.",
+            primary_evidence_metric="mrr",
+            expected_mechanistic_signature="rel_state_drift_deg_mean > 0 deg while lag kernel is uniform 1/H.",
             model_overrides={"use_ratk": True, "use_dynamic_rel_state": True, "use_adaptive_lag_kernel": False},
         ),
     ]
 
-    # Group C: Multi-Channel Retrieval, Cold Anchoring, Ortho Split, Tilting Triad & Differentiable Coupling
     group_c = [
         AblationSpec(
-            variant_id="C1_base_only_no_facets",
-            display_name="w/o Historical/Inductive Facets (Standalone Base P_0)",
-            contribution_group="C3: Retrieval & Tilting",
-            research_hypothesis=(
-                "Evaluates the overall contribution of historical and inductive memory facets on top of the "
-                "context-enriched spherical compositional base expert P_0."
-            ),
-            target_regimes=("all", "repeat_in_window", "new_tail"),
-            manipulation_check_metric="facet_active_coverage",
-            primary_evidence_metric="post_mrr",
-            expected_mechanistic_signature="Intervention check: facet_active_coverage = 0%; Post MRR equals Base P_0 MRR.",
-            model_overrides={"inductive_kwargs": {"use_memory_facets": False}},
+            variant_id="C1_without_same",
+            display_name="w/o Same History Channel",
+            contribution_group="C3: Historical Context",
+            research_hypothesis="Removing Same tests target-bound repeat history while retaining query-level pair activity T_q.",
+            target_regimes=("repeat_in_window", "all"),
+            manipulation_check_metric="history_norm_mean",
+            primary_evidence_metric="repeat_in_window_mrr",
+            expected_mechanistic_signature="Tests repeat_in_window sensitivity to Same embeddings.",
+            model_overrides={"inductive_kwargs": {"use_same_channel": False}},
         ),
         AblationSpec(
-            variant_id="C2_local_1hop_only",
-            display_name="Group Ablation: 1-Hop Copy Only (w/o Peer, Range & Roles)",
-            contribution_group="C3: Retrieval & Tilting",
-            research_hypothesis=(
-                "Group-level control: 1-hop neighborhoods around s (Same + Cross) have a structural zero-recall "
-                "ceiling on new_tail and unseen_pair where (s, o*) never interacted strictly before t."
-            ),
-            target_regimes=("new_tail", "unseen_pair", "unseen_pair (cold_subject)"),
-            manipulation_check_metric="non_copy_inductive_cand_recall",
-            primary_evidence_metric="inductive_mrr",
-            expected_mechanistic_signature="Structural bound: non_copy_inductive_cand_recall = 0% on new_tail & unseen_pair.",
-            model_overrides={
-                "inductive_kwargs": {
-                    "use_role_prototype": False,
-                    "use_peer_bridge": False,
-                    "use_range_basis": False,
-                }
-            },
-        ),
-        AblationSpec(
-            variant_id="C3_no_cross_channel",
-            display_name="w/o Cross-Relation Channel (Ch.1)",
-            contribution_group="C3: Retrieval & Tilting",
-            research_hypothesis=(
-                "1-hop cross-relation historical neighbors (s, r', o, tau) weighted by neural relation strength "
-                "support entity transfer on multi-relational subject-object pairs."
-            ),
+            variant_id="C2_without_cross",
+            display_name="w/o Cross-Relation Channel",
+            contribution_group="C3: Historical Context",
+            research_hypothesis="Removing Cross tests transfer from other directed relations of the same subject.",
             target_regimes=("cross_relation", "all"),
-            manipulation_check_metric="cross_channel_prior_mass",
+            manipulation_check_metric="history_norm_mean",
             primary_evidence_metric="cross_relation_mrr",
-            expected_mechanistic_signature="Intervention check: cross_channel_prior_mass = 0; tests cross_relation recall/MRR.",
+            expected_mechanistic_signature="Tests cross_relation sensitivity to Cross embeddings.",
             model_overrides={"inductive_kwargs": {"use_cross_channel": False}},
         ),
         AblationSpec(
-            variant_id="C4_no_peer_bridge",
-            display_name="w/o Bipartite Peer Co-Transition Bridge (Ch.2)",
-            contribution_group="C3: Retrieval & Tilting",
-            research_hypothesis=(
-                "3-hop causal bipartite peer co-transitions (s, r') -> x <- (s', r') => (s', r) -> o retrieve "
-                "subject-conditioned novel targets beyond marginal relation popularity."
-            ),
+            variant_id="C3_without_peer",
+            display_name="w/o Peer Bridge Channel",
+            contribution_group="C3: Historical Context",
+            research_hypothesis="Removing Peer tests 3-hop collaborative paths through shared historical objects.",
             target_regimes=("new_tail", "unseen_pair (seen_subject)"),
-            manipulation_check_metric="peer_channel_prior_mass",
+            manipulation_check_metric="history_norm_mean",
             primary_evidence_metric="new_tail_mrr",
-            expected_mechanistic_signature="Intervention check: peer_channel_prior_mass = 0; hypothesized drop in new_tail recall/MRR.",
+            expected_mechanistic_signature="Tests new_tail sensitivity to Peer embeddings.",
             model_overrides={"inductive_kwargs": {"use_peer_bridge": False}},
         ),
         AblationSpec(
-            variant_id="C5_no_range_basis",
-            display_name="w/o Directional Range Retrieval and Its Supervision (Ch.3)",
-            contribution_group="C3: Retrieval & Tilting",
-            research_hypothesis=(
-                "Directional retrieval over all historical targets of r supplies candidates when neither "
-                "1-hop history nor peer co-transitions reach o*."
-            ),
-            target_regimes=("unseen_pair", "new_tail"),
-            manipulation_check_metric="range_channel_prior_mass",
-            primary_evidence_metric="unseen_pair_mrr",
-            expected_mechanistic_signature="Intervention check: range_channel_prior_mass = 0; hypothesized drop on sparse unseen_pair.",
-            model_overrides={"inductive_kwargs": {"use_range_basis": False}},
-        ),
-        AblationSpec(
-            variant_id="C6_no_global_roles",
-            display_name="Without global subject and object context",
-            contribution_group="C3: Retrieval & Tilting",
-            research_hypothesis=(
-                "Global role messages can support queries with little subject history. "
-                "Keep local history and all four retrieval channels enabled."
-            ),
-            target_regimes=("unseen_pair (cold_subject)", "unseen_pair (untrained_subject)"),
-            manipulation_check_metric="cold_subject_mrr",
-            primary_evidence_metric="untrained_subject_mrr",
-            expected_mechanistic_signature="Test sensitivity of cold and untrained subjects to global role messages.",
-            model_overrides={"inductive_kwargs": {"use_role_prototype": False}},
-        ),
-        AblationSpec(
-            variant_id="C7_projected_peer_query",
-            display_name="Peer energy with a contracted repeat-orthogonal query",
-            contribution_group="C3: Retrieval & Tilting",
-            research_hypothesis="Test projected Peer queries against the shared Base query.",
-            target_regimes=("new_tail", "repeat_in_window"),
-            manipulation_check_metric="query_tilting_beta_mean",
-            primary_evidence_metric="new_tail_mrr",
-            expected_mechanistic_signature="Only Peer uses a projected, unit-ball query.",
-            model_overrides={"inductive_kwargs": {"use_repeat_orthogonal_tilting": True}},
-        ),
-        AblationSpec(
-            variant_id="C7a_ortho_vec_in_gate",
-            display_name="Replace Same persistence with the repeat-orthogonal query",
-            contribution_group="C3: Retrieval & Tilting",
-            research_hypothesis="Tests whether persistence improves Same weighting and concentration compared with the projected query.",
-            target_regimes=("new_tail", "repeat_in_window"),
-            manipulation_check_metric="eta_perp_deflation_norm_mean",
-            primary_evidence_metric="post_mrr",
-            expected_mechanistic_signature="Adds eta_perp(q) to the Same context in channel fusion in place of persistence.",
-            model_overrides={
-                "inductive_kwargs": {
-                    "use_repeat_orthogonal_gate_input": True,
-                }
-            },
-        ),
-        AblationSpec(
-            variant_id="C7b_no_sojourn_gate_vec",
-            display_name="Remove persistence from Same channel fusion",
-            contribution_group="C3: Retrieval & Tilting",
-            research_hypothesis="Tests whether Same persistence adds information beyond the lag already present in its event context.",
-            target_regimes=("new_tail", "repeat_in_window"),
-            manipulation_check_metric="post_mrr",
-            primary_evidence_metric="new_tail_mrr",
-            expected_mechanistic_signature="Omits the persistence term in Same fusion while retaining it in candidate scoring.",
-            model_overrides={
-                "inductive_kwargs": {
-                    "use_repeat_orthogonal_gate_input": False,
-                    "use_sojourn_gate_input": False,
-                }
-            },
-        ),
-        AblationSpec(
-            variant_id="C8_projected_peer_without_contraction",
-            display_name="Peer energy with a repeat-orthogonal query",
-            contribution_group="C3: Retrieval & Tilting",
-            research_hypothesis="Compare repeat-pole projection with and without contraction against C7.",
-            target_regimes=("new_tail", "unseen_pair"),
-            manipulation_check_metric="query_tilting_beta_mean",
-            primary_evidence_metric="new_tail_mrr",
-            expected_mechanistic_signature="Peer uses the projected query at its original scale.",
-            model_overrides={"inductive_kwargs": {"use_repeat_orthogonal_tilting": True,
-                                                  "use_unit_ball_tilting": False}},
-        ),
-        AblationSpec(
-            variant_id="C9_no_exponential_tilting",
-            display_name="No Exponential Tilting (eta_tilt = 0, Historical Prior Only)",
-            contribution_group="C3: Retrieval & Tilting",
-            research_hypothesis=(
-                "Tests Peer neural energy and directional Range retrieval with its conditional loss "
-                "against kernel-weighted historical priors."
-            ),
-            target_regimes=("new_tail", "unseen_pair"),
-            manipulation_check_metric="query_tilting_beta_mean",
-            primary_evidence_metric="inductive_mrr",
-            expected_mechanistic_signature="Intervention check: query_tilting_beta_mean = 0; Peer/Range reduce to pure historical priors.",
-            model_overrides={"inductive_kwargs": {"use_exponential_tilting": False}},
-        ),
-        AblationSpec(
-            variant_id="C10_detached_retrieval_weights",
-            display_name="Detached Retrieval Mass (Stop-Gradient sg(w_live))",
-            contribution_group="C3: Retrieval & Tilting",
-            research_hypothesis=(
-                "Preserves exact forward numerical weights w_live while applying stop-gradient sg(w_live) during "
-                "mass reconstruction, testing the benefit of end-to-end gradient coupling into K_r(tau|t) and eta_tilt."
-            ),
-            target_regimes=("all", "repeat_in_window", "new_tail"),
-            manipulation_check_metric="post_mrr",
-            primary_evidence_metric="post_mrr",
-            expected_mechanistic_signature="Identical forward pass at initialization; severs retrieval mass gradients during training.",
-            model_overrides={"inductive_kwargs": {"detach_retrieval_weights": True}},
+            variant_id="C4_no_inductive_composer",
+            display_name="w/o Inductive Composer (No History, Timing, or Object Memory)",
+            contribution_group="C3: Historical Context",
+            research_hypothesis="Disables Same/Cross/Peer, temporal channel T_q, and leave-subject-out object memory conditioning.",
+            target_regimes=("all", "repeat_in_window", "new_tail", "unseen_pair"),
+            manipulation_check_metric="history_norm_mean",
+            primary_evidence_metric="mrr",
+            expected_mechanistic_signature="history_norm_mean = 0 and temporal_norm_mean = 0.",
+            model_overrides={"use_inductive_repr": False},
         ),
     ]
 
-    # Group D: Multi-Facet Probability Mixture vs. Single Vector, Concentration, Tail Triad & Losses
     group_d = [
         AblationSpec(
-            variant_id="D0_single_composed_vector",
-            display_name="Single Composed Query Vector eta_single = sum_j alpha_j eta_{q,j}",
-            contribution_group="C4: Conjugate vMF & Loss",
-            research_hypothesis=(
-                "Core multi-modality test: given identical retrieved candidates, concentrations, and weights alpha_j(q), "
-                "probability-space vMF mixture sum_j alpha_j P_j(o|q) overcomes the unimodal spherical cap bottleneck "
-                "of linear representation pooling P_single(o|q) = Softmax(<sum_j alpha_j eta_{q,j}, e_hat_o>/sqrt(d))."
-            ),
-            target_regimes=("all", "repeat_in_window", "new_tail"),
-            manipulation_check_metric="facet_active_coverage",
-            primary_evidence_metric="post_mrr",
-            expected_mechanistic_signature="Uses 100% identical historical evidence & parameter count, collapsed into one vMF cap.",
-            model_overrides={"inductive_kwargs": {"single_composed_vector_decoder": True}},
-        ),
-        AblationSpec(
-            variant_id="D1_shared_concentration",
-            display_name="w/o Channel-Decoupled Concentration (Shared Scalar kappa_q)",
-            contribution_group="C4: Conjugate vMF & Loss",
-            research_hypothesis=(
-                "Channel-decoupled sharpness kappa_q(u) = sum_c P(c | q, u) kappa_{q,c} mitigates the sharpness "
-                "trade-off between peaked Same-Rel extraction and broader Peer/Range induction."
-            ),
-            target_regimes=("repeat_in_window", "new_tail", "unseen_pair"),
-            manipulation_check_metric="channel_kappa_spread",
-            primary_evidence_metric="post_mrr",
-            expected_mechanistic_signature="Intervention check: intra-query channel_kappa_spread = 0 across candidate facets.",
-            model_overrides={"inductive_kwargs": {"decouple_channel_concentration": False}},
-        ),
-        AblationSpec(
-            variant_id="D2_drop_residual_tail",
-            display_name="Tail Triad Arm 1: Drop IDs Beyond the Facet Budget & Renormalize",
-            contribution_group="C4: Conjugate vMF & Loss",
-            research_hypothesis=(
-                "Discarding F_tail(q) and renormalizing incurs higher total-variation approximation error "
-                "D_TV(P_uncompressed, P_drop) than conjugate natural-parameter tail pooling eta_bar_{q,tail}."
-            ),
-            target_regimes=("all", "new_tail"),
-            manipulation_check_metric="tail_residual_query_share",
-            primary_evidence_metric="tail_approx_tv_vs_uncompressed_mean",
-            expected_mechanistic_signature="tail_residual_query_share = 0%; evaluated against uncompressed mixture P_full.",
-            model_overrides={"inductive_kwargs": {"use_residual_tail_facet": False}},
-        ),
-        AblationSpec(
-            variant_id="D2b_uncompressed_full_mixture",
-            display_name="Tail Triad Arm 2: Uncompressed Full Facet Mixture (No Cap)",
-            contribution_group="C4: Conjugate vMF & Loss",
-            research_hypothesis=(
-                "Oracle-budget reference keeping all retrieved candidates as individual vMF components without "
-                "budget compression, benchmarking D_TV(P_full, P_RELATE), NLL, MRR, and decoding latency."
-            ),
-            target_regimes=("all", "new_tail"),
-            manipulation_check_metric="tail_residual_query_share",
-            primary_evidence_metric="eval_decode_ms_per_batch",
-            expected_mechanistic_signature="Zero tail compression (D_TV = 0 reference) at higher per-batch decoding cost.",
-            model_overrides={"inductive_kwargs": {"uncompressed_facets": True}},
-        ),
-        AblationSpec(
-            variant_id="D2c_pooled_marginal_truncation",
-            display_name="Budget-Only Compression with a Single Merged Tail",
-            contribution_group="C4: Conjugate vMF & Loss",
-            research_hypothesis=(
-                "Compare one pooled residual with per-channel residuals on overflow. "
-                "The pooled variant reserves one slot instead of four for the same overall budget."
-            ),
-            target_regimes=("new_tail", "unseen_pair", "all"),
-            manipulation_check_metric="non_copy_inductive_cand_recall",
-            primary_evidence_metric="new_tail_mrr",
-            expected_mechanistic_signature="Truncates on pooled marginal alpha(u|q) with a single merged tail across channels.",
-            model_overrides={"inductive_kwargs": {"use_channel_stratified_truncation": False}},
-        ),
-        AblationSpec(
-            variant_id="D3_pure_post_loss",
-            display_name="Option A: Pure Unified Predictive NLL (w/o Pre-Cut Range Loss)",
-            contribution_group="C4: Conjugate vMF & Loss",
-            research_hypothesis=(
-                "Isolates population-consistent pre-cut Range retrieval supervision (1/N_t sum_{i in I_t} l_range,i) "
-                "against pure end-to-end mixture NLL L_post^full across the discrete top-k selection boundary."
-            ),
-            target_regimes=("new_tail", "unseen_pair", "all"),
-            manipulation_check_metric="post_mrr",
-            primary_evidence_metric="new_tail_mrr",
-            expected_mechanistic_signature="Trains exclusively on L_post^full (range_weight = 0, base_weight = 0).",
-            train_overrides={"range_weight": 0.0},
-        ),
-        AblationSpec(
-            variant_id="D3b_with_aux_base_loss",
-            display_name="Option B: Unified Predictive NLL + Auxiliary Full-Domain Base Loss",
-            contribution_group="C4: Conjugate vMF & Loss",
-            research_hypothesis=(
-                "Tests Option B (L_post^full + L_base^full, without Range supervision) against Option C "
-                "(L_post^full + population-consistent Range supervision)."
-            ),
-            target_regimes=("new_tail", "unseen_pair", "all"),
-            manipulation_check_metric="standalone_base_nll",
-            primary_evidence_metric="new_tail_mrr",
-            expected_mechanistic_signature="Adds full-domain Base NLL (base_weight = 1.0) while disabling Range NLL (range_weight = 0.0).",
-            train_overrides={"base_weight": 1.0, "range_weight": 0.0},
-        ),
-        AblationSpec(
-            variant_id="D3c_post_base_and_pop_range",
-            display_name="Option C + Auxiliary Full-Domain Base Supervision (gamma = 1.0)",
-            contribution_group="C4: Conjugate vMF & Loss",
-            research_hypothesis=(
-                "Tests whether adding explicit auxiliary Base supervision on top of Option C helps or hurts "
-                "by double-supervising shared natural parameter eta_0(q) on dominant repeat queries."
-            ),
-            target_regimes=("new_tail", "unseen_pair", "all"),
-            manipulation_check_metric="standalone_base_nll",
-            primary_evidence_metric="post_mrr",
-            expected_mechanistic_signature="Combines L_post^full + L_base^full + (1/N_t) sum_{i in I_t} l_range,i.",
-            train_overrides={"base_weight": 1.0, "range_weight": 1.0},
-        ),
-        AblationSpec(
             variant_id="D4_with_rel_aux_loss",
-            display_name="With ConvTransR auxiliary supervision (lambda_r = 0.2)",
-            contribution_group="C4: Conjugate vMF & Loss",
-            research_hypothesis="Test whether relation supervision improves filtered entity ranking.",
+            display_name="With ConvTransR Auxiliary Supervision (lambda_r = 0.2)",
+            contribution_group="C4: Auxiliary Supervision",
+            research_hypothesis="Tests whether auxiliary relation prediction improves filtered entity ranking.",
             target_regimes=("all", "unseen_pair", "cross_relation"),
             manipulation_check_metric="active_trainable_params",
-            primary_evidence_metric="post_mrr",
+            primary_evidence_metric="mrr",
             expected_mechanistic_signature="ConvTransR receives gradients on the auxiliary task.",
             model_overrides={"predict_relations": True},
             train_overrides={"rel_weight": 0.2},
         ),
     ]
 
-    # Group E: Asymmetric Horizon Sensitivity (evaluated on fixed canonical regimes K_ref = 16)
     group_e = [
         AblationSpec(
             variant_id="E1_local_horizon_L1",
-            display_name="Local Entity Evolution Horizon L = 1 (vs. L = 2)",
+            display_name="Local Entity Evolution Horizon L = 1 (vs. L = 4)",
             contribution_group="E: Horizon Sensitivity",
-            research_hypothesis="2-step local spherical RGCN evolution captures short-term structural transitions beyond L = 1.",
+            research_hypothesis="Multi-step local spherical RGCN evolution (L = 4) captures discontinuous subject transitions beyond L = 1.",
             target_regimes=("all", "new_tail", "unseen_pair"),
-            manipulation_check_metric="base_mrr",
-            primary_evidence_metric="post_mrr",
-            expected_mechanistic_signature="Shallower local structural integration prior to inductive composition.",
+            manipulation_check_metric="mrr",
+            primary_evidence_metric="mrr",
+            expected_mechanistic_signature="Shallower local structural integration prior to RATK and history encoding.",
             dataset_overrides={"history_len": 1},
         ),
         AblationSpec(
             variant_id="E2_global_horizon_K4",
-            display_name="Global Dynamics & Retrieval Horizon K = 4 (vs. K = 16)",
+            display_name="Global Dynamics & History Horizon K = 4 (vs. K = 16)",
             contribution_group="E: Horizon Sensitivity",
-            research_hypothesis="Short global window K = 4 restricts the fixed Fourier period basis (P = 3) and window recall.",
+            research_hypothesis="Shorter global window K = 4 restricts Fourier periods and historical context coverage.",
             target_regimes=("repeat_in_window", "new_tail", "all"),
-            manipulation_check_metric="all_cand_recall",
-            primary_evidence_metric="post_mrr",
-            expected_mechanistic_signature="Reduced historical candidate recall on canonical K_ref = 16 repeat/inductive splits.",
+            manipulation_check_metric="mrr",
+            primary_evidence_metric="mrr",
+            expected_mechanistic_signature="Evaluated on canonical K_ref = 16 regime splits.",
             dataset_overrides={"max_global_len": 4},
         ),
         AblationSpec(
             variant_id="E3_global_horizon_K8",
-            display_name="Global Dynamics & Retrieval Horizon K = 8 (vs. K = 16)",
+            display_name="Global Dynamics & History Horizon K = 8 (vs. K = 16)",
             contribution_group="E: Horizon Sensitivity",
-            research_hypothesis="Extending global window from K = 8 to K = 16 unlocks periods P in {5..8} and medium-lag bridges.",
+            research_hypothesis="Extending global window from K = 8 to K = 16 captures medium-lag dynamics and bridges.",
             target_regimes=("repeat_in_window", "new_tail", "all"),
-            manipulation_check_metric="all_cand_recall",
-            primary_evidence_metric="post_mrr",
-            expected_mechanistic_signature="Intermediate candidate recall between K = 4 and K = 16.",
+            manipulation_check_metric="mrr",
+            primary_evidence_metric="mrr",
+            expected_mechanistic_signature="Intermediate context horizon between K = 4 and K = 16.",
             dataset_overrides={"max_global_len": 8},
         ),
     ]
@@ -632,10 +342,7 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
 
 
 def holm_bonferroni_correction(p_values: dict[str, float]) -> dict[str, float]:
-    """Step-down Holm-Bonferroni family-wise error rate (FWER) adjustment across tested hypotheses.
-
-    Preserves `NaN` entries untouched without counting them toward the family size `m`.
-    """
+    """Step-down Holm-Bonferroni FWER adjustment across tested hypotheses, preserving NaNs."""
     valid = [(k, float(p)) for k, p in p_values.items() if p is not None and math.isfinite(float(p))]
     adjusted: dict[str, float] = {k: float("nan") for k in p_values}
     m = len(valid)
@@ -659,13 +366,7 @@ def paired_bootstrap_test(
     num_bootstrap: int = 2000,
     seed: int = 42,
 ) -> dict[str, float]:
-    """Exact same-population paired comparison supporting both query-level and timestamp block-clustered bootstrap.
-
-    When `cluster_ids` (e.g. snapshot timestamps `t_i`) is provided and contains `G >= 2` unique blocks,
-    performs cluster-robust block paired bootstrap by resampling whole temporal snapshots with replacement
-    (weighted by block query size so `E*[Delta*] = Delta_micro`), accounting for intra-snapshot correlation.
-    Returns explicit `NaN` (never `0.0`) when `n == 0` per AGENTS.md Rule 2.
-    """
+    """Exact same-population paired comparison supporting query-level and timestamp block-clustered bootstrap."""
     v = np.asarray(rr_variant, dtype=np.float64).reshape(-1)
     r = np.asarray(rr_reference, dtype=np.float64).reshape(-1)
     if v.shape != r.shape:
@@ -696,7 +397,6 @@ def paired_bootstrap_test(
     improved = float(np.mean(diff > 1e-12))
     degraded = float(np.mean(diff < -1e-12))
 
-    uniq_clusters: Optional[np.ndarray] = None
     cluster_sums: Optional[np.ndarray] = None
     cluster_counts: Optional[np.ndarray] = None
     g_clusters = n
@@ -732,7 +432,6 @@ def paired_bootstrap_test(
     rng = np.random.default_rng(int(seed))
     n_boot = max(200, int(num_bootstrap))
 
-    # 1. Query-level paired bootstrap
     boot_q_parts = []
     chunk_q = max(1, min(256, int(2_000_000 // max(n, 1))))
     pos = 0
@@ -744,12 +443,10 @@ def paired_bootstrap_test(
     boot_q = np.concatenate(boot_q_parts)
     p_query = float((1 + np.sum(np.abs(boot_q - delta) >= abs(delta))) / float(n_boot + 1))
 
-    # 2. Timestamp / snapshot block-clustered paired bootstrap (when G >= 4 blocks exist)
     if cluster_sums is not None and cluster_counts is not None and g_clusters >= 4:
-        # Analytic Liang-Zeger / Hansen cluster-robust standard error for ratio estimator
         resid_c = cluster_sums - cluster_counts * delta
         se_cluster = float(
-            math.sqrt((g_clusters / max(g_clusters - 1.0, 1.0)) * float(np.sum(resid_c**2))) / float(n)
+            math.sqrt((g_clusters / max(g_clusters - 1.0, 1.0)) * float(np.sum(resid_c ** 2))) / float(n)
         )
         boot_c_parts = []
         chunk_c = max(1, min(512, int(2_000_000 // max(g_clusters, 1))))
@@ -790,7 +487,7 @@ def paired_bootstrap_test(
 
 
 class AblationMechanismCollector:
-    """Native forward-trace evaluator collecting per-query ranks, cold/untrained tags, and mechanistic evidence."""
+    """Native forward-trace evaluator collecting per-query ranks, cold/untrained tags, and geometry/dynamics metrics."""
 
     REGIME_ORDER = HistoricalRegimeEvaluator.REGIME_ORDER
 
@@ -807,9 +504,6 @@ class AblationMechanismCollector:
             else HistoricalRegimeEvaluator(dataset)
         )
         self.reference_window_len = reference_window_len
-        # Build exact set of entities observed during training (`train_quads`) to distinguish:
-        #   - Temporally cold subjects: `first_seen < t` is False (unseen in `[0, t)` across train+val+test)
-        #   - Strictly untrained subjects: never appeared anywhere in `train_quads` (received 0 gradient updates!)
         trained_ents: set[int] = set()
         for s, _r, o, _t in as_quad_tuples(getattr(dataset, "train_quads", [])):
             trained_ents.add(int(s))
@@ -825,7 +519,6 @@ class AblationMechanismCollector:
         rel_answers: Optional[dict] = None,
         *,
         max_batches: Optional[int] = None,
-        tail_tv_max_queries: int = 512,
         zero_norm_eps: float = 1e-12,
         show_progress: bool = False,
     ) -> dict[str, Any]:
@@ -883,12 +576,8 @@ class AblationMechanismCollector:
                 n_v = int(valid.sum().item())
                 excluded_zero_msg = excluded_zero_msg + int(n_e - n_v)
                 if n_v > 0:
-                    cos_pre = ((z_pre[valid] * u_e[valid]).sum(dim=-1) / (z_norm[valid] * u_norm[valid])).clamp(
-                        -1.0, 1.0
-                    )
-                    cos_post = ((m_eq[valid] * u_e[valid]).sum(dim=-1) / (m_norm[valid] * u_norm[valid])).clamp(
-                        -1.0, 1.0
-                    )
+                    cos_pre = ((z_pre[valid] * u_e[valid]).sum(dim=-1) / (z_norm[valid] * u_norm[valid])).clamp(-1.0, 1.0)
+                    cos_post = ((m_eq[valid] * u_e[valid]).sum(dim=-1) / (m_norm[valid] * u_norm[valid])).clamp(-1.0, 1.0)
                     lat_pre = torch.rad2deg(torch.asin(cos_pre))
                     lat_post = torch.rad2deg(torch.asin(cos_post))
                     valid_eq_instances = valid_eq_instances + n_v
@@ -911,10 +600,6 @@ class AblationMechanismCollector:
                         cos_dst = ((m_pt_v * xd_v).sum(dim=-1).abs() / (ptn_v * xdn_v)).clamp(0.0, 1.0)
                         iso_err = (ptn_v - mn_v).abs() / mn_v
 
-                        # Effective tangent norm preservation ratio after destination tangent projection:
-                        #   rho_transport = ||Pi_{x_hat_i}^perp(m')||_2 / ||m||_2
-                        # Under exact Levi-Civita PT: m' in T_{x_hat_i} S_d and ||m'||_2 = ||m||_2 => rho_transport = 1.
-                        # Under Double Projection (no PT): m' = m_eq => rho_transport = sqrt(1 - cos^2(m_eq, x_i)) <= 1.
                         use_pt_mod = (
                             bool(getattr(module, "spherical_manifold", True))
                             and bool(getattr(module, "use_equatorial_projection", True))
@@ -955,35 +640,21 @@ class AblationMechanismCollector:
         num_skipped_queries = 0
         causality_violations = 0
         max_candidate_norm_sd_err = 0.0
-        max_tail_identity_err = 0.0
         total_forward_sec = 0.0
 
-        post_ranks_list: list[np.ndarray] = []
-        base_ranks_list: list[np.ndarray] = []
+        ranks_list: list[np.ndarray] = []
         rel_ranks_list: list[np.ndarray] = []
         query_keys_list: list[np.ndarray] = []
         regimes_ref_list: list[str] = []
         regimes_own_list: list[str] = []
         subj_seen_list: list[bool] = []
         subj_trained_list: list[bool] = []
-
-        has_facet_list: list[np.ndarray] = []
-        cand_hit_list: list[np.ndarray] = []
-        base_util_list: list[np.ndarray] = []
-        tier_weights_list: list[np.ndarray] = []
-        base_nll_sum = 0.0
-        post_nll_sum = 0.0
+        nll_sum = 0.0
 
         kernel_tv_list: list[float] = []
         rel_drift_deg_list: list[float] = []
-        tilted_beta_list: list[np.ndarray] = []
-        tilted_tv_emp_list: list[np.ndarray] = []
-        tilted_tv_bound_list: list[np.ndarray] = []
-        eta_perp_diff_list: list[np.ndarray] = []
-        channel_kappa_spread_list: list[np.ndarray] = []
-        tail_has_res_list: list[np.ndarray] = []
-        tail_tv_vs_uncompressed_list: list[np.ndarray] = []
-        tail_tv_evaluated = 0
+        history_norm_list: list[np.ndarray] = []
+        temporal_norm_list: list[np.ndarray] = []
 
         hooks = []
         try:
@@ -1037,24 +708,20 @@ class AblationMechanismCollector:
                 )
                 total_forward_sec = total_forward_sec + (time.perf_counter() - t0)
                 aux = model.last_auxiliary
-                if aux is None or "pair_ent_score" not in aux or "comp_pair_ent_score" not in aux:
-                    raise RuntimeError("Missing required native pair_ent_score / comp_pair_ent_score in auxiliary.")
+                if aux is None or "pair_ent_score" not in aux or "q_to_pair" not in aux:
+                    raise RuntimeError("Missing required native pair_ent_score / q_to_pair in auxiliary.")
 
                 num_processed_batches = num_processed_batches + 1
                 num_evaluated_queries = num_evaluated_queries + bsz_q
 
-                pair_post = aux["pair_ent_score"]
-                pair_base_logits = aux["comp_pair_ent_score"]
+                pair_scores = aux["pair_ent_score"]
                 q_to_pair = aux["q_to_pair"]
-                ent_post = pair_post[q_to_pair]
-                ent_base_logp = F.log_softmax(pair_base_logits, dim=-1)[q_to_pair]
+                ent_scores = pair_scores[q_to_pair]
 
                 targets = target_quads[:, 2].long()
                 ent_filter = RankingEvaluator.lookup_entity_answers(target_quads, ent_answers)
-                post_rk = compute_filtered_ranks(ent_post, targets, ent_filter).detach().cpu().numpy()
-                base_rk = compute_filtered_ranks(ent_base_logp, targets, ent_filter).detach().cpu().numpy()
-                post_ranks_list.append(post_rk)
-                base_ranks_list.append(base_rk)
+                rk = compute_filtered_ranks(ent_scores, targets, ent_filter).detach().cpu().numpy()
+                ranks_list.append(rk)
 
                 if rel_score is not None:
                     if rel_answers is not None:
@@ -1066,19 +733,10 @@ class AblationMechanismCollector:
                     rel_ranks_list.append(rel_rk)
 
                 ent_rows, ent_cols, _, _ = TrueAnswerMasker.cached_snapshot_masks(target_quads, include_relations=False)
-                post_m = TrueAnswerMasker.exclude(ent_post.double(), ent_rows, ent_cols)
-                base_m = TrueAnswerMasker.exclude(ent_base_logp.double(), ent_rows, ent_cols)
+                masked = TrueAnswerMasker.exclude(ent_scores.double(), ent_rows, ent_cols)
                 q_idx = torch.arange(bsz_q, device=targets.device)
-                post_nll_q = -(post_m[q_idx, targets] - torch.logsumexp(post_m, dim=-1))
-                base_nll_q = -(base_m[q_idx, targets] - torch.logsumexp(base_m, dim=-1))
-                post_nll_sum = post_nll_sum + float(post_nll_q.sum().item())
-                base_nll_sum = base_nll_sum + float(base_nll_q.sum().item())
-
-                comp_la = aux["comp_log_alpha"].to(torch.float64)
-                log_r0 = (
-                    comp_la + ent_base_logp.to(torch.float64)[q_idx, targets] - ent_post.to(torch.float64)[q_idx, targets]
-                ).clamp(max=0.0)
-                base_util_list.append(log_r0.exp().detach().cpu().numpy())
+                nll_q = -(masked[q_idx, targets] - torch.logsumexp(masked, dim=-1))
+                nll_sum = nll_sum + float(nll_q.sum().item())
 
                 ent_state = aux.get("_qual_ent_state")
                 rel_state_q = aux.get("_qual_rel_state")
@@ -1089,16 +747,14 @@ class AblationMechanismCollector:
                         max_candidate_norm_sd_err, float((norm_sd - 1.0).abs().max().item())
                     )
 
-                # Dynamic relation drift angle from base relation embedding
-                if rel_state_q is not None and hasattr(model, "relation_embedding"):
-                    raw_r_base = model.relation_embedding().detach().to(torch.float64)
+                if rel_state_q is not None and "base_rel_state" in aux:
+                    raw_r_base = aux["base_rel_state"].detach().to(torch.float64)
                     r_cur = rel_state_q.to(torch.float64)
                     n_b0 = raw_r_base.norm(dim=-1).clamp_min(1e-12)
                     n_rc = r_cur.norm(dim=-1).clamp_min(1e-12)
                     cos_r = ((raw_r_base * r_cur).sum(dim=-1) / (n_b0 * n_rc)).clamp(-1.0, 1.0)
                     rel_drift_deg_list.append(float(torch.rad2deg(torch.acos(cos_r)).mean().item()))
 
-                # TV from the uniform distribution on the same finite lag support.
                 log_k = aux["evidence_log_kernel"]
                 if log_k.size(1):
                     valid = torch.isfinite(log_k)
@@ -1107,204 +763,14 @@ class AblationMechanismCollector:
                     reference = valid.to(log_k.dtype) / valid.sum(1, keepdim=True)
                     kernel_tv_list.append(float((log_k.exp() - reference).abs().sum(1).mean() / 2))
 
-                fb = aux.get("_qual_facet_bundle")
-                num_pairs = int(pair_post.size(0))
-                pair_has_facet = np.zeros(num_pairs, dtype=bool)
-                pair_tier = np.tile(np.eye(1, 5), (num_pairs, 1))
-                pair_tail_res = np.zeros(num_pairs, dtype=bool)
+                q2p_cpu = q_to_pair.detach().cpu().numpy()
+                if "_qual_history" in aux:
+                    history_norm_list.append(aux["_qual_history"].to(torch.float64).norm(dim=-1).cpu().numpy()[q2p_cpu])
+                if "_qual_temporal" in aux:
+                    temporal_norm_list.append(aux["_qual_temporal"].to(torch.float64).norm(dim=-1).cpu().numpy()[q2p_cpu])
 
                 q_cpu = target_quads[:, :4].detach().cpu().numpy().astype(np.int64)
                 query_keys_list.append(q_cpu)
-                q2p_cpu = q_to_pair.detach().cpu().numpy()
-
-                cand_hit_q = np.zeros(bsz_q, dtype=bool)
-                if fb is not None:
-                    eta_c = fb.get("precomputed_eta_comp")
-                    eta_p = fb.get("precomputed_eta_perp")
-                    if eta_c is not None and eta_p is not None:
-                        diff_perp = (eta_c.to(torch.float64) - eta_p.to(torch.float64)).norm(dim=-1)
-                        eta_perp_diff_list.append(diff_perp.detach().cpu().numpy()[q2p_cpu])
-
-                if fb is not None and len(fb.get("eff_list", [])) > 0:
-                    act_p = fb["active_pairs"].detach().cpu().numpy()
-                    pair_has_facet = np.isin(np.arange(num_pairs), act_p)
-                    tw = fb["tier_weights"].detach().to(torch.float64).cpu().numpy()
-                    pair_tier = with_rows(pair_tier, act_p, tw)
-
-                    if "tail_has_residual" in fb:
-                        t_has = fb["tail_has_residual"].detach().cpu().numpy().astype(bool)
-                        pair_tail_res = with_rows(pair_tail_res, act_p, t_has)
-                        t_kb = fb["tail_kappa_bar"].detach().to(torch.float64)
-                        t_rk = fb["tail_r_kappa"].detach().to(torch.float64)
-                        t_off = fb["tail_evidence_offset_over_sqrt_d"].detach().to(torch.float64)
-                        id_err = (t_off - t_kb * t_rk).abs()
-                        if id_err.numel() > 0:
-                            max_tail_identity_err = max(max_tail_identity_err, float(id_err.max().item()))
-
-                    f_ent = fb["facet_ent_id"].detach().cpu().numpy()
-                    f_val = fb["facet_valid"].detach().cpu().numpy()
-                    pair_to_act = np.full(num_pairs, -1, dtype=np.int64)
-                    pair_to_act = with_rows(pair_to_act, act_p, np.arange(act_p.size, dtype=np.int64))
-                    act_for_q = pair_to_act[q2p_cpu]
-                    valid_q_idx = np.nonzero(act_for_q >= 0)[0]
-                    if valid_q_idx.size > 0:
-                        rows_a = act_for_q[valid_q_idx]
-                        o_gt = q_cpu[valid_q_idx, 2][:, None]
-                        matches = (f_ent[rows_a] == o_gt) & f_val[rows_a]
-                        cand_hit_q = with_rows(cand_hit_q, valid_q_idx, np.any(matches, axis=1))
-
-                    if "facet_eta" in fb and fb.get("precomputed_eta_comp") is not None:
-                        eta_0_act = fb["precomputed_eta_comp"][fb["active_pairs"]].to(torch.float64)
-                        f_eta = fb["facet_eta"].to(torch.float64)
-                        f_v = fb["facet_valid"]
-                        f_eid = fb["facet_ent_id"]
-                        top_mask = f_v & (f_eid >= 0)
-                        d_sq = math.sqrt(float(f_eta.size(-1)))
-                        ukap_est = (f_eta - eta_0_act[:, None, :]).norm(dim=-1) / d_sq
-                        ukap_max = ukap_est.masked_fill(~top_mask, -torch.inf).amax(dim=1)
-                        ukap_min = ukap_est.masked_fill(~top_mask, torch.inf).amin(dim=1)
-                        multi_top = top_mask.sum(dim=1) >= 2
-                        if bool(multi_top.any().item()):
-                            spread = (ukap_max[multi_top] - ukap_min[multi_top]).clamp_min(0.0)
-                            channel_kappa_spread_list.append(spread.detach().cpu().numpy())
-
-                # Direct tail compression approximation error D_TV(P_uncompressed, P_variant) on tail-eligible pairs
-                comp = getattr(model, "inductive_composer", None)
-                if (
-                    comp is not None
-                    and getattr(comp, "use_memory_facets", False)
-                    and (not getattr(comp, "single_composed_vector_decoder", False))
-                    and tail_tv_evaluated < tail_tv_max_queries
-                    and ent_state is not None
-                    and rel_state_q is not None
-                    and "evidence_log_kernel" in aux
-                ):
-                    if getattr(comp, "uncompressed_facets", False):
-                        # By definition, uncompressed mixture has D_TV(P_uncompressed, P_uncompressed) = 0
-                        tail_tv_vs_uncompressed_list.append(np.zeros(1, dtype=np.float64))
-                        tail_tv_evaluated = tail_tv_evaluated + 1
-                    else:
-                        # Re-decode uncompressed mixture on the exact same forward representations for tail-bearing pairs
-                        prev_uncomp = bool(comp.uncompressed_facets)
-                        prev_res_tail = bool(comp.use_residual_tail_facet)
-                        try:
-                            comp.uncompressed_facets = True
-                            comp.use_residual_tail_facet = True
-                            pair_enc = getattr(model.ent_decoder, "encode_pair_representations", None)
-                            snaps_g = list(global_history)[-model.max_global_len :] if global_history else list(history_graphs)
-                            q_sub_u, q_rel_u, fb_u, _ = comp(
-                                ent_norm=ent_state,
-                                rel_norm=rel_state_q,
-                                log_kernel=aux["evidence_log_kernel"],
-                                global_history=snaps_g,
-                                pair_queries=aux["_qual_pair_queries"],
-                                pair_encoder=pair_enc,
-                            )
-                            # Identify pairs where compression actually truncated >= 1 tail candidate
-                            has_tail_elig = np.zeros(num_pairs, dtype=bool)
-                            if fb is not None and len(fb.get("eff_list", [])) > 0:
-                                act_c = fb["active_pairs"].detach().cpu().numpy()
-                                t_mass = fb["trunc_tail_mass"].detach().cpu().numpy()
-                                has_tail_elig = with_rows(has_tail_elig, act_c, t_mass > 0.0)
-                            elig_pairs = np.nonzero(has_tail_elig)[0]
-                            if elig_pairs.size > 0 and fb_u is not None:
-                                take_p = elig_pairs[: max(1, tail_tv_max_queries - tail_tv_evaluated)]
-                                pair_full_scores, _ = model.ent_decoder.forward_facets(
-                                    q_sub_u, q_rel_u, ent_state, facet_bundle=fb_u
-                                )
-                                p_var = pair_post[take_p].to(torch.float64).exp()
-                                p_full = pair_full_scores[take_p].to(torch.float64).exp()
-                                d_tv = 0.5 * (p_full - p_var).abs().sum(dim=-1)
-                                tail_tv_vs_uncompressed_list.append(d_tv.detach().cpu().numpy())
-                                tail_tv_evaluated = tail_tv_evaluated + int(take_p.size)
-                        finally:
-                            comp.uncompressed_facets = prev_uncomp
-                            comp.use_residual_tail_facet = prev_res_tail
-
-                has_facet_list.append(pair_has_facet[q2p_cpu])
-                cand_hit_list.append(cand_hit_q)
-                tier_weights_list.append(pair_tier[q2p_cpu])
-                tail_has_res_list.append(pair_tail_res[q2p_cpu])
-
-                if "query_tilting_beta" in aux:
-                    tilted_beta_list.append(aux["query_tilting_beta"].detach().to(torch.float64).cpu().numpy())
-
-                # Historical basis counterfactual only. Neither Peer nor Range uses this distribution.
-                if (
-                    comp is not None
-                    and ent_state is not None
-                    and fb is not None
-                    and fb.get("precomputed_eta_tilt") is not None
-                    and "evidence_log_kernel" in aux
-                ):
-                    snaps = list(global_history)[-comp.max_history_len :] if global_history else list(history_graphs)
-                    log_k = aux["evidence_log_kernel"]
-                    if len(snaps) > 0 and log_k.size(1) > 0:
-                        k_det = log_k.exp().detach()
-                        win_topo = comp.graph_index.get_window(
-                            snaps,
-                            ent_state.size(0),
-                            model.num_rels,
-                            log_k.size(1),
-                            comp.max_history_len,
-                            ent_state.device,
-                            ent_state.dtype,
-                            kernel=k_det,
-                            mass_eps=comp.kernel_mass_eps,
-                            max_basis_per_rel=comp.max_basis_per_rel,
-                            use_role=True,
-                            use_basis=False,
-                            use_local=False,
-                        )
-                        if win_topo is not None and win_topo.get("role_topo") is not None:
-                            rt = win_topo["role_topo"]
-                            _, rel_e, _, tau_e = win_topo["events"]
-                            ew = k_det[rel_e, tau_e].to(torch.float64)
-                            n_ur = int(rt["n_u"])
-                            rd_w = ew.new_zeros(n_ur).index_add(0, rt["rd_inv"], ew)
-                            u_rel_r = rt["u_rel"]
-                            u_dst_r = rt["u_dst"]
-                            rel_tot = ew.new_zeros(model.num_rels).index_add(0, u_rel_r, rd_w)
-                            keep_top = torch.zeros(n_ur, device=ent_state.device, dtype=torch.bool)
-                            keep_top = keep_top.index_fill(0, rt["top_idx"], True)
-
-                            pair_q = aux["_qual_pair_queries"]
-                            eta_t_p = fb["precomputed_eta_tilt"].to(torch.float64)
-                            ent_d = ent_state.to(torch.float64)
-                            inv_sd = 1.0 / math.sqrt(float(ent_d.size(-1)))
-                            p_rels = pair_q[:, 1]
-                            uniq_r = torch.unique(p_rels)
-                            tv_rows, tv_values = [], []
-                            for r_id_t in uniq_r:
-                                r_id = int(r_id_t.item())
-                                z_r = float(rel_tot[r_id].item())
-                                if z_r <= 0.0:
-                                    continue
-                                mask_u = u_rel_r == r_id
-                                p_full = rd_w[mask_u] / z_r
-                                keep_r = keep_top[mask_u]
-                                eps_r = float(p_full[~keep_r].sum().item())
-                                p_rows = torch.nonzero(p_rels == r_id, as_tuple=False).squeeze(-1)
-                                eta_sub = eta_t_p[p_rows]
-                                beta_sub = eta_sub.norm(dim=-1)
-                                dots = (eta_sub @ ent_d[u_dst_r[mask_u]].T) * inv_sd
-                                log_w = (p_full.clamp_min(1e-300).log())[None, :] + dots
-                                w_full = F.softmax(log_w, dim=-1)
-                                disc_post = w_full[:, ~keep_r].sum(dim=-1)
-                                max_ent_rad = float((ent_d[u_dst_r[mask_u]].norm(dim=-1) * inv_sd).max().item())
-                                exp_span = (2.0 * max_ent_rad * beta_sub).clamp(max=80.0).exp()
-                                bnd = (eps_r * exp_span) / ((1.0 - eps_r) + eps_r * exp_span).clamp_min(1e-300)
-                                tv_rows.append(p_rows)
-                                tv_values.append(torch.stack((disc_post, bnd), dim=1))
-
-                            tv_table = ent_d.new_full((num_pairs, 2), torch.nan)
-                            if tv_rows:
-                                tv_table = tv_table.index_copy(0, torch.cat(tv_rows), torch.cat(tv_values))
-                            q_emp, q_bnd = tv_table.detach().cpu().numpy()[q2p_cpu].T
-                            valid_tv = np.isfinite(q_emp) & np.isfinite(q_bnd)
-                            if np.any(valid_tv):
-                                tilted_tv_emp_list.append(q_emp[valid_tv])
-                                tilted_tv_bound_list.append(q_bnd[valid_tv])
 
                 times_own = global_history_times if global_history_times else history_times
                 win_start_own = int(min(times_own)) if times_own else t_val
@@ -1331,16 +797,9 @@ class AblationMechanismCollector:
                 mod.last_transport_trace = None
             model.train(was_training)
 
-        post_ranks = np.concatenate(post_ranks_list) if post_ranks_list else np.empty(0, dtype=np.float64)
-        base_ranks = np.concatenate(base_ranks_list) if base_ranks_list else np.empty(0, dtype=np.float64)
+        ranks = np.concatenate(ranks_list) if ranks_list else np.empty(0, dtype=np.float64)
         rel_ranks = np.concatenate(rel_ranks_list) if rel_ranks_list else np.empty(0, dtype=np.float64)
         query_keys = np.concatenate(query_keys_list, axis=0) if query_keys_list else np.empty((0, 4), dtype=np.int64)
-        has_facet = np.concatenate(has_facet_list) if has_facet_list else np.empty(0, dtype=bool)
-        cand_hit = np.concatenate(cand_hit_list) if cand_hit_list else np.empty(0, dtype=bool)
-        base_util = np.concatenate(base_util_list) if base_util_list else np.empty(0, dtype=np.float64)
-        tier_weights = np.concatenate(tier_weights_list, axis=0) if tier_weights_list else np.empty((0, 5), dtype=np.float64)
-        tail_has_res = np.concatenate(tail_has_res_list) if tail_has_res_list else np.empty(0, dtype=bool)
-
         regimes_ref = np.asarray(regimes_ref_list, dtype=object)
         regimes_own = np.asarray(regimes_own_list, dtype=object)
         subj_seen = np.asarray(subj_seen_list, dtype=bool)
@@ -1362,8 +821,7 @@ class AblationMechanismCollector:
             and (expected_queries is None or num_evaluated_queries == expected_queries)
         )
 
-        rr_post = 1.0 / post_ranks if post_ranks.size > 0 else np.empty(0, dtype=np.float64)
-        rr_base = 1.0 / base_ranks if base_ranks.size > 0 else np.empty(0, dtype=np.float64)
+        rr = 1.0 / ranks if ranks.size > 0 else np.empty(0, dtype=np.float64)
         rr_rel = 1.0 / rel_ranks if rel_ranks.size > 0 else np.empty(0, dtype=np.float64)
 
         def _subset_summary(mask: np.ndarray) -> dict[str, float]:
@@ -1372,44 +830,34 @@ class AblationMechanismCollector:
                 return {
                     "count": 0,
                     "share": 0.0,
-                    "post_mrr": float("nan"),
-                    "post_mrr_se": float("nan"),
-                    "base_mrr": float("nan"),
+                    "mrr": float("nan"),
+                    "mrr_se": float("nan"),
                     "hits@1": float("nan"),
                     "hits@3": float("nan"),
                     "hits@10": float("nan"),
-                    "cand_recall": float("nan"),
-                    "facet_coverage": float("nan"),
                 }
-            rk_sub = post_ranks[mask]
-            rr_sub = rr_post[mask]
+            rk_sub = ranks[mask]
+            rr_sub = rr[mask]
             se = float(np.std(rr_sub, ddof=1) / math.sqrt(float(cnt))) if cnt > 1 else 0.0
             return {
                 "count": cnt,
                 "share": float(cnt) / float(max(num_evaluated_queries, 1)),
-                "post_mrr": float(np.mean(rr_sub)),
-                "post_mrr_se": se,
-                "base_mrr": float(np.mean(rr_base[mask])),
+                "mrr": float(np.mean(rr_sub)),
+                "mrr_se": se,
                 "hits@1": float(np.mean(rk_sub <= 1.0)),
                 "hits@3": float(np.mean(rk_sub <= 3.0)),
                 "hits@10": float(np.mean(rk_sub <= 10.0)),
-                "cand_recall": float(np.mean(cand_hit[mask])),
-                "facet_coverage": float(np.mean(has_facet[mask])),
             }
 
         by_regime_ref: dict[str, dict[str, float]] = {}
         by_regime_own: dict[str, dict[str, float]] = {}
-        active_post_mrrs: list[float] = []
-        active_base_mrrs: list[float] = []
+        active_mrrs: list[float] = []
         for reg in self.REGIME_ORDER:
-            m_ref = regimes_ref == reg
-            m_own = regimes_own == reg
-            s_ref = _subset_summary(m_ref)
+            s_ref = _subset_summary(regimes_ref == reg)
             by_regime_ref[reg] = s_ref
-            by_regime_own[reg] = _subset_summary(m_own)
+            by_regime_own[reg] = _subset_summary(regimes_own == reg)
             if s_ref["count"] > 0:
-                active_post_mrrs.append(s_ref["post_mrr"])
-                active_base_mrrs.append(s_ref["base_mrr"])
+                active_mrrs.append(s_ref["mrr"])
 
         is_repeat_ref = np.isin(regimes_ref, ["repeat_in_window", "repeat_out_window"])
         unseen_mask = regimes_ref == "unseen_pair"
@@ -1428,40 +876,25 @@ class AblationMechanismCollector:
         eq_rms_post = math.sqrt(sum_sq_lat_post / valid_eq_instances) if valid_eq_instances > 0 else float("nan")
         rho_mean = (sum_rho_transport / float(pt_valid_instances)) if pt_valid_instances > 0 else float("nan")
         rho_min = min_rho_transport if pt_valid_instances > 0 else float("nan")
-
-        tilted_beta_arr = np.concatenate(tilted_beta_list) if tilted_beta_list else np.empty(0, dtype=np.float64)
-        tv_emp_arr = np.concatenate(tilted_tv_emp_list) if tilted_tv_emp_list else np.empty(0, dtype=np.float64)
-        tv_bnd_arr = np.concatenate(tilted_tv_bound_list) if tilted_tv_bound_list else np.empty(0, dtype=np.float64)
-        eta_diff_arr = np.concatenate(eta_perp_diff_list) if eta_perp_diff_list else np.empty(0, dtype=np.float64)
-        kap_spread_arr = (
-            np.concatenate(channel_kappa_spread_list) if channel_kappa_spread_list else np.empty(0, dtype=np.float64)
-        )
-        tail_tv_arr = (
-            np.concatenate(tail_tv_vs_uncompressed_list)
-            if tail_tv_vs_uncompressed_list
-            else np.empty(0, dtype=np.float64)
-        )
-
-        ind_mask = ~is_repeat_ref
-        non_copy_ind_mask = np.isin(regimes_ref, ["new_tail", "unseen_pair"])
-        nt_mask = regimes_ref == "new_tail"
+        hist_arr = np.concatenate(history_norm_list) if history_norm_list else np.empty(0, dtype=np.float64)
+        temp_arr = np.concatenate(temporal_norm_list) if temporal_norm_list else np.empty(0, dtype=np.float64)
 
         mechanistic_evidence = {
-            "post_mrr": groups_ref["all"]["post_mrr"],
-            "base_mrr": groups_ref["all"]["base_mrr"],
-            "inductive_mrr": groups_ref["inductive_all (non-repeat)"]["post_mrr"],
-            "cross_relation_mrr": by_regime_ref["cross_relation"]["post_mrr"],
-            "new_tail_mrr": by_regime_ref["new_tail"]["post_mrr"],
-            "unseen_pair_mrr": by_regime_ref["unseen_pair"]["post_mrr"],
-            "cold_subject_mrr": groups_ref["unseen_pair (cold_subject)"]["post_mrr"],
-            "untrained_subject_mrr": groups_ref["unseen_pair (untrained_subject)"]["post_mrr"],
-            "macro_post_mrr": float(np.mean(active_post_mrrs)) if active_post_mrrs else float("nan"),
-            "macro_base_mrr": float(np.mean(active_base_mrrs)) if active_base_mrrs else float("nan"),
-            "active_regimes_count": len(active_post_mrrs),
+            "mrr": groups_ref["all"]["mrr"],
+            "hits@1": groups_ref["all"]["hits@1"],
+            "hits@3": groups_ref["all"]["hits@3"],
+            "hits@10": groups_ref["all"]["hits@10"],
+            "repeat_in_window_mrr": by_regime_ref["repeat_in_window"]["mrr"],
+            "inductive_mrr": groups_ref["inductive_all (non-repeat)"]["mrr"],
+            "cross_relation_mrr": by_regime_ref["cross_relation"]["mrr"],
+            "new_tail_mrr": by_regime_ref["new_tail"]["mrr"],
+            "unseen_pair_mrr": by_regime_ref["unseen_pair"]["mrr"],
+            "cold_subject_mrr": groups_ref["unseen_pair (cold_subject)"]["mrr"],
+            "untrained_subject_mrr": groups_ref["unseen_pair (untrained_subject)"]["mrr"],
+            "macro_mrr": float(np.mean(active_mrrs)) if active_mrrs else float("nan"),
+            "active_regimes_count": len(active_mrrs),
             "rel_filter_mrr": float(np.mean(rr_rel)) if rr_rel.size > 0 else float("nan"),
-            "standalone_post_nll": post_nll_sum / float(max(num_evaluated_queries, 1)),
-            "standalone_base_nll": base_nll_sum / float(max(num_evaluated_queries, 1)),
-            "base_utilization_u0": float(np.mean(base_util)) if base_util.size > 0 else float("nan"),
+            "entity_nll": nll_sum / float(max(num_evaluated_queries, 1)),
             "max_candidate_norm_sd_err": max_candidate_norm_sd_err,
             "eq_rms_lat_pre_deg": eq_rms_pre,
             "eq_rms_lat_post_deg": eq_rms_post,
@@ -1476,31 +909,8 @@ class AblationMechanismCollector:
             "pt_valid_msg_instances": pt_valid_instances,
             "rel_state_drift_deg_mean": float(np.mean(rel_drift_deg_list)) if rel_drift_deg_list else 0.0,
             "kernel_uniform_tv_mean": float(np.mean(kernel_tv_list)) if kernel_tv_list else float("nan"),
-            "facet_active_coverage": float(np.mean(has_facet)) if has_facet.size > 0 else 0.0,
-            "all_cand_recall": groups_ref["all"]["cand_recall"],
-            "inductive_cand_recall": float(np.mean(cand_hit[ind_mask])) if np.any(ind_mask) else float("nan"),
-            "non_copy_inductive_cand_recall": (
-                float(np.mean(cand_hit[non_copy_ind_mask])) if np.any(non_copy_ind_mask) else float("nan")
-            ),
-            "new_tail_cand_recall": float(np.mean(cand_hit[nt_mask])) if np.any(nt_mask) else float("nan"),
-            "same_channel_prior_mass": float(np.mean(tier_weights[:, 1])) if tier_weights.size > 0 else 0.0,
-            "cross_channel_prior_mass": float(np.mean(tier_weights[:, 2])) if tier_weights.size > 0 else 0.0,
-            "peer_channel_prior_mass": float(np.mean(tier_weights[:, 3])) if tier_weights.size > 0 else 0.0,
-            "range_channel_prior_mass": float(np.mean(tier_weights[:, 4])) if tier_weights.size > 0 else 0.0,
-            "eta_perp_deflation_norm_mean": float(np.mean(eta_diff_arr)) if eta_diff_arr.size > 0 else 0.0,
-            "query_tilting_beta_mean": float(np.mean(tilted_beta_arr)) if tilted_beta_arr.size > 0 else float("nan"),
-            "tilted_tv_emp_median": float(np.median(tv_emp_arr)) if tv_emp_arr.size > 0 else float("nan"),
-            "tilted_tv_bound_median": float(np.median(tv_bnd_arr)) if tv_bnd_arr.size > 0 else float("nan"),
-            "tilted_tv_bound_max": float(np.max(tv_bnd_arr)) if tv_bnd_arr.size > 0 else float("nan"),
-            "tilted_tv_bound_verified": bool(np.all(tv_emp_arr <= tv_bnd_arr + 1e-9)) if tv_emp_arr.size > 0 else True,
-            "channel_kappa_spread": float(np.mean(kap_spread_arr)) if kap_spread_arr.size > 0 else 0.0,
-            "tail_residual_query_share": float(np.mean(tail_has_res)) if tail_has_res.size > 0 else 0.0,
-            "max_tail_shrinkage_identity_err": max_tail_identity_err,
-            "tail_approx_tv_vs_uncompressed_mean": float(np.mean(tail_tv_arr)) if tail_tv_arr.size > 0 else float("nan"),
-            "tail_approx_tv_vs_uncompressed_median": (
-                float(np.median(tail_tv_arr)) if tail_tv_arr.size > 0 else float("nan")
-            ),
-            "tail_approx_tv_sample_count": int(tail_tv_arr.size),
+            "history_norm_mean": float(np.mean(hist_arr)) if hist_arr.size > 0 else float("nan"),
+            "temporal_norm_mean": float(np.mean(temp_arr)) if temp_arr.size > 0 else float("nan"),
             "eval_decode_ms_per_batch": (1000.0 * total_forward_sec / float(max(num_processed_batches, 1))),
         }
 
@@ -1522,12 +932,10 @@ class AblationMechanismCollector:
             "by_regime_own_window": by_regime_own,
             "groups": groups_ref,
             "mechanistic_evidence": mechanistic_evidence,
-            "mechanistic_proofs": mechanistic_evidence,  # backward-compatible alias
             "_per_query": {
                 "query_keys": query_keys,
                 "timestamps": query_keys[:, 3] if query_keys.size > 0 else np.empty(0, dtype=np.int64),
-                "rr_post": rr_post,
-                "rr_base": rr_base,
+                "rr": rr,
                 "rr_rel": rr_rel,
                 "regimes_ref": regimes_ref,
                 "subj_seen": subj_seen,
@@ -1572,7 +980,7 @@ class AblationStudyRunner:
     def _get_splits_and_filters(self, ds_cfg: dict[str, Any]):
         key = (
             ds_cfg.get("dataset"),
-            int(ds_cfg.get("history_len", 2)),
+            int(ds_cfg.get("history_len", 4)),
             int(ds_cfg.get("max_global_len", 16)),
             int(ds_cfg.get("dilate_len", 1)),
             bool(ds_cfg.get("add_inverse", True)),
@@ -1598,56 +1006,50 @@ class AblationStudyRunner:
         specs: Optional[Sequence[AblationSpec]] = None,
         *,
         preset: str = "core",
-        seeds: Optional[Sequence[int]] = None,
-        resume: bool = True,
+        study_name: Optional[str] = None,
         train_variants: bool = True,
-        max_train_epochs: Optional[int] = None,
+        resume: bool = True,
         max_eval_batches: Optional[int] = None,
-        tail_tv_max_queries: int = 512,
         num_bootstrap: int = 2000,
+        cons_log: bool = False,
         show_progress: bool = False,
-        cons_log: bool = True,
-        out_dir: Optional[str] = None,
     ) -> dict[str, Any]:
         suite = list(specs) if specs is not None else build_ablation_suite(preset)
         if not suite:
             raise ValueError("Ablation suite must contain at least one AblationSpec.")
-        active_seeds = tuple(int(s) for s in seeds) if seeds is not None else self.seeds
+        ref_specs = [s for s in suite if s.is_reference]
+        if len(ref_specs) != 1:
+            raise ValueError("Ablation suite must contain exactly one reference AblationSpec.")
+        ref_spec = ref_specs[0]
 
-        ds_name = str(self.base_dataset_config.get("dataset", "TKG"))
-        exp_dir = Path(out_dir or os.path.join(self.save_root, ds_name))
+        ds_name = str(self.base_dataset_config.get("dataset", "dataset"))
+        exp_name = study_name or f"{ds_name}_{preset}"
+        exp_dir = Path(self.save_root) / exp_name
         exp_dir.mkdir(parents=True, exist_ok=True)
 
-        ref_train_ds, _, ref_test_ds, ref_ds_cfg, _, _ = self._get_splits_and_filters(self.base_dataset_config)
+        ref_train_ds, _, ref_test_ds, ref_d_cfg, _, _ = self._get_splits_and_filters(self.base_dataset_config)
         ref_regime_eval = HistoricalRegimeEvaluator(ref_test_ds)
-        ref_window_len = int(ref_ds_cfg.get("max_global_len", 16))
+        ref_window_len = int(ref_d_cfg.get("max_global_len", 16))
 
-        ref_spec = next((s for s in suite if s.is_reference), suite[0])
-        ordered_specs = [ref_spec] + [s for s in suite if s.variant_id != ref_spec.variant_id]
-
+        active_seeds = list(self.seeds)
         per_seed_runs: dict[str, list[dict[str, Any]]] = {s.variant_id: [] for s in suite}
-        per_seed_rr_post: dict[str, list[np.ndarray]] = {s.variant_id: [] for s in suite}
-        per_seed_rr_base: dict[str, list[np.ndarray]] = {s.variant_id: [] for s in suite}
-        canonical_pq_meta: Optional[dict[str, np.ndarray]] = None
+        per_seed_rr: dict[str, list[np.ndarray]] = {s.variant_id: [] for s in suite}
         param_audit_by_vid: dict[str, dict[str, int]] = {}
+        canonical_pq_meta: Optional[dict[str, Any]] = None
 
         for seed_idx, cur_seed in enumerate(active_seeds):
-            # Construct canonical reference model at `cur_seed` for exact shared parameter initialization
             set_deterministic_seed(cur_seed)
-            ref_m_cfg_0 = _deep_update(self.base_model_config, ref_spec.model_overrides)
             ref_init_model = self.model_cls.from_config(
-                model_config=ref_m_cfg_0,
-                dataset_config=ref_ds_cfg,
+                model_config=copy.deepcopy(self.base_model_config),
+                dataset_config=ref_d_cfg,
                 num_nodes=ref_train_ds.num_nodes,
                 num_rels=ref_train_ds.num_rels,
             )
 
-            for spec in ordered_specs:
+            for spec in suite:
                 m_cfg = _deep_update(self.base_model_config, spec.model_overrides)
                 t_cfg = _deep_update(self.base_train_config, spec.train_overrides)
                 d_cfg = _deep_update(self.base_dataset_config, spec.dataset_overrides)
-                if max_train_epochs is not None:
-                    t_cfg["max_epochs"] = int(max_train_epochs)
 
                 variant_dir = exp_dir / f"seed_{cur_seed}" / spec.variant_id
                 t_cfg["save_dir"] = str(variant_dir)
@@ -1711,7 +1113,6 @@ class AblationStudyRunner:
                         ent_answers=ent_ans,
                         rel_answers=rel_ans,
                         max_batches=max_eval_batches,
-                        tail_tv_max_queries=tail_tv_max_queries,
                         show_progress=show_progress,
                     )
                 finally:
@@ -1745,15 +1146,13 @@ class AblationStudyRunner:
                     "parameter_audit": p_info,
                     **eval_out,
                 }
-                # Persist per-variant test metrics immediately so intermediate progress can be inspected without re-eval
                 try:
                     with open(variant_dir / "eval_metrics.json", "w", encoding="utf-8") as f_ev:
                         json.dump(run_record, f_ev, indent=2)
                 except OSError:
                     pass
 
-                per_seed_rr_post[spec.variant_id].append(pq["rr_post"])
-                per_seed_rr_base[spec.variant_id].append(pq["rr_base"])
+                per_seed_rr[spec.variant_id].append(pq["rr"])
                 per_seed_runs[spec.variant_id].append(run_record)
 
         assert canonical_pq_meta is not None
@@ -1778,11 +1177,9 @@ class AblationStudyRunner:
             "unseen_pair (untrained_subject)": unseen_m & (~ref_subj_trained),
         }
 
-        # Seed-averaged per-query reciprocal ranks: `\bar{RR}_i = (1/S) sum_{s=1}^S RR_{i,s}`
-        ref_rr_post_mean = np.mean(np.stack(per_seed_rr_post[ref_spec.variant_id], axis=0), axis=0)
-        ref_rr_base_mean = np.mean(np.stack(per_seed_rr_base[ref_spec.variant_id], axis=0), axis=0)
-        ref_seed_post_mrrs = np.asarray(
-            [float(np.mean(rr)) if rr.size > 0 else float("nan") for rr in per_seed_rr_post[ref_spec.variant_id]],
+        ref_rr_mean = np.mean(np.stack(per_seed_rr[ref_spec.variant_id], axis=0), axis=0)
+        ref_seed_mrrs = np.asarray(
+            [float(np.mean(rr)) if rr.size > 0 else float("nan") for rr in per_seed_rr[ref_spec.variant_id]],
             dtype=np.float64,
         )
 
@@ -1808,7 +1205,6 @@ class AblationStudyRunner:
                     "eq_excluded_zero_msg_instances",
                     "pt_valid_msg_instances",
                     "pt_near_antipodal_instances",
-                    "tail_approx_tv_sample_count",
                     "active_trainable_params",
                     "total_trainable_params",
                 }:
@@ -1837,39 +1233,30 @@ class AblationStudyRunner:
             reg_own_mean, _ = _agg_nested_dicts([r["by_regime_own_window"] for r in runs])
             grp_mean, grp_sd = _agg_nested_dicts([r["groups"] for r in runs])
 
-            var_rr_post_mean = np.mean(np.stack(per_seed_rr_post[vid], axis=0), axis=0)
-            var_rr_base_mean = np.mean(np.stack(per_seed_rr_base[vid], axis=0), axis=0)
-
-            var_seed_post_mrrs = np.asarray(
-                [float(np.mean(rr)) if rr.size > 0 else float("nan") for rr in per_seed_rr_post[vid]],
+            var_rr_mean = np.mean(np.stack(per_seed_rr[vid], axis=0), axis=0)
+            var_seed_mrrs = np.asarray(
+                [float(np.mean(rr)) if rr.size > 0 else float("nan") for rr in per_seed_rr[vid]],
                 dtype=np.float64,
             )
-            seed_paired_deltas = var_seed_post_mrrs - ref_seed_post_mrrs
+            seed_paired_deltas = var_seed_mrrs - ref_seed_mrrs
             n_s = int(len(active_seeds))
 
             paired_stats: dict[str, Any] = {}
             for pop_name, mask in paired_masks.items():
                 c_ids = timestamps[mask] if np.any(mask) else None
                 paired_stats[pop_name] = paired_bootstrap_test(
-                    var_rr_post_mean[mask],
-                    ref_rr_post_mean[mask],
+                    var_rr_mean[mask],
+                    ref_rr_mean[mask],
                     cluster_ids=c_ids,
                     num_bootstrap=num_bootstrap,
                     seed=active_seeds[0],
                 )
-            paired_stats["standalone_base_all"] = paired_bootstrap_test(
-                var_rr_base_mean,
-                ref_rr_base_mean,
-                cluster_ids=timestamps,
-                num_bootstrap=num_bootstrap,
-                seed=active_seeds[0],
-            )
             paired_stats["across_seeds"] = {
                 "num_seeds": n_s,
                 "seeds": list(active_seeds),
-                "per_seed_post_mrr": var_seed_post_mrrs.tolist(),
+                "per_seed_mrr": var_seed_mrrs.tolist(),
                 "per_seed_paired_delta_micro": seed_paired_deltas.tolist(),
-                "post_mrr_seed_sd": float(np.std(var_seed_post_mrrs, ddof=1)) if n_s > 1 else 0.0,
+                "mrr_seed_sd": float(np.std(var_seed_mrrs, ddof=1)) if n_s > 1 else 0.0,
                 "delta_micro_seed_sd": float(np.std(seed_paired_deltas, ddof=1)) if n_s > 1 else 0.0,
                 "delta_micro_seed_se": (
                     float(np.std(seed_paired_deltas, ddof=1) / math.sqrt(float(n_s))) if n_s > 1 else float("nan")
@@ -1896,12 +1283,10 @@ class AblationStudyRunner:
                 "groups_seed_sd": grp_sd,
                 "mechanistic_evidence": me_mean,
                 "mechanistic_evidence_seed_sd": me_sd,
-                "mechanistic_proofs": me_mean,
                 "paired_vs_reference": paired_stats,
                 "per_seed_runs": runs,
             }
 
-        # Apply Holm-Bonferroni multiple-hypothesis correction across all non-reference variants
         adj_p_micro = holm_bonferroni_correction(raw_p_micro)
         adj_p_ind = holm_bonferroni_correction(raw_p_inductive)
         for spec in suite:
@@ -1991,23 +1376,20 @@ def format_ablation_markdown(suite_report: dict[str, Any]) -> str:
             f"Shared Common Init: `{suite_report.get('shared_common_init', True)}`"
         ),
         (
-            f"- **Canonical Regime Counts ($K_{{\\mathrm{{ref}}}}=16$)**: "
+            f"- **Canonical Regime Counts**: "
             f"`repeat_in_window`={reg_counts['repeat_in_window']:,}, "
             f"`repeat_out_window`={reg_counts['repeat_out_window']:,}, "
             f"`cross_relation`={reg_counts['cross_relation']:,}, "
             f"`new_tail`={reg_counts['new_tail']:,}, "
-            f"`unseen_pair`={reg_counts['unseen_pair']:,} "
-            f"(`seen_subj`={int(ref_res['groups']['unseen_pair (seen_subject)']['count']):,}, "
-            f"`cold_<t`={int(ref_res['groups']['unseen_pair (cold_subject)']['count']):,}, "
-            f"`untrained_subj`={int(ref_res['groups']['unseen_pair (untrained_subject)']['count']):,})"
+            f"`unseen_pair`={reg_counts['unseen_pair']:,}"
         ),
         "",
         "## 1. Multi-Seed & Timestamp Block-Clustered Paired Ranking Comparison",
         (
             "| Variant | Active / Total Params | Micro MRR (±Seed SD) | Block Paired Delta (p_Holm) | "
-            "Macro MRR | Base P0 | Rep-In | Cross-Rel [95% CI] | New-Tail | Unseen (Cold <t / Untrained) |"
+            "Macro MRR | H@1 | H@10 | Rep-In | Cross-Rel | New-Tail | Unseen |"
         ),
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
 
     for vid in suite_report["variant_order"]:
@@ -2015,16 +1397,14 @@ def format_ablation_markdown(suite_report: dict[str, Any]) -> str:
         sp = res["spec"]
         me = res["mechanistic_evidence"]
         by_r = res["by_regime_reference_window"]
-        grps = res["groups"]
         p_all = res["paired_vs_reference"]["all"]
-        p_cr = res["paired_vs_reference"]["cross_relation"]
         seed_info = res["paired_vs_reference"]["across_seeds"]
         is_ref = bool(sp["is_reference"])
 
         mrr_str = (
-            f"{_fmt_num(me['post_mrr'])} (±{_fmt_num(seed_info['post_mrr_seed_sd'], '.4f')})"
+            f"{_fmt_num(me['mrr'])} (±{_fmt_num(seed_info['mrr_seed_sd'], '.4f')})"
             if len(seeds) > 1
-            else _fmt_num(me["post_mrr"])
+            else _fmt_num(me["mrr"])
         )
         p_holm = p_all.get("p_value_holm", p_all["p_value"])
         delta_str = (
@@ -2032,23 +1412,12 @@ def format_ablation_markdown(suite_report: dict[str, Any]) -> str:
             if is_ref
             else f"{_fmt_num(p_all['delta'], '+.4f')}{_sig_marker(p_holm, False)} (p_H={_fmt_num(p_holm, '.3f')})"
         )
-        cr_mrr = _fmt_num(by_r["cross_relation"]["post_mrr"])
-        if not is_ref and p_cr["count"] > 0:
-            cr_str = f"{cr_mrr} [{_fmt_num(p_cr['ci95_low'], '+.3f')},{_fmt_num(p_cr['ci95_high'], '+.3f')}]"
-        else:
-            cr_str = cr_mrr
-
-        unseen_str = (
-            f"{_fmt_num(by_r['unseen_pair']['post_mrr'])} "
-            f"({_fmt_num(grps['unseen_pair (cold_subject)']['post_mrr'])} / "
-            f"{_fmt_num(grps['unseen_pair (untrained_subject)']['post_mrr'])})"
-        )
         p_cnt_str = f"{res['active_num_params']:,} / {res['num_params']:,}"
         lines.append(
             f"| `{vid}` {sp['display_name']} | {p_cnt_str} | {mrr_str} | {delta_str} | "
-            f"{_fmt_num(me['macro_post_mrr'])} | {_fmt_num(me['base_mrr'])} | "
-            f"{_fmt_num(by_r['repeat_in_window']['post_mrr'])} | {cr_str} | "
-            f"{_fmt_num(by_r['new_tail']['post_mrr'])} | {unseen_str} |"
+            f"{_fmt_num(me['macro_mrr'])} | {_fmt_num(me['hits@1'])} | {_fmt_num(me['hits@10'])} | "
+            f"{_fmt_num(by_r['repeat_in_window']['mrr'])} | {_fmt_num(by_r['cross_relation']['mrr'])} | "
+            f"{_fmt_num(by_r['new_tail']['mrr'])} | {_fmt_num(by_r['unseen_pair']['mrr'])} |"
         )
 
     if small_n_notes:
@@ -2062,37 +1431,27 @@ def format_ablation_markdown(suite_report: dict[str, Any]) -> str:
         [
             "",
             "## 2. Manipulation Checks & Mechanistic Evidence Ledger",
-            (
-                "| Variant | Check Metric (Val) | Evidence Metric (Val) | Norm Err | Eq Lat° | "
-                "rho_trans | TV vs uniform | NonCopy Rec | Tilt beta / med TV Bnd | Tail D_TV (ms/b) |"
-            ),
-            "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|".replace("|---|---|---|---:", "|---|---|---|---"),
+            "| Variant | Check Metric (Val) | Norm Err | Eq Lat° | rho_trans | Drift° | TV vs uniform | Hist Norm | Temp Norm | ms/b |",
+            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
     )
-    # Fix exact 10-column markdown separator
-    lines[-1] = "|---|---|---|---:|---:|---:|---:|---:|---:|---:|"
 
     for vid in suite_report["variant_order"]:
         res = suite_report["variants"][vid]
         sp = res["spec"]
         me = res["mechanistic_evidence"]
         m_chk = sp["manipulation_check_metric"]
-        e_key = sp["primary_evidence_metric"]
         chk_str = f"`{m_chk}`={_fmt_num(me.get(m_chk, float('nan')), '.3g')}"
-        ev_str = f"`{e_key}`={_fmt_num(me.get(e_key, float('nan')), '.4g')}"
-        tilt_str = f"{_fmt_num(me['query_tilting_beta_mean'], '.3f')} / {_fmt_num(me['tilted_tv_bound_median'], '.4f')}"
-        tail_str = (
-            f"{_fmt_num(me['tail_approx_tv_vs_uncompressed_mean'], '.4f')} "
-            f"({_fmt_num(me['eval_decode_ms_per_batch'], '.1f')})"
-        )
         lines.append(
-            f"| `{vid}` | {chk_str} | {ev_str} | "
+            f"| `{vid}` | {chk_str} | "
             f"{_fmt_num(me['max_candidate_norm_sd_err'], '.2e')} | "
             f"{_fmt_num(me['eq_rms_lat_post_deg'], '.2e')} | "
             f"{_fmt_num(me['pt_rho_transport_mean'], '.4f')} | "
+            f"{_fmt_num(me['rel_state_drift_deg_mean'], '.2f')} | "
             f"{_fmt_num(me['kernel_uniform_tv_mean'], '.3f')} | "
-            f"{_fmt_num(me['non_copy_inductive_cand_recall'] * 100.0, '.1f')}% | "
-            f"{tilt_str} | {tail_str} |"
+            f"{_fmt_num(me['history_norm_mean'], '.3f')} | "
+            f"{_fmt_num(me['temporal_norm_mean'], '.3f')} | "
+            f"{_fmt_num(me['eval_decode_ms_per_batch'], '.1f')} |"
         )
 
     return "\n".join(lines) + "\n"
@@ -2111,44 +1470,7 @@ def format_ablation_latex(suite_report: dict[str, Any]) -> str:
     )
 
     def _tex_escape(s: str) -> str:
-        out = (
-            s.replace("\\", "\\textbackslash{}")
-            .replace("%", "\\%")
-            .replace("&", "\\&")
-            .replace("R^d", "@@RD@@")
-            .replace("R_base", "@@RB@@")
-            .replace("R_hat(t)", "@@RHT@@")
-            .replace("K_r(tau|t)", "@@KRT@@")
-            .replace("pi_{r,0}", "@@PIR0@@")
-            .replace("P_0", "@@P0@@")
-            .replace("pi_0", "@@PI0@@")
-            .replace("kappa_q", "@@KQ@@")
-            .replace("F_tail", "@@FTAIL@@")
-            .replace("eta_perp", "@@ETAP@@")
-            .replace("eta_tilt = 0", "@@ETAT0@@")
-            .replace("sg(w_live)", "@@SGW@@")
-            .replace("eta_single = sum_j alpha_j eta_{q,j}", "@@ETAS@@")
-            .replace("lambda_r = 0", "@@LAM0@@")
-            .replace("gamma = 0", "@@GAM0@@")
-        )
-        out = out.replace("_", "\\_")
-        return (
-            out.replace("@@RD@@", "$\\mathbb{R}^d$")
-            .replace("@@RB@@", "$\\hat{R}_{\\mathrm{base}}$")
-            .replace("@@RHT@@", "$\\hat{R}(t)$")
-            .replace("@@KRT@@", "$K_r(\\tau\\mid t)$")
-            .replace("@@PIR0@@", "$\\bar{\\pi}_{r,0}$")
-            .replace("@@P0@@", "$P_0$")
-            .replace("@@PI0@@", "$\\pi_0$")
-            .replace("@@KQ@@", "$\\kappa_q$")
-            .replace("@@FTAIL@@", "$\\mathcal{F}_{\\mathrm{tail}}$")
-            .replace("@@ETAP@@", "$\\eta_\\perp$")
-            .replace("@@ETAT0@@", "$\\tilde{\\eta}_{\\mathrm{tilt}}=0$")
-            .replace("@@SGW@@", "$\\mathrm{sg}(w_{\\mathrm{live}})$")
-            .replace("@@ETAS@@", "$\\eta_{\\mathrm{single}} = \\sum_j \\alpha_j \\eta_{q,j}$")
-            .replace("@@LAM0@@", "$\\lambda_r = 0$")
-            .replace("@@GAM0@@", "$\\gamma = 0$")
-        )
+        return s.replace("\\", "\\textbackslash{}").replace("%", "\\%").replace("&", "\\&").replace("_", "\\_")
 
     lines = [
         "\\begin{table*}[t]",
@@ -2161,7 +1483,7 @@ def format_ablation_latex(suite_report: dict[str, Any]) -> str:
         "\\scriptsize",
         "\\begin{tabular}{llcccccccc}",
         "\\toprule",
-        "Group & Variant & Act.\\ Params & Micro MRR & $\\Delta$\\,MRR & Macro & Base $P_0$ & Rep-In & New-Tail & Unseen \\\\",
+        "Group & Variant & Act.\\ Params & Micro MRR & $\\Delta$\\,MRR & Macro & H@1 & Rep-In & New-Tail & Unseen \\\\",
         "\\midrule",
     ]
 
@@ -2186,12 +1508,12 @@ def format_ablation_latex(suite_report: dict[str, Any]) -> str:
         lines.append(
             f"{_tex_escape(grp)} & {_tex_escape(sp['display_name'])} & "
             f"{res['active_num_params']:,} & "
-            f"{_fmt_num(me['post_mrr'], '.4f', '--')} & {delta_tex} & "
-            f"{_fmt_num(me['macro_post_mrr'], '.4f', '--')} & "
-            f"{_fmt_num(me['base_mrr'], '.4f', '--')} & "
-            f"{_fmt_num(by_r['repeat_in_window']['post_mrr'], '.4f', '--')} & "
-            f"{_fmt_num(by_r['new_tail']['post_mrr'], '.4f', '--')} & "
-            f"{_fmt_num(by_r['unseen_pair']['post_mrr'], '.4f', '--')} \\\\"
+            f"{_fmt_num(me['mrr'], '.4f', '--')} & {delta_tex} & "
+            f"{_fmt_num(me['macro_mrr'], '.4f', '--')} & "
+            f"{_fmt_num(me['hits@1'], '.4f', '--')} & "
+            f"{_fmt_num(by_r['repeat_in_window']['mrr'], '.4f', '--')} & "
+            f"{_fmt_num(by_r['new_tail']['mrr'], '.4f', '--')} & "
+            f"{_fmt_num(by_r['unseen_pair']['mrr'], '.4f', '--')} \\\\"
         )
 
     lines.extend(["\\bottomrule", "\\end{tabular}", "\\end{table*}"])
@@ -2199,8 +1521,6 @@ def format_ablation_latex(suite_report: dict[str, Any]) -> str:
 
 
 def export_ablation_csv(suite_report: dict[str, Any], csv_path: str) -> None:
-    import csv
-
     fieldnames = [
         "variant_id",
         "display_name",
@@ -2211,14 +1531,17 @@ def export_ablation_csv(suite_report: dict[str, Any], csv_path: str) -> None:
         "inactive_num_params",
         "full_test_verified",
         "evaluated_queries",
-        "post_mrr",
-        "post_mrr_seed_sd",
-        "delta_post_mrr",
+        "mrr",
+        "mrr_seed_sd",
+        "delta_mrr",
         "delta_se_cluster",
         "p_value_cluster",
         "p_value_holm",
-        "macro_post_mrr",
-        "base_mrr",
+        "macro_mrr",
+        "hits@1",
+        "hits@3",
+        "hits@10",
+        "entity_nll",
         "rel_filter_mrr",
         "repeat_in_window_mrr",
         "repeat_out_window_mrr",
@@ -2228,22 +1551,15 @@ def export_ablation_csv(suite_report: dict[str, Any], csv_path: str) -> None:
         "unseen_seen_subject_mrr",
         "unseen_cold_subject_mrr",
         "unseen_untrained_subject_mrr",
-        "manipulation_check_metric",
-        "manipulation_check_value",
-        "primary_evidence_metric",
-        "primary_evidence_value",
         "max_candidate_norm_sd_err",
         "eq_rms_lat_post_deg",
         "pt_rho_transport_mean",
         "pt_max_dst_abs_cos",
         "rel_state_drift_deg_mean",
         "kernel_uniform_tv_mean",
-        "non_copy_inductive_cand_recall",
-        "query_tilting_beta_mean",
-        "tilted_tv_bound_median",
-        "tail_approx_tv_vs_uncompressed_mean",
+        "history_norm_mean",
+        "temporal_norm_mean",
         "eval_decode_ms_per_batch",
-        "base_utilization_u0",
     ]
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -2256,8 +1572,6 @@ def export_ablation_csv(suite_report: dict[str, Any], csv_path: str) -> None:
             grps = res["groups"]
             p_all = res["paired_vs_reference"]["all"]
             seed_info = res["paired_vs_reference"]["across_seeds"]
-            m_chk = sp["manipulation_check_metric"]
-            e_key = sp["primary_evidence_metric"]
             writer.writerow(
                 {
                     "variant_id": vid,
@@ -2269,39 +1583,35 @@ def export_ablation_csv(suite_report: dict[str, Any], csv_path: str) -> None:
                     "inactive_num_params": res["inactive_num_params"],
                     "full_test_verified": res["coverage"]["full_test_verified"],
                     "evaluated_queries": res["coverage"]["evaluated_queries"],
-                    "post_mrr": me["post_mrr"],
-                    "post_mrr_seed_sd": seed_info["post_mrr_seed_sd"],
-                    "delta_post_mrr": p_all["delta"],
+                    "mrr": me["mrr"],
+                    "mrr_seed_sd": seed_info["mrr_seed_sd"],
+                    "delta_mrr": p_all["delta"],
                     "delta_se_cluster": p_all["se_cluster"],
                     "p_value_cluster": p_all["p_value"],
                     "p_value_holm": p_all.get("p_value_holm", float("nan")),
-                    "macro_post_mrr": me["macro_post_mrr"],
-                    "base_mrr": me["base_mrr"],
+                    "macro_mrr": me["macro_mrr"],
+                    "hits@1": me["hits@1"],
+                    "hits@3": me["hits@3"],
+                    "hits@10": me["hits@10"],
+                    "entity_nll": me["entity_nll"],
                     "rel_filter_mrr": me["rel_filter_mrr"],
-                    "repeat_in_window_mrr": by_r["repeat_in_window"]["post_mrr"],
-                    "repeat_out_window_mrr": by_r["repeat_out_window"]["post_mrr"],
-                    "cross_relation_mrr": by_r["cross_relation"]["post_mrr"],
-                    "new_tail_mrr": by_r["new_tail"]["post_mrr"],
-                    "unseen_pair_mrr": by_r["unseen_pair"]["post_mrr"],
-                    "unseen_seen_subject_mrr": grps["unseen_pair (seen_subject)"]["post_mrr"],
-                    "unseen_cold_subject_mrr": grps["unseen_pair (cold_subject)"]["post_mrr"],
-                    "unseen_untrained_subject_mrr": grps["unseen_pair (untrained_subject)"]["post_mrr"],
-                    "manipulation_check_metric": m_chk,
-                    "manipulation_check_value": me.get(m_chk, float("nan")),
-                    "primary_evidence_metric": e_key,
-                    "primary_evidence_value": me.get(e_key, float("nan")),
+                    "repeat_in_window_mrr": by_r["repeat_in_window"]["mrr"],
+                    "repeat_out_window_mrr": by_r["repeat_out_window"]["mrr"],
+                    "cross_relation_mrr": by_r["cross_relation"]["mrr"],
+                    "new_tail_mrr": by_r["new_tail"]["mrr"],
+                    "unseen_pair_mrr": by_r["unseen_pair"]["mrr"],
+                    "unseen_seen_subject_mrr": grps["unseen_pair (seen_subject)"]["mrr"],
+                    "unseen_cold_subject_mrr": grps["unseen_pair (cold_subject)"]["mrr"],
+                    "unseen_untrained_subject_mrr": grps["unseen_pair (untrained_subject)"]["mrr"],
                     "max_candidate_norm_sd_err": me["max_candidate_norm_sd_err"],
                     "eq_rms_lat_post_deg": me["eq_rms_lat_post_deg"],
                     "pt_rho_transport_mean": me["pt_rho_transport_mean"],
                     "pt_max_dst_abs_cos": me["pt_max_dst_abs_cos"],
                     "rel_state_drift_deg_mean": me["rel_state_drift_deg_mean"],
                     "kernel_uniform_tv_mean": me["kernel_uniform_tv_mean"],
-                    "non_copy_inductive_cand_recall": me["non_copy_inductive_cand_recall"],
-                    "query_tilting_beta_mean": me["query_tilting_beta_mean"],
-                    "tilted_tv_bound_median": me["tilted_tv_bound_median"],
-                    "tail_approx_tv_vs_uncompressed_mean": me["tail_approx_tv_vs_uncompressed_mean"],
+                    "history_norm_mean": me["history_norm_mean"],
+                    "temporal_norm_mean": me["temporal_norm_mean"],
                     "eval_decode_ms_per_batch": me["eval_decode_ms_per_batch"],
-                    "base_utilization_u0": me["base_utilization_u0"],
                 }
             )
 
@@ -2313,7 +1623,7 @@ def plot_ablation_summary(
     theme: str = "light",
     dpi: int = 300,
 ) -> plt.Figure:
-    """Render clean 2D publication-grade paired ablation figure (`light` & `dark` themes)."""
+    """Render 2D publication-grade paired ablation figure (`light` & `dark` themes)."""
     is_dark = theme.strip().lower() == "dark"
     bg = "#121418" if is_dark else "#FFFFFF"
     fg = "#EAECEF" if is_dark else "#1A1D21"
@@ -2324,8 +1634,8 @@ def plot_ablation_summary(
         "Reference": "#2E7D32" if not is_dark else "#66BB6A",
         "C1: Spherical Geometry": "#1565C0" if not is_dark else "#64B5F6",
         "C2: Relation Dynamics": "#6A1B9A" if not is_dark else "#BA68C8",
-        "C3: Retrieval & Tilting": "#D84315" if not is_dark else "#FF8A65",
-        "C4: Conjugate vMF & Loss": "#00838F" if not is_dark else "#4DD0E1",
+        "C3: Historical Context": "#D84315" if not is_dark else "#FF8A65",
+        "C4: Auxiliary Supervision": "#00838F" if not is_dark else "#4DD0E1",
         "E: Horizon Sensitivity": "#546E7A" if not is_dark else "#B0BEC5",
     }
 
@@ -2339,7 +1649,7 @@ def plot_ablation_summary(
     scope_tag = (
         f"Full Test Split (N={cov['evaluated_queries']:,}, S={len(seeds)})"
         if cov["full_test_verified"]
-        else f"Partial Test Eval (N={cov['evaluated_queries']:,}, cov={_fmt_num(cov['eval_coverage']*100, '.1f')}%, S={len(seeds)})"
+        else f"Partial Test Eval (N={cov['evaluated_queries']:,}, cov={_fmt_num(cov['eval_coverage'] * 100, '.1f')}%, S={len(seeds)})"
     )
 
     rc_overrides = {
@@ -2357,12 +1667,12 @@ def plot_ablation_summary(
         "axes.labelsize": 8.5,
     }
 
-    fig_h = max(4.6, 0.31 * n_rows + 1.4)
+    fig_h = max(4.6, 0.34 * n_rows + 1.4)
     with mpl.rc_context(rc_overrides):
         fig, (ax_delta, ax_abs) = plt.subplots(
             1,
             2,
-            figsize=(12.4, fig_h),
+            figsize=(12.0, fig_h),
             sharey=True,
             constrained_layout=True,
             gridspec_kw={"width_ratios": [1.20, 1.0]},
@@ -2379,24 +1689,9 @@ def plot_ablation_summary(
             grp = sp["contribution_group"]
             bar_colors.append(group_colors.get(grp, muted))
 
-            lbl = (
-                sp["display_name"]
-                .replace("Ambient R^d", r"Ambient $\mathbb{R}^d$")
-                .replace("R_base", r"$\hat{R}_{\mathrm{base}}$")
-                .replace("R_hat(t)", r"$\hat{R}(t)$")
-                .replace("K_r(tau|t)", r"$K_r(\tau\mid t)$")
-                .replace("pi_{r,0}", r"$\bar{\pi}_{r,0}$")
-                .replace("Base P_0", r"Base $P_0$")
-                .replace("eta_tilt = 0", r"$\tilde{\eta}_{\mathrm{tilt}}=0$")
-                .replace("sg(w_live)", r"$\mathrm{sg}(w_{\mathrm{live}})$")
-                .replace("eta_single = sum_j alpha_j eta_{q,j}", r"($\eta_{\mathrm{single}}$)")
-                .replace("(1 - eps)", r"$(1 - \epsilon)$")
-                .replace("kappa_q", r"$\kappa_q$")
-                .replace("gamma = 0", r"$\gamma = 0$")
-                .replace("lambda_r = 0", r"$\lambda_r = 0$")
-            )
-            if len(lbl) > 62 and "$" not in lbl:
-                lbl = lbl[:59] + "..."
+            lbl = sp["display_name"]
+            if len(lbl) > 60:
+                lbl = lbl[:57] + "..."
             short_labels.append(f"[{vid.split('_')[0]}] {lbl}")
 
             p_micro = res["paired_vs_reference"]["all"]
@@ -2411,11 +1706,11 @@ def plot_ablation_summary(
                 max(0.0, delta - ci_l) if np.isfinite(ci_l) else 0.0,
                 max(0.0, ci_h - delta) if np.isfinite(ci_h) else 0.0,
                 d_i if np.isfinite(d_i) else np.nan,
-                float(me["post_mrr"]) if np.isfinite(me["post_mrr"]) else 0.0,
-                float(me["base_mrr"]) if np.isfinite(me["base_mrr"]) else 0.0,
+                float(me["mrr"]) if np.isfinite(me["mrr"]) else 0.0,
+                float(me["macro_mrr"]) if np.isfinite(me["macro_mrr"]) else 0.0,
             ))
 
-        delta_all, err_low_all, err_high_all, delta_ind, post_mrrs, base_mrrs = np.asarray(plot_rows).reshape(-1, 6).T
+        delta_all, err_low_all, err_high_all, delta_ind, micro_mrrs, macro_mrrs = np.asarray(plot_rows).reshape(-1, 6).T
         ax_delta.axvline(0.0, color=fg, linewidth=0.9, linestyle="--", alpha=0.75, zorder=2)
         ax_delta.barh(
             y_pos - 0.14,
@@ -2457,54 +1752,21 @@ def plot_ablation_summary(
         ax_delta.grid(axis="x", color=grid_c, linewidth=0.6, zorder=1)
         ax_delta.set_xlabel(r"Same-population block-paired $\Delta\,\mathrm{MRR}$ vs. Full RELATE")
         ax_delta.set_title("(a) Paired ablation effect", loc="left", fontweight="bold", pad=12)
-        ax_delta.text(
-            1.0,
-            1.005,
-            scope_tag,
-            transform=ax_delta.transAxes,
-            ha="right",
-            va="bottom",
-            fontsize=7.4,
-            color=muted,
-            style="italic",
-        )
+        ax_delta.text(1.0, 1.005, scope_tag, transform=ax_delta.transAxes, ha="right", va="bottom",
+                      fontsize=7.4, color=muted, style="italic")
         ax_delta.legend(loc="lower left", frameon=True, facecolor=bg, edgecolor=grid_c, fontsize=7.4)
 
-        ref_post = post_mrrs[0]
-        ax_abs.axvline(ref_post, color=group_colors["Reference"], linewidth=0.9, linestyle=":", alpha=0.85, zorder=2)
-        ax_abs.barh(
-            y_pos - 0.15,
-            base_mrrs,
-            height=0.28,
-            color="#90A4AE" if not is_dark else "#546E7A",
-            alpha=0.85,
-            label=r"Standalone Base $P_0$",
-            zorder=3,
-        )
-        ax_abs.barh(
-            y_pos + 0.15,
-            post_mrrs,
-            height=0.28,
-            color=bar_colors,
-            alpha=0.90,
-            label=r"Decoded Posterior $P_{\mathrm{post}}$",
-            zorder=3,
-        )
+        ax_abs.axvline(micro_mrrs[0], color=group_colors["Reference"], linewidth=0.9, linestyle=":", alpha=0.85, zorder=2)
+        ax_abs.barh(y_pos - 0.15, macro_mrrs, height=0.28, color="#90A4AE" if not is_dark else "#546E7A",
+                    alpha=0.85, label="Macro MRR", zorder=3)
+        ax_abs.barh(y_pos + 0.15, micro_mrrs, height=0.28, color=bar_colors, alpha=0.90,
+                    label="Micro MRR", zorder=3)
         ax_abs.grid(axis="x", color=grid_c, linewidth=0.6, zorder=1)
-        ax_abs.set_xlim(0.0, min(1.05, max(float(np.max(post_mrrs)) * 1.12, 0.2)))
+        ax_abs.set_xlim(0.0, min(1.05, max(float(np.max(micro_mrrs)) * 1.12, 0.2)))
         ax_abs.set_xlabel("Filtered Entity MRR")
-        ax_abs.set_title(r"(b) Base $P_0$ vs. Posterior $P_{\mathrm{post}}$", loc="left", fontweight="bold", pad=12)
-        ax_abs.text(
-            1.0,
-            1.005,
-            suite_report["dataset"],
-            transform=ax_abs.transAxes,
-            ha="right",
-            va="bottom",
-            fontsize=7.4,
-            color=muted,
-            style="italic",
-        )
+        ax_abs.set_title("(b) Micro vs. Macro Filtered MRR", loc="left", fontweight="bold", pad=12)
+        ax_abs.text(1.0, 1.005, suite_report["dataset"], transform=ax_abs.transAxes, ha="right", va="bottom",
+                    fontsize=7.4, color=muted, style="italic")
         ax_abs.legend(loc="lower right", frameon=True, facecolor=bg, edgecolor=grid_c, fontsize=7.4)
 
         for ax in (ax_delta, ax_abs):

@@ -1,4 +1,9 @@
+import io
+import tempfile
 import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
 
 import matplotlib
 matplotlib.use("Agg")
@@ -6,7 +11,15 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 
-from analysis.spherical_figure import facet_coordinates, paired_coordinates, plot_alignment, plot_spherical_maps
+from analysis.spherical_figure import (
+    collect_spherical_data,
+    paired_coordinates,
+    plot_geometry,
+    plot_spherical_maps,
+)
+from datasets.dataset import TKGDataset
+from profiling.notebook import notebook_model
+from training.trainer import Trainer
 
 
 class TestSphericalMaps(unittest.TestCase):
@@ -18,7 +31,7 @@ class TestSphericalMaps(unittest.TestCase):
         stats = _measure(trace)
         self.assertEqual((stats['messages'], stats['pairs'], stats['excluded']), (5, 4, 1))
         self.assertEqual(stats['multi'], 2)
-        np.testing.assert_allclose(stats['span'], [np.degrees(1/np.sqrt(2))])
+        np.testing.assert_allclose(stats['span'], [np.degrees(1 / np.sqrt(2))])
         empty = dict(radius=np.empty(0), span=np.empty(0))
         fig = plot_relation_geometry(dict(coverage=dict(full=False), layers=[empty, empty]))
         try:
@@ -29,7 +42,6 @@ class TestSphericalMaps(unittest.TestCase):
             plt.close(fig)
 
     def test_log_case_uses_global_ids_and_preserves_pair_geometry(self):
-        from types import SimpleNamespace
         from analysis.relation_geometry import _paired_logs, _case, _coordinates, plot_relation_geometry
         graph = SimpleNamespace(edge_index=torch.tensor([[80, 80, 80, 5], [1, 2, 3, 1]]),
                                 edge_attr=torch.tensor([0, 0, 1, 2]))
@@ -46,7 +58,7 @@ class TestSphericalMaps(unittest.TestCase):
         pair = case['logs'][0, :, 0]
         xy, angle = _coordinates(pair)
         self.assertGreater(angle, 90)
-        np.testing.assert_allclose(xy @ xy.T, (pair @ pair.T) * (180/np.pi)**2 / 3)
+        np.testing.assert_allclose(xy @ xy.T, (pair @ pair.T) * (180 / np.pi) ** 2 / 3)
         fig = plot_relation_geometry(dict(coverage=dict(full=True), case=case, dataset='toy',
                                           raw_num_rels=2, matched=count, population=total))
         try:
@@ -70,8 +82,8 @@ class TestSphericalMaps(unittest.TestCase):
         ref = ref.index_copy(0, torch.tensor([2]), pole[2:3])
         after = after * after.new_tensor([1., 1., 1., 1.e-10])[:, None]
         xyz = paired_coordinates(pole, ref, before, after, 1.e-6)
-        np.testing.assert_allclose(xyz[0, 0], np.array([1, 2, 5])/np.sqrt(30))
-        np.testing.assert_allclose(xyz[0, 1], np.array([1, 0, 5])/np.sqrt(26))
+        np.testing.assert_allclose(xyz[0, 0], np.array([1, 2, 5]) / np.sqrt(30))
+        np.testing.assert_allclose(xyz[0, 1], np.array([1, 0, 5]) / np.sqrt(26))
         self.assertTrue(np.isnan(xyz[1:]).all())
 
     def test_boundaries_empty_groups_and_partial_label(self):
@@ -90,32 +102,32 @@ class TestSphericalMaps(unittest.TestCase):
         finally:
             plt.close(fig)
 
-    def test_prior_does_not_use_target_and_oracle_masks_padding(self):
-        target, ref, _ = torch.eye(3)
-        eta = torch.stack((ref, -ref, target)).unsqueeze(0)
-        alpha = torch.tensor([[-1., -2., 0.]])
-        valid = torch.tensor([[True, True, False]])
-        for sign in (-1, 1):
-            t = (sign * ref + target)[None]
-            xyz = facet_coordinates(t, ref[None], target[None], eta, alpha, valid, 1.e-6)
-            self.assertAlmostEqual(xyz[0, 1, 1], sign / np.sqrt(2))
-            self.assertAlmostEqual(xyz[0, 2, 1], 1 / np.sqrt(2))
-        eta = eta.index_fill(1, torch.tensor([0]), 0.)
-        xyz = facet_coordinates(t, ref[None], target[None], eta, alpha, valid, 1.e-6)
-        self.assertTrue(np.isnan(xyz).all())
-
-    def test_shared_population_and_candidate_recall(self):
-        data = dict(queries=np.ones((3, 2, 3))/np.sqrt(3),
-                    oracle=np.array([[0., 1., 0.], [np.nan]*3, [0., 1., 0.]]),
-                    regimes=np.array(["new_tail", "new_tail", "cross_relation"]),
-                    facet_hit=np.array([True, False, True]), full_test=False)
-        fig = plot_alignment(data)
-        try:
-            fig.canvas.draw()
-            labels = [t.get_text() for t in fig.texts]
-            self.assertIn("1 excluded", labels)
-            self.assertIn("100.0%", labels)
-            self.assertEqual(labels.count("N/A"), 8)
-            self.assertEqual(sum(len(ax.collections) for ax in fig.axes if not ax.axison), 3)
-        finally:
-            plt.close(fig)
+    def test_collect_spherical_data_and_render_on_native_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "toy"
+            path.mkdir()
+            (path / "stat.txt").write_text("8 2 4\n")
+            (path / "train.txt").write_text("0 0 1 10\n1 1 2 20\n2 0 3 20\n")
+            (path / "valid.txt").write_text("0 0 2 30\n")
+            (path / "test.txt").write_text("0 0 1 40\n1 1 3 40\n")
+            cfg = dict(dataset="toy", data_root=tmp, history_len=2, max_global_len=3)
+            ds = TKGDataset(mode="test", **cfg)
+            ns = notebook_model()
+            with torch.random.fork_rng():
+                torch.manual_seed(17)
+                model = ns["Model"].from_config(
+                    dict(ns["model_config"], embedding_dim=8, channels=4), cfg, ds.num_nodes, ds.num_rels
+                )
+            logger = SimpleNamespace(get_log_dir=lambda: tmp, log=lambda *args: None)
+            trainer = Trainer(model, logger, ns["model_config"], dict(ns["train_config"], device="cpu"), cfg)
+            with redirect_stdout(io.StringIO()):
+                data = collect_spherical_data(trainer, ds.get_loader())
+            self.assertTrue(data["full_test"])
+            self.assertEqual(data["queries"].shape, (4, 2, 3))
+            self.assertGreater(data["total_messages"], 0)
+            for draw in (plot_geometry, plot_spherical_maps):
+                fig = draw(data, theme="light")
+                try:
+                    fig.canvas.draw()
+                finally:
+                    plt.close(fig)

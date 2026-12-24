@@ -1,6 +1,5 @@
 """Epoch diagnostics for RELATE. No optimizer or parameter-gradient writes."""
 import csv
-import itertools
 import random
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,35 +8,6 @@ import numpy as np
 import torch
 
 from training.evaluation import HistoricalRegimeEvaluator, SnapshotCoverage
-
-
-def eta_metrics(trace, eta):
-    """Native gradients on unique pair rows, before clipping. No backward into parameters."""
-    gradients, norms, metrics = {}, {}, {}
-    for name in ("post", "base", "range", "filtered"):
-        term = trace["range_objective" if name == "range" else name]
-        if name == "filtered" and term is trace["post"]:
-            grad = gradients["post"]
-        elif term is None:
-            grad = None
-        else:
-            # A supported independent Range objective has zero derivative at eta.
-            # An absent objective stays unavailable above. Zero norms have no cosine.
-            grad, = torch.autograd.grad(term, eta, retain_graph=True,
-                                        materialize_grads=(name == "range"))
-            grad = grad.detach().flatten().double()
-        gradients[name] = grad
-        norms[name] = (torch.linalg.vector_norm(grad) if grad is not None
-                       else eta.new_tensor(float("nan"), dtype=torch.double))
-        metrics[f"norm_{name}"] = norms[name]
-    for a, b in itertools.combinations(gradients, 2):
-        u, v = gradients[a], gradients[b]
-        value = eta.new_tensor(float("nan"), dtype=torch.double)
-        if u is not None and v is not None:
-            value = torch.where((norms[a] > 1e-12) & (norms[b] > 1e-12),
-                                u.dot(v) / (norms[a] * norms[b]), value)
-        metrics[f"cos_{a}_{b}"] = value
-    return metrics
 
 
 class EpochDiagnostics:
@@ -92,7 +62,7 @@ class EpochDiagnostics:
                 model.eval()
                 for i in range(len(ds)):
                     batch = ds.collate_fn([ds[i]])
-                    ent, rel, q = trainer._forward_batch(batch, return_pair_only=True, sparse_loss_targets=True)
+                    ent, rel, q = trainer._forward_batch(batch, return_pair_only=True)
                     _, parts = trainer.loss_composer(ent, rel, q, trainer._last_auxiliary)
                     self.observe_eval(trainer, "train", batch, q, parts)
         finally:

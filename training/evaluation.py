@@ -342,13 +342,21 @@ class SnapshotCoverage:
         self.n = self.n + len(q)
         return t, int(min(gt or lt or [t]))
 
-    def report(self, n_eval, batches_eval):
+    def report(self, n_eval, batches_eval, *, verbose: bool = False):
         n, b = sum(self.expected.values()), len(self.expected)
         full = n == self.n == n_eval and b == len(self.seen) == batches_eval and n > 0
         split = self.ds.mode
-        return dict(split=split, expected=n, seen=self.n, evaluated=n_eval, skipped=n-n_eval,
+        info = dict(split=split, expected=n, seen=self.n, evaluated=n_eval, skipped=n-n_eval,
                     batches_expected=b, batches_seen=len(self.seen), batches_evaluated=batches_eval,
                     batches_skipped=b-batches_eval, full=full)
+        if verbose:
+            split_name = "Validation" if split == "valid" else "Test" if split == "test" else "Train"
+            label = f"Full {split_name} Split" if full else f"Partial {split_name} Evaluation"
+            print(
+                f"{label} | expected/seen/evaluated/skipped | queries {n}/{self.n}/{n_eval}/{n-n_eval}"
+                f" | batches {b}/{len(self.seen)}/{batches_eval}/{b-batches_eval} | history < t verified"
+            )
+        return info
 
 
 class HistoricalRegimeEvaluator:

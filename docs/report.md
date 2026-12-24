@@ -6,7 +6,7 @@ Báo cáo mô tả cấu hình mặc định trong [notebook thực nghiệm](..
 
 Cho chuỗi đồ thị $G_\tau$ đã quan sát tại các thời điểm $\tau<t$, RELATE ước lượng phân phối $P(o\mid s,r,t,\mathcal H_t)$ trên tập thực thể $\mathcal E$. Mỗi cạnh $(s,r,o)$ có một cạnh nghịch đảo $(o,r^{-1},s)$. Hai hướng có vai trò riêng trong quá trình truyền thông điệp.
 
-Mô hình dùng tối đa $L=2$ đồ thị gần nhất để cập nhật trạng thái thực thể và tối đa $K=16$ đồ thị để mô tả lịch sử quan hệ và truy vấn. Ký hiệu $E_L$ chỉ bảng thực thể sau tiến hóa, $R^0$ là bảng quan hệ cơ sở và $E^*$ là bảng thực thể sau khi tích hợp động lực quan hệ. Bộ giải mã dùng chung $E^*$ cho chủ thể và mọi ứng viên.
+Mô hình dùng tối đa $L=4$ đồ thị gần nhất để cập nhật trạng thái thực thể và tối đa $K=16$ đồ thị để mô tả lịch sử quan hệ và truy vấn. Ký hiệu $E_L$ chỉ bảng thực thể sau tiến hóa, $R^0$ là bảng quan hệ cơ sở và $E^*$ là bảng thực thể sau khi tích hợp động lực quan hệ. Bộ giải mã bảo toàn hệ tọa độ trên mặt cầu và dùng chung $E^*$ cho chủ thể cùng mọi ứng viên.
 
 ## 2. Tiến hóa thực thể trên mặt cầu
 
@@ -77,13 +77,20 @@ Hai phép chiếu của $R_r^0$ và $\Delta R_r$ tạo điểm theo vị trí tr
 
 ### 3.3. Bộ nhớ đối tượng theo quan hệ
 
-Với từng cặp chủ thể và quan hệ, bộ nhớ lưu
+Với từng cặp chủ thể và quan hệ, bộ nhớ tích lũy tổng có trọng số độ trễ và tổng khối lượng nhân thời gian:
 
 $$
-B_{sr}=\sum_\tau K_r(\tau)\sum_{o:(s,r,o)\in G_\tau}\sigma(L_b(f_{sro}))\odot x_{or}.
+B_{sr}=\sum_\tau K_r(\tau)\sum_{o:(s,r,o)\in G_\tau}\sigma(L_b(f_{sro}))\odot x_{or},\qquad
+M_{sr}=\sum_\tau K_r(\tau)\,|\{o:(s,r,o)\in G_\tau\}|.
 $$
 
-Khi đọc cho truy vấn $(s,r)$, mô hình lấy $\sum_p B_{pr}-B_{sr}$. Phép trừ loại các đóng góp trực tiếp của chủ thể đang xét. Vector còn lại được chiếu tại $R_r^0$ rồi vận chuyển đến $R_r(t)$ để tạo $b_q$. Các quan sát của $s$ vẫn có thể ảnh hưởng gián tiếp qua $E_L$ và $K_r$.
+Khi đọc cho truy vấn $(s,r)$, mô hình loại bỏ phần ghi trực tiếp của chủ thể đang xét và chuẩn hóa theo tổng khối lượng nhân của các chủ thể khác ($B_{-s,r}=\sum_{p\ne s}B_{pr}$, $M_{-s,r}=\sum_{p\ne s}M_{pr}$):
+
+$$
+\bar B_{-s,r}=\begin{cases}B_{-s,r}/M_{-s,r},& N_{-s,r}>0,\\ 0,& N_{-s,r}=0.\end{cases}
+$$
+
+Chuẩn hóa theo khối lượng nhân giữ độ lớn vector tiếp tuyến ổn định giữa các quan hệ thưa và các quan hệ tần suất cao. Vector $\bar B_{-s,r}$ được chiếu tại $R_r^0$ rồi vận chuyển song song đến $R_r(t)$ để tạo $b_q$. Các quan sát của $s$ vẫn có thể ảnh hưởng gián tiếp qua $E_L$ và $K_r$.
 
 ## 4. Tích hợp động lực quan hệ và mã hóa lịch sử
 
@@ -97,34 +104,38 @@ $$
 
 ### 4.2. Ba nguồn thông tin lịch sử
 
-Mỗi bộ ba phân biệt trong cửa sổ có biểu diễn $c_{ujo}=\operatorname{GELU}(L_o(E_o^*)+L_J(R_j(t)))$. Hệ số truyền từ quan hệ $j$ đến $r$ là $m_{rj}=L_m(L_s(R_j(t))\odot\sigma(L_t(R_r(t))))$. Các phép chiếu trong phần này có tham số riêng với RATK.
+Mỗi bộ ba phân biệt $(u,j,o)$ trong cửa sổ có tập thời điểm xuất hiện $T_{ujo}$, khối lượng nhân thời gian $w_{ujo}=\sum_{\tau\in T_{ujo}}K_j(\tau)$ và biểu diễn $c_{ujo}=\operatorname{GELU}(L_o(E_o^*)+L_J(R_j(t)))$. Hệ số truyền từ quan hệ $j$ đến $r$ là $m_{rj}=L_m(L_s(R_j(t))\odot\sigma(L_t(R_r(t))))$. Các phép chiếu trong phần này có tham số riêng với RATK.
 
-**Same.** Gọi $T_{sro}$ là tập thời điểm bộ ba xuất hiện. Vector $\ell_{i(\tau)}$ mã hóa vị trí của đồ thị trong cửa sổ, với chỉ số 0 ứng với đồ thị gần nhất. Nội dung và thời gian cùng điều tiết một cổng vector.
+**Same.** Vector $\ell_{i(\tau)}$ mã hóa vị trí của đồ thị trong cửa sổ, với chỉ số 0 ứng với đồ thị gần nhất. Nội dung và thời gian cùng điều tiết một cổng vector.
 
 $$
 a_{sro}=\sum_{\tau\in T_{sro}} K_r(\tau)\ell_{i(\tau)},\qquad
 H_S=\sum_{o:T_{sro}\ne\varnothing}E_o^*\odot\sigma(L_c(c_{sro})+L_a(a_{sro})).
 $$
 
-Mỗi đích đóng góp một lần. Cạnh trùng trong cùng một đồ thị chỉ đặt một chỉ báo hiện diện. Phép nhân theo tọa độ giữ đường truyền trực tiếp từ $E_o^*$, nhưng có thể thay đổi hướng và chuẩn của vector.
+Mỗi đích đóng góp một lần. Cạnh trùng trong cùng một đồ thị chỉ đặt một chỉ báo hiện diện. Phép nhân theo tọa độ giữ căn chỉnh trực tiếp với hệ cơ sở của $E^*$.
 
-**Cross.** Kênh này tổng hợp các đích của chính chủ thể dưới những quan hệ khác, $H_C=\sum_{j\ne r}m_{rj}\odot\sum_{o:T_{sjo}\ne\varnothing}c_{sjo}$. Trọng số chuyển giao phụ thuộc vào cặp quan hệ có hướng.
-
-**Peer.** Xét các đường $(s,j,a),(p,j,a),(p,j,b)$ với $p\ne s$ và $b\ne a$. Đặt $D_{ujo}=\operatorname{GELU}(c_{ujo})$. Mỗi đường đóng góp vào $H_P$ một vector
+**Cross.** Kênh này tổng hợp các đích của chính chủ thể dưới những quan hệ khác theo khối lượng nhân RATK:
 
 $$
-m_{rj}\odot\sigma(W_A D_{sja})\odot\sigma(W_B D_{pja})\odot D_{pjb}.
+H_C=\sum_{j\ne r}m_{rj}\odot\sum_{o:T_{sjo}\ne\varnothing}w_{sjo}\,c_{sjo}.
+$$
+
+**Peer.** Xét các đường $(s,j,a),(p,j,a),(p,j,b)$ với $p\ne s$ và $b\ne a$. Đặt $D_{ujo}=\operatorname{GELU}(c_{ujo})$. Mỗi đường được trọng số hóa theo khối lượng nhân thời gian của ba chặng và đóng góp vào $H_P$ một vector
+
+$$
+m_{rj}\odot\big(w_{sja}\,\sigma(W_A D_{sja})\big)\odot\big(w_{pja}\,\sigma(W_B D_{pja})\big)\odot\big(w_{pjb}\,D_{pjb}\big).
 $$
 
 ### 4.3. Điều kiện hóa theo truy vấn
 
-Đặt $p_q=W_sE_s^*\odot\tanh(W_rR_r(t))$. Với $k\in\{S,C,P\}$, mô hình co từng tổng $H_k$ một lần rồi tính $u_k=U_kS(H_k)$. Biểu diễn lịch sử là
+Đặt $p_q=W_sE_s^*\odot\tanh(W_rR_r(t))$. Với $k\in\{S,C,P\}$, mô hình co từng tổng $H_k$ một lần qua $S(H_k)$ rồi tính $u_k=U_kS(H_k)$. Biểu diễn ngữ cảnh lịch sử và nhánh căn chỉnh tọa độ Same là
 
 $$
-h_q=\sum_k u_k\odot\sigma((V_kp_q)\odot u_k).
+h_q=\sum_k u_k\odot\sigma((V_kp_q)\odot u_k),\qquad \tilde s_q=S(H_S).
 $$
 
-Kênh không có quan sát đóng góp vector không. Cả ba nguồn được tổng hợp trước khi giải mã.
+Kênh không có quan sát đóng góp vector không. Phép co hướng tâm $\tilde s_q=S(H_S)$ giữ nguyên hướng tọa độ trong cơ sở của $E^*$ đồng thời chặn chuẩn khi truy vấn có nhiều đích lịch sử.
 
 ## 5. Biểu diễn thời gian, giải mã và hàm mục tiêu
 
@@ -141,10 +152,21 @@ $$
 R_q^{\rm obj}=\operatorname{Retr}_{R_r(t)}\big(\sigma(L_Q(p_q))\odot b_q\big).
 $$
 
-ConvTransE xếp bốn vector thành đầu vào kích thước $4\times d$. Sau tích chập một chiều và các phép chiếu, mỗi cặp phân biệt có một vector $z_q$. Điểm cho ứng viên $v$ là
+SphericalQueryDecoder giải mã truy vấn bằng tương tác song tuyến phân rã hạng $m=4d$ trên mặt cầu, không dùng tích chập một chiều trên chỉ số tọa độ hay chuẩn hóa theo lô:
 
 $$
-z_q=\operatorname{ConvTransE}(E_s^*,R_q^{\rm obj},h_q,T_q),\qquad
+u_q=\operatorname{GELU}(U_sE_s^*+U_hh_q+b_u),\qquad
+v_q=\tanh(V_rR_q^{\rm obj}+V_tT_q+b_v),
+$$
+
+$$
+g_q=W_o\,\operatorname{Drop}(u_q\odot v_q)+W_d(E_s^*\odot R_q^{\rm obj})+W_hh_q+W_tT_q,\qquad
+c_q=\operatorname{GELU}(C_sE_s^*+C_rR_q^{\rm obj}+C_tT_q+b_c),
+$$
+
+$$
+z_q=\operatorname{softplus}(L_\kappa(c_q))\odot\operatorname{LN}(g_q)
++\operatorname{softplus}(L_\alpha(c_q)+W_\alpha\tilde s_q)\odot\tilde s_q,\qquad
 f_q(v)=\frac{\langle z_q,E_v^*\rangle}{\sqrt d}.
 $$
 
@@ -165,7 +187,7 @@ Mô hình nhóm truy vấn theo $(s,r)$, tạo bốn kênh cho mỗi cặp và �
 
 ## 7. Thiết kế thực nghiệm
 
-Cấu hình mặc định sử dụng YAGO, $d=32$, $L=2$, $K=16$ và dropout 0,2. Mỗi lô ứng với một đồ thị theo thời gian. AdamW cập nhật tham số với tốc độ học ban đầu $10^{-3}$. Khi có tập xác thực, MRR thực thể đã lọc quyết định việc lưu mô hình và điều chỉnh tốc độ học.
+Cấu hình mặc định sử dụng YAGO, $d=32$, $L=4$, $K=16$ và dropout 0,2. Mỗi lô ứng với một đồ thị theo thời gian. AdamW cập nhật tham số với tốc độ học ban đầu $10^{-3}$. Khi có tập xác thực, MRR thực thể đã lọc quyết định việc lưu mô hình và điều chỉnh tốc độ học.
 
 Đồ thị mất mát biểu diễn trung bình theo các bước thời gian. Trong huấn luyện, tham số thay đổi sau mỗi bước và dropout hoạt động. Trên tập xác thực, mô hình dùng một bộ tham số cố định trong mỗi lượt đánh giá.
 

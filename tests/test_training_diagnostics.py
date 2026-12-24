@@ -85,14 +85,3 @@ class DiagnosticsTests(unittest.TestCase):
                 for name, values in losses.items():
                     self.assertAlmostEqual(torch.stack(values).mean().item(),
                                            h['diagnostics'][-1][f"{split}_{name}_nll"], places=5)
-
-    def test_zero_norm_has_no_cosine_and_probe_does_not_write_grad(self):
-        from training.training_diagnostics import eta_metrics
-        eta = torch.tensor([[2., 3.]], requires_grad=True)
-        post = eta.sum()
-        metrics = eta_metrics(dict(post=post, base=-post, filtered=post, range_objective=0*post), eta)
-        self.assertIsNone(eta.grad)
-        self.assertAlmostEqual(metrics['cos_post_base'].item(), -1.)
-        self.assertTrue(torch.isnan(metrics['cos_post_range']))
-        post.backward()
-        torch.testing.assert_close(eta.grad, torch.ones_like(eta))

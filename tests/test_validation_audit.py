@@ -1,4 +1,4 @@
-"""Stage A diagnostics on causal toy snapshots and controlled native scores."""
+"""Validation diagnostics tests on causal toy snapshots."""
 import io
 import math
 import tempfile
@@ -8,13 +8,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import numpy as np
 import torch
 
 from datasets.dataset import TKGDataset
-from diagnostics.diagnose_validation import (
-    _comparison_summary, _mixed_hits, _mixed_summary, _previous_reference, _responsibilities, _transitions, audit_validation,
-)
+from diagnostics.diagnose_validation import audit_validation
 from profiling.notebook import notebook_model
 from training.trainer import Trainer
 
@@ -79,7 +76,7 @@ class ValidationDiagnostics(unittest.TestCase):
                 self.assertTrue(row["surviving"])
                 self.assertEqual(row["previous_t"], 30)
         for key in ("coverage", "queries", "regimes"):
-            self.assertTrue((self.root / (key+".csv")).is_file())
+            self.assertTrue((self.root / (key + ".csv")).is_file())
 
     def test_partial_empty_and_wrong_split(self):
         batch = self.ds.collate_fn([self.ds[0]])
@@ -112,46 +109,4 @@ class ValidationDiagnostics(unittest.TestCase):
             audit_validation(self.tr, Loader([batch]), None)
         comp = self.tr.model.inductive_composer
         self.assertTrue(comp.training)
-        self.assertNotIn("_range_scores", vars(comp))
         self.assertFalse(comp._forward_hooks)
-
-    def test_uniform_ties_and_candidate_level_strict_wins(self):
-        harmonic = np.r_[0., np.cumsum(1. / np.arange(1, 7))]
-        old = _previous_reference(True, 2, 5, harmonic)
-        self.assertAlmostEqual(old["previous_rr"], (1 + 1/2 + 1/3)/3)
-        self.assertAlmostEqual(old["previous_h1"], 1/3)
-        new = _previous_reference(False, 2, 5, harmonic)
-        self.assertAlmostEqual(new["previous_rr"], (1/3 + 1/4 + 1/5)/3)
-        self.assertEqual(new["previous_h3"], 1/3)
-        rows = [dict(s=0, r=0, o=o, t=7) for o in [1, 4, 4]]
-        scores = torch.tensor([[0., 5., 1., 3., 3., 0.]])
-        items = _transitions(rows, {(0, 0): {1, 2, 3}}, [0]*3, scores, -scores, harmonic)
-        summary = _comparison_summary(items)
-        self.assertEqual(summary[0]["base_win"], 1.)
-        self.assertEqual(summary[2]["base_win"], .5)
-        self.assertEqual(summary[2]["base_tie"], .5)
-        self.assertEqual(summary[2]["post_win"], 0.)
-        self.assertEqual(summary[2]["pairs"], 2)
-        # In the original list, one survivor and the duplicated new ID rank in top 3.
-        _mixed_hits(rows, torch.zeros(3, dtype=torch.long), torch.tensor([1, 4, 4]), scores, -scores)
-        joint = _mixed_summary(rows)
-        self.assertEqual(joint[0]["queries"], 1)
-        self.assertEqual(joint[0]["base_both"], 1.)
-        self.assertEqual(joint[0]["post_both"], 0.)
-        self.assertEqual(joint[0]["delta_both"], -1.)
-        self.assertTrue(math.isnan(_mixed_summary([])[0]["base_both"]))
-
-    def test_explicit_transfer_excludes_residual_and_checks_reconstruction(self):
-        base = torch.zeros(1, 3)
-        bundle = dict(active_pairs=torch.tensor([0]), facet_ent_id=torch.tensor([[1, 2, -1]]),
-                      facet_valid=torch.ones(1, 3, dtype=torch.bool), facet_eta=torch.zeros(1, 3, 2),
-                      log_z_facet=torch.full((1, 3), math.log(3)), comp_log_alpha=torch.tensor([.1]).log(),
-                      facet_log_alpha=torch.tensor([[.2, .3, .4]]).log())
-        args = (torch.tensor([0, 0]), torch.tensor([1, 0]), torch.ones(3, 2), bundle)
-        post = base.log_softmax(-1)
-        features = _responsibilities(base, post, *args)
-        np.testing.assert_allclose(features["gamma_other"], [.3, .5], atol=1e-6)
-        np.testing.assert_allclose(features["gamma_match"], [.2, 0], atol=1e-6)
-        np.testing.assert_allclose(features["gamma_residual"], [.4, .4], atol=1e-6)
-        with self.assertRaises(AssertionError):
-            _responsibilities(base, post + 1, *args)

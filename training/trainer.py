@@ -3,7 +3,6 @@ from __future__ import annotations
 import os
 import sys
 import time
-from contextlib import nullcontext
 from typing import Any, Optional
 
 import weakref
@@ -18,7 +17,7 @@ from training.evaluation import (
     compute_filtered_ranks,
     compute_raw_ranks,
 )
-from training.losses import PredictionNLL, TKGLossComposer, TrueAnswerMasker
+from training.losses import PredictionNLL, TrueAnswerMasker
 from profiling import EfficiencyProfiler
 from training.training_diagnostics import EpochDiagnostics
 
@@ -38,7 +37,7 @@ class Trainer:
         model_config: dict,
         train_config: dict,
         dataset_config: dict,
-        loss_composer: Optional[TKGLossComposer] = None,
+        loss_composer: Optional[PredictionNLL] = None,
         evaluator: Optional[RankingEvaluator] = None,
     ):
         self.model = model
@@ -65,10 +64,8 @@ class Trainer:
 
         if loss_composer is not None:
             self.loss_composer = loss_composer
-        elif getattr(model, "_prediction_only", False):
-            self.loss_composer = PredictionNLL(train_config)
         else:
-            self.loss_composer = TKGLossComposer.from_config(train_config)
+            self.loss_composer = PredictionNLL(train_config)
         self.evaluator = evaluator if evaluator is not None else RankingEvaluator()
 
         self._last_auxiliary: Optional[dict] = None
@@ -210,7 +207,6 @@ class Trainer:
         self,
         batch,
         return_pair_only: bool = False,
-        sparse_loss_targets: bool = False,
     ):
         (
             history_graphs,
@@ -225,8 +221,6 @@ class Trainer:
         kw = {}
         if return_pair_only and getattr(self.model, "_supports_pair_only", False):
             kw["_return_pair_only"] = True
-        if sparse_loss_targets and getattr(self.model, "_supports_sparse_loss_targets", False):
-            kw["_sparse_loss_targets"] = True
 
         if self._diagnostics is not None and self.model.training:
             kw["_capture_eta"] = True
@@ -247,12 +241,6 @@ class Trainer:
             ent_score, rel_score = out
             self._last_auxiliary = getattr(self.model, "last_auxiliary", None)
 
-        # Only attach labels after the complete model forward. Candidate construction
-        # never consumes the current snapshot's labels, even in sparse training.
-        if self._last_auxiliary is not None and "range_scores" in self._last_auxiliary:
-            labels = getattr(batch[1][0], "retrieval_novel", None)
-            if labels is not None:
-                self._last_auxiliary["retrieval_novel"] = labels.to(target_quads.device, non_blocking=True)
         return ent_score, rel_score, target_quads
 
     @torch.no_grad()
@@ -273,7 +261,7 @@ class Trainer:
             self.optimizer.zero_grad()
 
         ent_score, rel_score, target_quads = self._forward_batch(
-            batch, return_pair_only=True, sparse_loss_targets=True
+            batch, return_pair_only=True
         )
 
         trace = {} if train and self._diagnostics is not None else None
@@ -307,8 +295,6 @@ class Trainer:
     def _run_epoch(self, loader, desc: str, train: bool) -> float:
         self.model.train(train)
         total_loss = torch.zeros((), device=self.device, dtype=torch.float64)
-        range_counts = torch.zeros(2, device=self.device, dtype=torch.long)
-        range_batches = 0
         num_batches = 0
         iterator = tqdm(loader, desc=desc, leave=False, file=sys.stdout) if train else loader
         grad_context = torch.enable_grad() if train else torch.no_grad()
@@ -316,21 +302,7 @@ class Trainer:
             for batch in iterator:
                 batch_loss = self._step(batch, train=train, _return_tensor=True)
                 total_loss = total_loss + batch_loss
-                parts = self._loss_component_values
-                if train and "range_supported_count" in parts:
-                    range_counts = range_counts + torch.stack((
-                        parts["range_supported_count"], parts["range_novel_count"]
-                    ))
-                    range_batches = range_batches + 1
                 num_batches = num_batches + 1
-        if range_batches and self.logger is not None:
-            supported, novel = range_counts.tolist()
-            range_mean = getattr(getattr(loader, "dataset", None), "range_train_mean", float("nan"))
-            self.logger.log(
-                "TRAIN", f"Range before truncation | supported novel {supported}/{novel} "
-                f"| outside support {novel - supported} | batches {range_batches}/{num_batches} "
-                f"| Option C population-consistent 1/N loss | train support mean (diagnostic) {range_mean:.6f}",
-            )
         mean_loss = total_loss.item() / max(num_batches, 1)
         if not (mean_loss == mean_loss and abs(mean_loss) != float("inf")):
             raise FloatingPointError(
@@ -486,7 +458,7 @@ class Trainer:
             with torch.no_grad():
                 for batch in loader:
                     ent_score, rel_score, target_quads = self._forward_batch(
-                        batch, return_pair_only=True, sparse_loss_targets=False
+                        batch, return_pair_only=True
                     )
                     loss, components = self.loss_composer(
                         ent_score=ent_score,
@@ -774,16 +746,8 @@ class Trainer:
         ks: tuple[int, ...] = (1, 3, 10),
         *,
         regime_dataset=None,
-        retrieval_audit: bool = False,
     ) -> dict:
-        """Collect optional regimes and retrieval diagnostics in the same ranking pass."""
-        if retrieval_audit:
-            if getattr(self.model, "_prediction_only", False):
-                raise ValueError("The facet retrieval audit requires a mixture decoder. Use regime_dataset for prediction reports.")
-            from diagnostics.diagnose_retrieval import capture_retrieval, summarize_retrieval
-
-            if regime_dataset is None or ent_answers is None:
-                raise ValueError("Retrieval audit requires regime_dataset and ent_answers")
+        """Collect ranking metrics and optional historical regime breakdown in one pass."""
         self._reset_peak_vram()
         evaluator = self.evaluator if tuple(self.evaluator.ks) == tuple(ks) else RankingEvaluator(ks=ks)
         regimes = HistoricalRegimeEvaluator(regime_dataset, ks) if regime_dataset is not None else None
@@ -797,12 +761,9 @@ class Trainer:
                     ent_answers=ent_answers, rel_answers=rel_answers,
                 )
             else:
-                capture = (capture_retrieval(self, ent_answers, evaluator.strict_filter)
-                           if retrieval_audit else nullcontext((None, None)))
-                with capture as (forward, observations):
-                    ranks, snapshots, coverage = regimes.collect_ranks(
-                        self, test_loader, evaluator, ent_answers, rel_answers, forward_batch_fn=forward
-                    )
+                ranks, snapshots, coverage = regimes.collect_ranks(
+                    self, test_loader, evaluator, ent_answers, rel_answers
+                )
             test_time = time.time() - start_time
         finally:
             for module, mode in modes:
@@ -819,8 +780,6 @@ class Trainer:
         if regimes is not None:
             report = regimes.summarize_filtered(ranks["ent_filter"], snapshots, coverage)
             metrics["regime_report"] = report
-            if retrieval_audit:
-                metrics["retrieval_report"] = summarize_retrieval(observations, report, regime_dataset.raw_num_rels)
             self._log_regime_report(report)
         return metrics
 

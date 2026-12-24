@@ -1,17 +1,17 @@
 # RELATE — Dự đoán thực thể trên đồ thị tri thức theo thời gian
 
-RELATE ước lượng phân phối xác suất của thực thể đích cho truy vấn $(s,r,?,t)$ từ các đồ thị đã quan sát trước $t$. Mô hình biểu diễn thực thể và quan hệ trên mặt cầu bán kính $\sqrt d$. Một bộ giải mã ConvTransE xếp hạng toàn bộ thực thể bằng cùng một bảng biểu diễn ứng viên.
+RELATE ước lượng phân phối xác suất của thực thể đích cho truy vấn $(s,r,?,t)$ từ các đồ thị đã quan sát trước $t$. Mô hình biểu diễn thực thể và quan hệ trên mặt cầu bán kính $\sqrt d$. Một bộ giải mã song tuyến bảo toàn tọa độ (`SphericalQueryDecoder`) xếp hạng toàn bộ thực thể bằng cùng một bảng biểu diễn ứng viên.
 
-[Notebook thực nghiệm](main.ipynb) trình bày công thức, cấu hình và quy trình đánh giá. Cấu hình mặc định dùng YAGO, số chiều $d=32$, cửa sổ cục bộ $L=2$ và cửa sổ toàn cục $K=16$.
+[Notebook thực nghiệm](main.ipynb) trình bày công thức, cấu hình và quy trình đánh giá. Cấu hình mặc định dùng YAGO, số chiều $d=32$, cửa sổ cục bộ $L=4$ và cửa sổ toàn cục $K=16$.
 
 ## Phương pháp
 
 [Báo cáo phương pháp](docs/report.md) trình bày chi tiết các phép biến đổi. [Phân tích lý thuyết và thiết kế đối chứng](docs/METHODOLOGY_CONTRIBUTIONS.md) nêu các tính chất hình học và giả thuyết thực nghiệm.
 
 1. **Tiến hóa thực thể.** Hai lớp RGCN xử lý từng đồ thị cục bộ. Mô hình vận chuyển thông điệp từ không gian tiếp tuyến tại cực quan hệ đến không gian tiếp tuyến tại thực thể đích. Cổng chuyển trạng thái và bước truyền theo vai trò cập nhật bảng thực thể.
-2. **Động lực quan hệ.** RATK mã hóa chuỗi sự kiện bằng bốn toán tử Short, Long, Burst và Periodic. Các dịch chuyển thành phần xác định trạng thái quan hệ và trọng số theo độ trễ. Bộ nhớ đối tượng loại phần đóng góp trực tiếp của chủ thể truy vấn trước khi điều chỉnh quan hệ.
-3. **Mã hóa lịch sử.** Same điều tiết embedding của từng đích theo nội dung và thời điểm xuất hiện. Cross truyền thông tin từ các quan hệ khác của chủ thể. Peer tổng hợp thông tin từ những chủ thể có chung đối tượng lịch sử.
-4. **Dự đoán.** ConvTransE nhận bốn kênh gồm chủ thể, quan hệ đã điều kiện hóa, nội dung lịch sử và động lực thời gian của truy vấn. Các hàng có cùng cặp $(s,r)$ tại một thời điểm dùng chung điểm dự đoán. [PredictionNLL](training/losses.py) giữ lại đích của từng hàng và loại các đáp án đúng khác tại cùng thời điểm khỏi mẫu số.
+2. **Động lực quan hệ.** RATK mã hóa chuỗi sự kiện bằng bốn toán tử Short, Long, Burst và Periodic. Các dịch chuyển thành phần xác định trạng thái quan hệ và trọng số theo độ trễ. Bộ nhớ đối tượng loại phần đóng góp trực tiếp của chủ thể truy vấn và chuẩn hóa theo tổng khối lượng nhân của các chủ thể khác trước khi điều chỉnh quan hệ.
+3. **Mã hóa lịch sử.** Same điều tiết embedding của từng đích theo nội dung và thời điểm xuất hiện. Cross truyền thông tin từ các quan hệ khác của chủ thể và Peer tổng hợp đường đi qua đối tượng chung, đều trọng số hóa theo khối lượng nhân RATK.
+4. **Dự đoán.** `SphericalQueryDecoder` kết hợp tương tác song tuyến phân rã hạng giữa chủ thể, quan hệ đã điều kiện hóa, ngữ cảnh lịch sử và động lực thời gian với nhánh Same căn chỉnh tọa độ và hệ số tập trung dương theo truy vấn. Các hàng có cùng cặp $(s,r)$ tại một thời điểm dùng chung điểm dự đoán. [PredictionNLL](training/losses.py) giữ lại đích của từng hàng và loại các đáp án đúng khác tại cùng thời điểm khỏi mẫu số.
 
 ## Cấu trúc mã nguồn
 
@@ -54,5 +54,3 @@ Mở [main.ipynb](main.ipynb) trong cùng môi trường, chọn tập dữ li�
 ```sh
 python3 -m profiling.benchmark_training --dataset ICEWS18 --device cpu --steps 1
 ```
-
-Một số kiểm thử tương thích vẫn sử dụng các hàm trong `analysis/ablation.py`, `diagnostics/diagnose_retrieval.py` và `analysis/spherical_figure.py`. Các thí nghiệm dùng bộ giải mã hỗn hợp thuộc phiên bản trước. Quy trình hiện tại được xác định bởi notebook và lớp `PredictionNLL`.
