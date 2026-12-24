@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import OrderedDict
 import weakref
 import torch
+import torch.nn.functional as F
 
 
 def _snapshot_signature(g):
@@ -12,26 +13,47 @@ def _snapshot_signature(g):
     return (id(g.edge_attr), g.edge_attr._version, id(g.edge_index), g.edge_index._version)
 
 
-class SnapshotEventCache:
-    """Device-aware LRU cache for snapshot and window edge tensors."""
+def _valid_window_refs(refs) -> bool:
+    for attr_ref, idx_ref in refs:
+        if attr_ref() is None or idx_ref() is None:
+            return False
+    return True
 
-    def __init__(self, max_snapshots: int = 4096):
+
+def _build_window_refs(graphs):
+    return tuple((weakref.ref(g.edge_attr), weakref.ref(g.edge_index)) for g in graphs)
+
+
+class SnapshotEventCache:
+    """Device-aware LRU cache for snapshot events, window event tables, and static graph incidences."""
+
+    def __init__(self, max_snapshots: int = 4096, max_windows: int = 1024):
         self.max_snapshots = max(1, int(max_snapshots))
+        self.max_windows = max(1, int(max_windows))
         self._snapshot_events: OrderedDict = OrderedDict()
-        self._last_window: dict = {"key": None, "refs": None, "value": None}
+        self._snapshot_incidences: OrderedDict = OrderedDict()
+        self._window_events: OrderedDict = OrderedDict()
+        self._window_ratk: OrderedDict = OrderedDict()
+        self._window_fusion: OrderedDict = OrderedDict()
+        self._window_triples: OrderedDict = OrderedDict()
 
     def clear(self) -> None:
         self._snapshot_events.clear()
-        self._last_window = {"key": None, "refs": None, "value": None}
+        self._snapshot_incidences.clear()
+        self._window_events.clear()
+        self._window_ratk.clear()
+        self._window_fusion.clear()
+        self._window_triples.clear()
 
     def get_snapshot_events(self, snapshot, device) -> torch.Tensor:
         attrs = snapshot.edge_attr
         signature = _snapshot_signature(snapshot)
         key = (signature, str(device))
-        hit = self._snapshot_events.get(key)
-        if hit is not None and hit[0]() is attrs and hit[1]() is snapshot.edge_index:
-            self._snapshot_events.move_to_end(key)
-            return hit[2]
+        if signature is not None and not torch.is_inference_mode_enabled():
+            hit = self._snapshot_events.get(key)
+            if hit is not None and hit[0]() is attrs and hit[1]() is snapshot.edge_index:
+                self._snapshot_events.move_to_end(key)
+                return hit[2]
 
         with torch.inference_mode(False):
             rel = attrs.reshape(-1)
@@ -41,20 +63,48 @@ class SnapshotEventCache:
             if torch.is_inference(ev):
                 ev = ev.clone()
 
-        if signature is not None:
+        if signature is not None and not torch.is_inference_mode_enabled():
             self._snapshot_events[key] = (weakref.ref(attrs), weakref.ref(snapshot.edge_index), ev)
             while len(self._snapshot_events) > self.max_snapshots:
                 self._snapshot_events.popitem(last=False)
         return ev
 
+    def get_role_incidence(self, snapshot, num_roles: int, device) -> torch.Tensor:
+        """Cached unique directed role memberships `src * R + r` and `dst * R + r^{-1}` per snapshot."""
+        attrs = snapshot.edge_attr
+        signature = _snapshot_signature(snapshot)
+        key = (signature, int(num_roles), str(device))
+        if signature is not None and not torch.is_inference_mode_enabled():
+            hit = self._snapshot_incidences.get(key)
+            if hit is not None and hit[0]() is attrs and hit[1]() is snapshot.edge_index:
+                self._snapshot_incidences.move_to_end(key)
+                return hit[2]
+
+        with torch.inference_mode(False):
+            ev = self.get_snapshot_events(snapshot, device)
+            src, role, dst = ev[0], ev[1], ev[2]
+            inverse = (role + num_roles // 2) % num_roles
+            inc = torch.unique(torch.cat((src * num_roles + role, dst * num_roles + inverse)))
+            if torch.is_inference(inc):
+                inc = inc.clone()
+
+        if signature is not None and not torch.is_inference_mode_enabled():
+            self._snapshot_incidences[key] = (weakref.ref(attrs), weakref.ref(snapshot.edge_index), inc)
+            while len(self._snapshot_incidences) > self.max_snapshots:
+                self._snapshot_incidences.popitem(last=False)
+        return inc
+
     def collect_window_events(self, history_graphs, device):
         """Flatten all edges in `history_graphs` into `(src, rel, dst, tau)` with `tau in 0..T-1`."""
         graphs = list(history_graphs)
         signatures = tuple(_snapshot_signature(g) for g in graphs)
-        key = (signatures, str(device))
         cacheable = None not in signatures and not torch.is_inference_mode_enabled()
-        if cacheable and self._last_window["key"] == key:
-            return self._last_window["value"]
+        key = (signatures, str(device))
+        if cacheable:
+            hit = self._window_events.get(key)
+            if hit is not None and _valid_window_refs(hit[0]):
+                self._window_events.move_to_end(key)
+                return hit[1]
 
         parts, taus = [], []
         for tau, g in enumerate(graphs):
@@ -70,9 +120,143 @@ class SnapshotEventCache:
             value = (src, rel, dst, torch.cat(taus))
 
         if cacheable:
-            refs = [(g.edge_attr, g.edge_index) for g in graphs]
-            self._last_window = {"key": key, "refs": refs, "value": value}
+            self._window_events[key] = (_build_window_refs(graphs), value)
+            while len(self._window_events) > self.max_windows:
+                self._window_events.popitem(last=False)
         return value
+
+    def get_ratk_window_indices(self, history_graphs, raw_num_rels: int, num_roles: int, device):
+        """Cached static directed event indexation `(index, active, unique, heads, tails)` for RATK."""
+        graphs = list(history_graphs)
+        h = len(graphs)
+        signatures = tuple(_snapshot_signature(g) for g in graphs)
+        cacheable = None not in signatures and not torch.is_inference_mode_enabled()
+        key = (signatures, int(raw_num_rels), int(num_roles), str(device))
+        if cacheable:
+            hit = self._window_ratk.get(key)
+            if hit is not None and _valid_window_refs(hit[0]):
+                self._window_ratk.move_to_end(key)
+                return hit[1]
+
+        with torch.inference_mode(False):
+            events = self.collect_window_events(graphs, device)
+            if events is None:
+                empty_long = torch.empty(0, dtype=torch.long, device=device)
+                active = torch.zeros(num_roles, h, dtype=torch.bool, device=device)
+                val = (empty_long, active, empty_long, empty_long, empty_long)
+            else:
+                src, rel, dst, slot = events
+                forward = rel < raw_num_rels
+                src, dst, rel, slot = src[forward], dst[forward], rel[forward], slot[forward]
+                role = torch.cat((rel, rel + raw_num_rels))
+                index = role * h + slot.repeat(2)
+                active = torch.zeros(num_roles * h, dtype=torch.bool, device=device).index_fill(0, index, True).view(num_roles, h)
+                keys = torch.cat((src, dst)) * num_roles + role
+                other = torch.cat((dst, src)) * num_roles + role
+                unique, back = torch.unique(torch.cat((keys, other)), return_inverse=True)
+                heads, tails = back.chunk(2)
+                val = (index, active, unique, heads.contiguous(), tails.contiguous())
+
+        if cacheable:
+            self._window_ratk[key] = (_build_window_refs(graphs), val)
+            while len(self._window_ratk) > self.max_windows:
+                self._window_ratk.popitem(last=False)
+        return val
+
+    def get_fusion_window_indices(self, history_graphs, num_roles: int, device):
+        """Cached unique `(events_roles, tau, keys, inverse, entity, role)` across window snapshots."""
+        graphs = list(history_graphs)
+        signatures = tuple(_snapshot_signature(g) for g in graphs)
+        cacheable = None not in signatures and not torch.is_inference_mode_enabled()
+        key = (signatures, int(num_roles), str(device))
+        if cacheable:
+            hit = self._window_fusion.get(key)
+            if hit is not None and _valid_window_refs(hit[0]):
+                self._window_fusion.move_to_end(key)
+                return hit[1]
+
+        with torch.inference_mode(False):
+            memberships = [self.get_role_incidence(g, num_roles, device) for g in graphs]
+            events = torch.cat(memberships) if memberships else torch.empty(0, dtype=torch.long, device=device)
+            if not events.numel():
+                val = None
+            else:
+                tau = torch.cat([torch.full_like(ids, t) for t, ids in enumerate(memberships)])
+                keys, inverse = torch.unique(events, return_inverse=True)
+                val = (events % num_roles, tau, keys, inverse, keys // num_roles, keys % num_roles)
+
+        if cacheable:
+            self._window_fusion[key] = (_build_window_refs(graphs), val)
+            while len(self._window_fusion) > self.max_windows:
+                self._window_fusion.popitem(last=False)
+        return val
+
+    def get_window_triple_structure(self, history_graphs, num_nodes: int, num_rels: int, device):
+        """Cached static triple structure `(keys, groups, sr, obj_ids, role_ids, active, present, onset_mask, drop_mask, objects, ro, other_ro_cnt)`."""
+        graphs = list(history_graphs)
+        horizon = len(graphs)
+        signatures = tuple(_snapshot_signature(g) for g in graphs)
+        cacheable = None not in signatures and not torch.is_inference_mode_enabled()
+        key = (signatures, int(num_nodes), int(num_rels), str(device))
+        if cacheable:
+            hit = self._window_triples.get(key)
+            if hit is not None and _valid_window_refs(hit[0]):
+                self._window_triples.move_to_end(key)
+                return hit[1]
+
+        events = self.collect_window_events(graphs, device)
+        if events is None:
+            val = None
+        else:
+            val = build_triple_structure_from_events(events, horizon, num_nodes, num_rels)
+
+        if cacheable:
+            self._window_triples[key] = (_build_window_refs(graphs), val)
+            while len(self._window_triples) > self.max_windows:
+                self._window_triples.popitem(last=False)
+        return val
+
+
+def build_triple_structure_from_events(events, horizon: int, num_nodes: int, num_rels: int):
+    """Build static unique-triple, `(s, r)` group, `(r, o)` partner, and slot transition masks from `(src, j, dst, tau)`."""
+    with torch.inference_mode(False):
+        src, j, dst, tau = events
+        n, r = int(num_nodes), int(num_rels)
+        keys, inv = torch.unique((src * r + j) * n + dst, return_inverse=True)
+        groups, sr = torch.unique_consecutive(keys // n, return_inverse=True)
+        obj_ids = keys % n
+        role_ids = keys // n % r
+        group_roles = groups % r
+        key_roles = group_roles[sr]
+
+        active_bool = torch.zeros(len(groups) * horizon, dtype=torch.bool, device=src.device).index_fill(
+            0, sr[inv] * horizon + tau, True
+        ).view(len(groups), horizon)
+        present_bool = torch.zeros(len(keys) * horizon, dtype=torch.bool, device=src.device).index_fill(
+            0, inv * horizon + tau, True
+        ).view(len(keys), horizon)
+        prev_bool = F.pad(present_bool[:, :-1], (1, 0))
+        onset_bool = present_bool & (~prev_bool)
+        drop_bool = prev_bool & (~present_bool)
+
+        objects, ro = torch.unique(keys % (r * n), return_inverse=True)
+        ro_counts = group_counts(ro, len(objects))
+        other_ro_cnt = (ro_counts[ro] - 1).unsqueeze(1)
+        return (
+            keys,
+            groups,
+            sr,
+            obj_ids,
+            role_ids,
+            key_roles,
+            active_bool,
+            present_bool,
+            onset_bool,
+            drop_bool,
+            objects,
+            ro,
+            other_ro_cnt,
+        )
 
 
 _DEFAULT_EVENT_CACHE = SnapshotEventCache()
@@ -82,8 +266,24 @@ def snapshot_events(snapshot, device) -> torch.Tensor:
     return _DEFAULT_EVENT_CACHE.get_snapshot_events(snapshot, device)
 
 
+def role_incidence(snapshot, num_roles: int, device) -> torch.Tensor:
+    return _DEFAULT_EVENT_CACHE.get_role_incidence(snapshot, num_roles, device)
+
+
 def collect_window_events(history_graphs, device):
     return _DEFAULT_EVENT_CACHE.collect_window_events(history_graphs, device)
+
+
+def ratk_window_indices(history_graphs, raw_num_rels: int, num_roles: int, device):
+    return _DEFAULT_EVENT_CACHE.get_ratk_window_indices(history_graphs, raw_num_rels, num_roles, device)
+
+
+def fusion_window_indices(history_graphs, num_roles: int, device):
+    return _DEFAULT_EVENT_CACHE.get_fusion_window_indices(history_graphs, num_roles, device)
+
+
+def window_triple_structure(history_graphs, num_nodes: int, num_rels: int, device):
+    return _DEFAULT_EVENT_CACHE.get_window_triple_structure(history_graphs, num_nodes, num_rels, device)
 
 
 def clear_event_cache() -> None:

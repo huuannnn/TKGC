@@ -233,8 +233,13 @@ class PredictionNLL(nn.Module):
             if self.mask_true_answers:
                 rows, cols, _, _ = TrueAnswerMasker.cached_pair_answer_masks(
                     target_quads, inverse, include_relations=False)
+                lse_known = (
+                    scores.new_zeros(scores.size(0))
+                    if aux.get("entity_scores_are_log_probs")
+                    else None
+                )
                 per_query = self._pair_masked_nll(
-                    scores, inverse, target, rows, cols, assume_unique_mask=True)
+                    scores, inverse, target, rows, cols, lse_all=lse_known, assume_unique_mask=True)
             else:
                 per_query = -scores[inverse, target]
         elif self.mask_true_answers:
