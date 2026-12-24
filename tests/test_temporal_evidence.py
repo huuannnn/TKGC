@@ -88,5 +88,8 @@ class TemporalEvidenceTests(unittest.TestCase):
                                   edge_attr=torch.tensor([0, 1])) for i in range(4)]
         state, aux = m(r, graphs, entity_state=entities)
         loss = state[:, 2].sum() + aux["evidence_log_kernel"][:, 1].sum()
+        pairs = torch.tensor([[3, 0], [3, 1]])
+        step = m.read_object_memory(aux["object_memory"], pairs, r, state, True)
+        loss = loss + step[:, 0].sum()
         for g in torch.autograd.grad(loss, (entities, *m.parameters())):
             self.assertTrue(g.isfinite().all() and g.norm() > 0)

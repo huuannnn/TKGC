@@ -156,12 +156,67 @@ class EmbeddingTests(unittest.TestCase):
     def test_all_three_contexts_receive_prediction_gradients(self):
         ent, rel = self.ent.requires_grad_(), self.rel.requires_grad_()
         kernel = self.kernel.log().requires_grad_()
-        h, r, history = self.comp(ent, rel, kernel, [self.snap], self.pairs)
+        ratk = self.ns["GlobalRelationDynamics"](2, 8).double()
+        dyn, aux = ratk(rel, [self.snap], entity_state=ent)
+        step = ratk.read_object_memory(aux["object_memory"], self.pairs, rel, dyn, True)
+        h, r, history = self.comp(ent, dyn, kernel, [self.snap], self.pairs, object_step=step)
         decoder = self.ns["ConvTransE"](8).double().eval()
         loss = -decoder(h, r, history, ent)[:, 4].mean()
         gradients = torch.autograd.grad(loss, (ent, rel, kernel, *self.comp.parameters()))
         for grad in gradients:
             self.assertTrue(torch.isfinite(grad).all() and grad.norm() > 0)
+
+    def test_object_memory_matches_direct_other_subject_writes(self):
+        ratk = self.ns["GlobalRelationDynamics"](2, 8).double()
+        # Duplicates count, explicit mirrors do not. Role 1 has just one sender.
+        rows = [[(0, 0, 1), (0, 0, 1), (2, 0, 3), (1, 2, 0)], [(2, 0, 1), (4, 1, 5)]]
+        pairs = torch.tensor([[0, 0], [2, 0], [9, 0], [1, 2], [9, 2], [4, 1]])
+        dyn, aux = ratk(self.rel, list(map(snapshot, rows)), entity_state=self.ent)
+        actual = ratk.read_object_memory(aux["object_memory"], pairs, self.rel, dyn, True)
+        kernel = aux["evidence_log_kernel"].exp()
+        expected = []
+        for s, r in pairs.tolist():
+            pole = self.rel[r]
+            total = torch.zeros_like(pole)
+            for t, edges in enumerate(rows):
+                for a, j, b in edges:
+                    if j >= 2 or j != r % 2:
+                        continue
+                    head, tail = (a, b) if r < 2 else (b, a)
+                    if head == s:
+                        continue
+                    x, _ = self.ns["relation_log_map"](pole, self.ent[head])
+                    y, _ = self.ns["relation_log_map"](pole, self.ent[tail])
+                    event = F.softplus(ratk.subject_proj(x) * ratk.object_proj(y))
+                    total += kernel[r, t] * ratk.object_memory_gate(event).sigmoid() * y
+            v = self.ns["tangent_project"](pole, total)
+            expected.append(self.ns["spherical_parallel_transport"](pole, dyn[r], v))
+        torch.testing.assert_close(actual, torch.stack(expected))
+        torch.testing.assert_close((actual * dyn[pairs[:, 1]]).sum(1), actual.new_zeros(len(pairs)))
+        self.assertFalse(actual[-1].any())
+        self.assertTrue(actual[2].norm() > 0)
+
+    def test_cold_subject_prediction_uses_memory_with_one_decoder(self):
+        model = self.ns["Model"](10, 4, 8, L=1, max_global_len=2).eval()
+        past = snapshot([(0, 0, 1), (2, 0, 3)])
+        recent = snapshot([(4, 0, 1)])
+        q = torch.tensor([[9, 0, 3, 3], [9, 1, 4, 3]])
+        with patch.object(model.ent_decoder, "forward", wraps=model.ent_decoder.forward) as decode:
+            model([recent], q, [2], 3, [past, recent], [1, 2],
+                  _capture_qualitative=True, _return_pair_only=True)
+        decode.assert_called_once()
+        aux = model.last_auxiliary
+        _, relation, history, _ = decode.call_args.args
+        self.assertFalse(history.any())
+        base = aux["_qual_rel_state"][:2]
+        torch.testing.assert_close(relation.norm(dim=1), base.norm(dim=1))
+        self.assertFalse(torch.allclose(relation[0], base[0]))
+        torch.testing.assert_close(relation[1], base[1], atol=0, rtol=0)
+        loss, _ = PredictionNLL({})(None, None, q, aux)
+        params = (*model.ratk.object_memory_gate.parameters(),
+                  *model.inductive_composer.object_query_gate.parameters(), aux["evidence_log_kernel"])
+        for grad in torch.autograd.grad(loss, params):
+            self.assertTrue(grad.isfinite().all() and grad.norm() > 0)
 
     def test_single_decoder_and_filtered_loss_match_dense_reference(self):
         cfg = dict(self.ns["model_config"], embedding_dim=8)
