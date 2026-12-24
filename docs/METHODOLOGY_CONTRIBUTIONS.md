@@ -27,7 +27,7 @@ Short và Long tích lũy cùng chuỗi sự kiện với hai hệ số duy trì
 
 ## 3. Biểu diễn lịch sử gắn với từng đích
 
-Same tổng hợp thời gian xuất hiện của từng bộ ba trước khi gộp các đích. Cross khai thác lịch sử của cùng chủ thể dưới quan hệ khác và Peer khai thác đường đi qua đối tượng chung, mỗi bộ ba đều được trọng số hóa theo khối lượng nhân thời gian RATK $w_{ujo}=\sum_{\tau\in T_{ujo}}K_j(\tau)$. Mỗi kênh tạo một vector ngữ cảnh cho cặp truy vấn, đồng thời nhánh $\tilde s_q=S(H_S)$ giữ nguyên căn chỉnh tọa độ với bảng $E^*$.
+Same tổng hợp thời gian xuất hiện của từng bộ ba trước khi gộp các đích. Cross khai thác lịch sử của cùng chủ thể dưới quan hệ khác và Peer khai thác đường đi qua đối tượng chung, mỗi bộ ba đều được trọng số hóa theo khối lượng nhân thời gian RATK $w_{ujo}=\sum_{\tau\in T_{ujo}}K_j(\tau)$. Bên cạnh đó, Role Prototype tổng hợp các đích của quan hệ $r$ từ những chủ thể khác $p\ne s$ trực tiếp trong hệ cơ sở của $E^*$ rồi chiếu vào phần bù trực giao $\operatorname{span}(\tilde s_q)^\perp$ ($\langle \tilde r_q^\perp, \tilde s_q\rangle = 0$), giúp dẫn hướng cho các truy vấn đổi đích mới hoặc cặp mới mà không can nhiễu tín hiệu lặp của $\tilde s_q$.
 
 **Khả năng phân biệt lịch sử.** Xét hai đích $a,b$ có embedding $e_a,e_b$ và hai vector thời gian $u,v$. Gọi $g_o(w)=\sigma(L_c(c_{sro})+L_a(w))$. Khi hoán đổi thời điểm của hai đích và giữ cố định bảng embedding cùng trọng số RATK, chênh lệch biểu diễn Same bằng
 
@@ -39,7 +39,7 @@ Tập thời điểm của cặp truy vấn vẫn như cũ. Same phân biệt ha
 
 ## 4. Giải mã song tuyến bảo toàn tọa độ và mục tiêu dự đoán
 
-SphericalQueryDecoder nhận biểu diễn chủ thể, quan hệ đã điều kiện hóa theo bộ nhớ, nội dung lịch sử, động lực thời gian và nhánh lịch sử căn chỉnh tọa độ $\tilde s_q$. Không dùng tích chập một chiều trên chỉ số tọa độ hay BatchNorm1d, bộ giải mã kết hợp tương tác song tuyến phân rã hạng với hệ số tập trung dương học theo truy vấn. Mọi ứng viên dùng cùng bảng thực thể $E^*$. Mỗi cặp chủ thể và quan hệ tại cùng thời điểm chỉ cần một lần chấm điểm.
+SphericalQueryDecoder nhận biểu diễn chủ thể, quan hệ đã điều kiện hóa theo bộ nhớ, nội dung lịch sử, động lực thời gian cùng cặp nhánh căn chỉnh tọa độ trực giao $(\tilde s_q, \tilde r_q^\perp)$. Không dùng tích chập một chiều trên chỉ số tọa độ hay BatchNorm1d, bộ giải mã kết hợp tương tác song tuyến phân rã hạng với hệ số tập trung dương học theo truy vấn. Mọi ứng viên dùng cùng bảng thực thể $E^*$. Mỗi cặp chủ thể và quan hệ tại cùng thời điểm chỉ cần một lần chấm điểm.
 
 **Tương đương khi lọc.** Gọi $f(v)$ là điểm của ứng viên $v$ và $D_i$ là miền giữ lại cho hàng $i$. Xác suất sau khi lọc thỏa mãn
 
@@ -56,7 +56,7 @@ Hằng số chuẩn hóa toàn miền triệt tiêu. Vì vậy, các hàng dùng
 |---|---|---|
 | Vận chuyển song song đóng góp bao nhiêu trên toàn mô hình? | Đặt `use_parallel_transport=False` | MRR, Hits@10 và sai lệch tiếp tuyến |
 | Trọng số độ trễ học được có hữu ích? | Đặt `use_adaptive_lag_kernel=False` | MRR theo nhóm và độ phủ |
-| Mỗi nguồn lịch sử đóng góp bao nhiêu? | Huấn luyện riêng `without_same`, `without_cross`, `without_peer` | MRR lặp, MRR không lặp và MRR từng nhóm |
+| Mỗi nguồn lịch sử đóng góp bao nhiêu? | Huấn luyện riêng `without_same`, `without_cross`, `without_peer`, `without_role_proto` | MRR lặp, MRR không lặp và MRR từng nhóm |
 | Việc dùng chung điểm có giữ nguyên mục tiêu? | So sánh hai đường tính PredictionNLL trên cùng điểm và nhãn | Sai lệch giá trị mất mát và gradient |
 
 Hai đối chứng đầu tác động tới mọi đường tính dùng cờ tương ứng. Đối chứng bỏ Same vẫn giữ hoạt động theo thời gian của cặp. Đối chứng cuối kiểm tra tính đúng của phép tính và không cần huấn luyện lại.

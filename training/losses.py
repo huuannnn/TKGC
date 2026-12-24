@@ -166,10 +166,11 @@ class PredictionNLL(nn.Module):
         lse_all: Optional[torch.Tensor] = None,
         assume_unique_mask: bool = False,
     ) -> torch.Tensor:
-        """Clone-free exact categorical NLL `-log P(o_i | q_i)` normalized over `{o_i} U Neg(q_i)`.
+        """Clone-free exact categorical NLL `-log P(o_i | q_i)` normalized over `D_i = {o_i} U Neg(q_i)`.
 
-        Uses exact `float64` partition subtraction:
+        Uses exact `float64` partition subtraction for `Neg(q_i) = E \\ A_t(s_i, r_i)`:
             `lse_neg[p] = lse_all[p] + log(1 - sum_{o in M_p} exp(pair_scores[p, o] - lse_all[p]))`,
+        and evaluates `-log P(o_i | D_i) = log(exp(pos_q) + exp(lse_neg)) - pos_q`,
         falling back to a sub-row `logsumexp` only for rare pairs with `rem_ratio64 <= 1e-11`.
         """
         n_q = targets.size(0)
@@ -183,7 +184,7 @@ class PredictionNLL(nn.Module):
             lse_q0 = lse_all[q_to_pair]
             return torch.where(
                 torch.isfinite(lse_q0),
-                F.softplus(lse_q0 - pos_q),
+                lse_q0 - pos_q,
                 pos_q.new_zeros(pos_q.shape),
             )
 
@@ -220,7 +221,7 @@ class PredictionNLL(nn.Module):
         lse_q = lse_neg[q_to_pair]
         return torch.where(
             torch.isfinite(lse_q),
-            F.softplus(lse_q - pos_q),
+            torch.logaddexp(pos_q, lse_q) - pos_q,
             pos_q.new_zeros(pos_q.shape),
         )
 

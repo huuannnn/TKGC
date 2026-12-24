@@ -127,15 +127,26 @@ $$
 m_{rj}\odot\big(w_{sja}\,\sigma(W_A D_{sja})\big)\odot\big(w_{pja}\,\sigma(W_B D_{pja})\big)\odot\big(w_{pjb}\,D_{pjb}\big).
 $$
 
-### 4.3. Điều kiện hóa theo truy vấn
+### 4.3. Điều kiện hóa theo truy vấn và nguyên mẫu miền đích trực giao
 
-Đặt $p_q=W_sE_s^*\odot\tanh(W_rR_r(t))$. Với $k\in\{S,C,P\}$, mô hình co từng tổng $H_k$ một lần qua $S(H_k)$ rồi tính $u_k=U_kS(H_k)$. Biểu diễn ngữ cảnh lịch sử và nhánh căn chỉnh tọa độ Same là
+**Role Prototype.** Tận dụng mật độ xuất hiện cao của quan hệ $r$ trên toàn bộ các chủ thể khác $p\ne s$ trong cửa sổ $K$, mô hình trích xuất nguyên mẫu miền đích của quan hệ trực tiếp trong cơ sở của $E^*$:
 
 $$
-h_q=\sum_k u_k\odot\sigma((V_kp_q)\odot u_k),\qquad \tilde s_q=S(H_S).
+a_{pro}=\sum_{\tau\in T_{pro}}K_r(\tau)\ell_{i(\tau)},\qquad
+P_{-s,r}=\sum_{p\ne s}\sum_{o:T_{pro}\ne\varnothing}w_{pro}\,E_o^*\odot\sigma(L_p(c_{pro})+L_\tau(a_{pro})),\qquad
+W_{-s,r}=\sum_{p\ne s}\sum_{o:T_{pro}\ne\varnothing}w_{pro}.
 $$
 
-Kênh không có quan sát đóng góp vector không. Phép co hướng tâm $\tilde s_q=S(H_S)$ giữ nguyên hướng tọa độ trong cơ sở của $E^*$ đồng thời chặn chuẩn khi truy vấn có nhiều đích lịch sử.
+Khi có ít nhất một bộ ba từ chủ thể khác ($N_{-s,r}>0$), trung bình chuẩn hóa theo khối lượng nhân $\bar P_{-s,r}=P_{-s,r}/W_{-s,r}$ được co hướng tâm thành $\tilde r_q=S(\bar P_{-s,r})$ (ngược lại $\tilde r_q=0$).
+
+Đặt $p_q=W_sE_s^*\odot\tanh(W_rR_r(t))$. Với $k\in\{S,C,P\}$, mô hình co từng tổng $H_k$ một lần qua $S(H_k)$ rồi tính $u_k=U_kS(H_k)$. Biểu diễn ngữ cảnh lịch sử và hai nhánh căn chỉnh tọa độ trong cơ sở $E^*$ là
+
+$$
+h_q=\sum_k u_k\odot\sigma((V_kp_q)\odot u_k),\qquad \tilde s_q=S(H_S),\qquad
+\tilde r_q^\perp=\tilde r_q-\frac{\langle\tilde r_q,\tilde s_q\rangle}{\max(\|\tilde s_q\|^2,\varepsilon)}\tilde s_q.
+$$
+
+Kênh không có quan sát đóng góp vector không. Phép chiếu trực giao $\tilde r_q^\perp\in\operatorname{span}(\tilde s_q)^\perp$ bảo đảm nguyên mẫu miền đích của quan hệ cung cấp tín hiệu suy diễn cho đích mới và cặp mới mà không làm suy giảm biên độ phân biệt của $\tilde s_q$ trên các sự kiện lặp.
 
 ## 5. Biểu diễn thời gian, giải mã và hàm mục tiêu
 
@@ -160,12 +171,13 @@ v_q=\tanh(V_rR_q^{\rm obj}+V_tT_q+b_v),
 $$
 
 $$
-g_q=W_o\,\operatorname{Drop}(u_q\odot v_q)+W_d(E_s^*\odot R_q^{\rm obj})+W_hh_q+W_tT_q,\qquad
+g_q=W_o\,\operatorname{Drop}(u_q\odot v_q)+W_d(E_s^*\odot R_q^{\rm obj})+W_rR_q^{\rm obj}+W_hh_q+W_tT_q,\qquad
 c_q=\operatorname{GELU}(C_sE_s^*+C_rR_q^{\rm obj}+C_tT_q+b_c),
 $$
 
 $$
 z_q=\operatorname{softplus}(L_\kappa(c_q))\odot\operatorname{LN}(g_q)
++\operatorname{softplus}(L_\beta(c_q)+W_\beta\tilde r_q^\perp)\odot\tilde r_q^\perp
 +\operatorname{softplus}(L_\alpha(c_q)+W_\alpha\tilde s_q)\odot\tilde s_q,\qquad
 f_q(v)=\frac{\langle z_q,E_v^*\rangle}{\sqrt d}.
 $$
@@ -177,13 +189,13 @@ $$
 \left[\log\sum_{v\in D_i}\exp f_{q_i}(v)-f_{q_i}(o_i)\right].
 $$
 
-Các hàng có cùng cặp dùng chung điểm trên toàn miền. Khi tính mất mát, mỗi hàng giữ lại đích của mình và loại các đáp án đúng khác.
+Các hàng có cùng cặp dùng chung phân phối log-xác suất cấp cặp trên toàn miền. Khi tính mất mát ở chế độ cấp cặp, chương trình tách tổng xác suất của toàn bộ tập đáp án đúng $A_t(s_i,r_i)$ ra khỏi hằng số chuẩn hóa một lần cho mỗi cặp, rồi ghép lại $\exp f_{q_i}(o_i)$ cho từng hàng $i$ qua $\log\big(\exp f_{q_i}(o_i)+\sum_{v\notin A_t(s_i,r_i)}\exp f_{q_i}(v)\big)-f_{q_i}(o_i)$ để thu đúng giá trị $\mathcal L_t$ mà không cần nhân bản ma trận điểm theo từng hàng.
 
 ## 6. Trình tự suy luận và điều kiện nhân quả
 
 Mô hình kiểm tra thứ tự thời gian của cả hai cửa sổ trước khi mã hóa. Mọi đồ thị lịch sử đều có thời điểm nhỏ hơn $t$. Evolution nhận $R^0$, RATK đọc $E_L$, sau đó bước tích hợp tạo $E^*$. Các bước này dùng chung kết quả cho toàn bộ truy vấn tại $t$.
 
-Mô hình nhóm truy vấn theo $(s,r)$, tạo bốn kênh cho mỗi cặp và ánh xạ kết quả về thứ tự hàng ban đầu. Nhãn $o$ được dùng để tính hàm mất mát và thứ hạng đã lọc.
+Mô hình nhóm truy vấn theo $(s,r)$, tổng hợp biểu diễn truy vấn cho mỗi cặp và ánh xạ kết quả về thứ tự hàng ban đầu. Nhãn $o$ được dùng để tính hàm mất mát và thứ hạng đã lọc.
 
 ## 7. Thiết kế thực nghiệm
 
@@ -219,4 +231,4 @@ Biểu đồ RATK trình bày trọng số theo độ trễ của bốn quan h�
 
 ## 9. Thí nghiệm loại bỏ từng nguồn lịch sử
 
-Ô cuối tạo bốn cấu hình gồm mô hình đầy đủ và ba biến thể lần lượt bỏ Same, Cross hoặc Peer. Mỗi cấu hình cần được khởi tạo và huấn luyện độc lập với cùng phân hoạch dữ liệu, tập hạt giống ngẫu nhiên và quy tắc chọn mô hình. Việc bỏ Same vẫn giữ kênh thời gian cấp truy vấn. So sánh MRR chung và MRR từng nhóm để đánh giá ảnh hưởng của mỗi nguồn.
+Ô cuối tạo năm cấu hình gồm mô hình đầy đủ và bốn biến thể lần lượt bỏ Same, Cross, Peer hoặc Role Prototype. Mỗi cấu hình cần được khởi tạo và huấn luyện độc lập với cùng phân hoạch dữ liệu, tập hạt giống ngẫu nhiên và quy tắc chọn mô hình. Việc bỏ Same vẫn giữ kênh thời gian cấp truy vấn. So sánh MRR chung và MRR từng nhóm để đánh giá ảnh hưởng của mỗi nguồn.

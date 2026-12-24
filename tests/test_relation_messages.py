@@ -234,11 +234,12 @@ class EmbeddingTests(unittest.TestCase):
         ratk = self.ns["GlobalRelationDynamics"](2, 8).double()
         dyn, aux = ratk(rel, [self.snap], entity_state=ent)
         step = ratk.read_object_memory(aux["object_memory"], self.pairs, rel, dyn, True)
-        h, r, history, temporal, same = self.comp(ent, dyn, kernel, [self.snap], self.pairs,
-                                                  relation_delta=aux["relation_delta"], object_step=step,
-                                                  return_same=True)
+        h, r, history, temporal, same, role_proto = self.comp(
+            ent, dyn, kernel, [self.snap], self.pairs,
+            relation_delta=aux["relation_delta"], object_step=step, return_aligned=True,
+        )
         decoder = self.ns["SphericalQueryDecoder"](8).double().eval()
-        loss = -decoder(h, r, history, ent, temporal=temporal, same=same)[:, 4].mean()
+        loss = -decoder(h, r, history, ent, temporal=temporal, same=same, role_proto=role_proto)[:, 4].mean()
         gradients = torch.autograd.grad(loss, (ent, rel, kernel, *self.comp.parameters(), *decoder.parameters()))
         for grad in gradients:
             self.assertTrue(torch.isfinite(grad).all() and grad.norm() > 0)
@@ -314,9 +315,13 @@ class EmbeddingTests(unittest.TestCase):
         self.assertEqual(len(subject), 2)
         temporal = decode.call_args.kwargs["temporal"]
         same = decode.call_args.kwargs["same"]
+        role_proto = decode.call_args.kwargs["role_proto"]
         self.assertTrue(same[0].norm() > 0)
         self.assertFalse(same[1].any())
-        emb = model.ent_decoder.compose_query(subject, relation, history, temporal=temporal, same=same)
+        self.assertTrue((role_proto.norm(dim=1) > 0).all())
+        emb = model.ent_decoder.compose_query(
+            subject, relation, history, temporal=temporal, same=same, role_proto=role_proto
+        )
         reference = ((emb @ entities.T) / 8**.5).log_softmax(1)[[0, 0, 0, 1]]
         torch.testing.assert_close(full, reference)
         altered = q.clone()
@@ -337,9 +342,40 @@ class EmbeddingTests(unittest.TestCase):
         unfiltered, _ = PredictionNLL({"mask_true_answers": False})(None, None, q, aux)
         torch.testing.assert_close(unfiltered, F.nll_loss(full, q[:, 2]))
         weights = (model.ent_decoder.bilinear_out.weight, model.ent_decoder.same_query_scale.weight,
-                   model.inductive_composer.same.value.weight,
+                   model.ent_decoder.proto_query_scale.weight,
+                   model.inductive_composer.same.value.weight, model.inductive_composer.role_proto_gate.weight,
                    model.fusion.motion_gate.weight, model.ratk.temporal_proj[0].weight)
         torch.testing.assert_close(torch.autograd.grad(loss, weights), torch.autograd.grad(expected, weights))
+
+    def test_orthogonal_role_prototype_excludes_own_subject_and_lies_in_same_perp(self):
+        m = self.comp
+        # Subject 0 has (0,0,1); Subject 2 has (2,0,1) and (2,0,3); Subject 1 has (1,2,5).
+        # Query pairs: [0,0], [0,2], [0,3], [6,0], [7,0], [7,3]
+        k = self.ent.new_tensor([[.4, .6]]).expand(4, 2)
+        later = snapshot([(2, 0, 8)])
+        events = history_ops.collect_window_events([self.snap, later], self.ent.device)
+        c, _ = m._contexts(self.ent, self.rel, k, events, self.pairs)
+        proto = c["role_proto"]
+        lags = m.lag_emb.weight[:2].flip(0)
+        # For pair [0,0], own subject 0's (0,0,1) is excluded; only subject 2's (2,0,1), (2,0,3), (2,0,8) enter!
+        objs_s2 = self.ent[[1, 3, 8]]
+        content_s2 = F.gelu(m.event_object(objs_s2) + m.event_relation(self.rel[0]))
+        timings_s2 = torch.stack((.4 * lags[0], .4 * lags[0], .6 * lags[1]))
+        masses_s2 = self.ent.new_tensor([.4, .4, .6]).unsqueeze(1)
+        gates_s2 = torch.sigmoid(m.role_proto_gate(content_s2) + m.role_proto_time(timings_s2))
+        expected_p0 = (masses_s2 * (objs_s2 * gates_s2)).sum(0) / masses_s2.sum()
+        torch.testing.assert_close(proto[0], expected_p0)
+        # For pair [1,2], subject 1 is the ONLY subject on role 2 -> leave-subject-out prototype is exact zero!
+        c_own_only, _ = m._contexts(self.ent, self.rel, k, events, torch.tensor([[1, 2], [0, 2]]))
+        self.assertFalse(c_own_only["role_proto"][0].any())
+        self.assertTrue(c_own_only["role_proto"][1].norm() > 0)
+        # Verify exact orthogonality <ortho_proto, same> == 0 when same != 0, and identity when same == 0.
+        dec = self.ns["SphericalQueryDecoder"](8).double()
+        same_sq = m._radial_squash(c["same"], proto)
+        proto_sq = m._radial_squash(proto, proto)
+        ortho = dec.orthogonal_to_same(proto_sq, same_sq)
+        self.assertAlmostEqual((ortho[0] @ same_sq[0]).item(), 0.0, places=12)
+        torch.testing.assert_close(ortho[3], proto_sq[3])
 
     def test_spherical_query_decoder_preserves_batch_independence_and_coordinate_alignment(self):
         dec = self.ns["SphericalQueryDecoder"](8, rank_factor=4, dropout=0.0).double().train()
@@ -363,3 +399,11 @@ class EmbeddingTests(unittest.TestCase):
         # Empty query batch returns empty scores cleanly.
         empty_scores = dec(sub[:0], rel[:0], hist[:0], ent, temporal=temp[:0], same=same[:0])
         self.assertEqual(empty_scores.shape, (0, 12))
+        # Subject-independent relation residual transmits R_q^obj cleanly even when subject = 0 (cold/uninformed).
+        zero_sub = torch.zeros_like(sub[:1])
+        zero_ctx = torch.zeros_like(hist[:1])
+        with torch.no_grad():
+            dec.u_sub.bias.zero_()
+        _, q_rel_a = dec(zero_sub, rel[:1], zero_ctx, ent, temporal=zero_ctx, same=zero_ctx, return_embedding=True)
+        _, q_rel_b = dec(zero_sub, rel[1:2], zero_ctx, ent, temporal=zero_ctx, same=zero_ctx, return_embedding=True)
+        self.assertFalse(torch.allclose(q_rel_a, q_rel_b))

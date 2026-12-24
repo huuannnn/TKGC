@@ -310,8 +310,8 @@ class SnapshotReuseTests(unittest.TestCase):
                      roles.motion, roles.signal, roles.output, *model.ratk.temporal_proj,
                      model.ratk.phase_cos, model.ratk.phase_sin, model.ratk.content_gate,
                      model.ratk.base_lag, model.ratk.dynamic_lag,
-                     dec.u_hist, dec.v_temp, dec.diag_ctx, dec.hist_res, dec.temp_res,
-                     dec.ctx_rel, dec.ctx_temp, dec.same_value_scale}
+                     dec.u_hist, dec.v_temp, dec.diag_ctx, dec.rel_res, dec.hist_res, dec.temp_res,
+                     dec.ctx_rel, dec.ctx_temp, dec.proto_value_scale, dec.same_value_scale}
         for name, layer in model.named_modules():
             if layer in bias_free:
                 self.assertIsNone(layer.bias, name)
@@ -648,7 +648,7 @@ class SnapshotReuseTests(unittest.TestCase):
                 seeds=(17,),
             )
             report = runner.run_suite(preset='channels', train_variants=True, num_bootstrap=200)
-        self.assertEqual(len(report['variant_order']), 5)
+        self.assertEqual(len(report['variant_order']), 6)
         for vid in report['variant_order']:
             res = report['variants'][vid]
             self.assertTrue(res['coverage']['full_test_verified'])
