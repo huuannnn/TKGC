@@ -304,12 +304,14 @@ class SnapshotReuseTests(unittest.TestCase):
         c = model.inductive_composer
         dec = model.ent_decoder
         bias_free = {c.query_subject, c.query_relation, c.same.value, c.same.gate,
-                     c.event_time, c.event_traj, c.event_switch,
-                     c.same_amp_time, c.same_amp_traj,
+                     c.event_time, c.event_traj, c.event_switch, c.event_surv, c.event_load,
+                     c.same_amp_time, c.same_amp_traj, c.same_amp_surv,
                      c.same_recency, c.same_traj_recency, c.same_switch_recency,
+                     c.same_surv_recency, c.same_load_recency,
                      c.same_head_content, c.same_head_time, c.same_head_traj, c.same_head_switch,
+                     c.same_head_surv, c.same_head_load,
                      c.cross_align_msg,
-                     c.peer_sender, c.peer_receiver,
+                     c.peer_sender, c.peer_receiver, c.peer_align_msg,
                      model.fusion.entity_gate, model.fusion.motion_gate,
                      c.cross.value, c.cross.gate, c.peer.value, c.peer.gate, roles.sender_role, roles.receiver_role, roles.receiver_inverse,
                      roles.motion, roles.signal, roles.output, *model.ratk.temporal_proj,
@@ -317,6 +319,8 @@ class SnapshotReuseTests(unittest.TestCase):
                      model.ratk.base_lag, model.ratk.dynamic_lag,
                      dec.u_hist, dec.v_temp, dec.diag_ctx, dec.hist_res, dec.temp_res,
                      dec.ctx_rel, dec.ctx_temp, dec.same_value_scale, dec.same_head_val,
+                     dec.peer_value_scale, dec.range_value_scale,
+                     dec.mode_act_weight, dec.mode_val_weight, dec.ind_val_weight,
                      dec.cross_gate_act, dec.cross_gate_val}
         for name, layer in model.named_modules():
             if layer in bias_free:

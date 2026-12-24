@@ -106,33 +106,40 @@ $$
 
 Thực thể chưa xuất hiện trong cả hai cửa sổ có $\tilde E_i=E_i^0$ ($\delta_i^0=0$) nên giữ nguyên $E_i^*=E_i^0$.
 
-### 4.2. Ba nguồn thông tin lịch sử
+### 4.2. Ba nguồn thông tin lịch sử và căn chỉnh tọa độ quy nạp
 
 Vector $\ell_{i(\tau)}$ mã hóa vị trí của đồ thị trong cửa sổ, với chỉ số 0 ứng với đồ thị gần nhất. Mỗi bộ ba phân biệt $(u,j,o)$ trong cửa sổ có chỉ báo hiện diện nhị phân $p_{ujo}(\tau)\in\{0,1\}$ tại khe $\tau$ ($p_{ujo}(-1)=0$), tập thời điểm xuất hiện $T_{ujo}$, khối lượng nhân thời gian $w_{ujo}=\sum_{\tau\in T_{ujo}}K_j(\tau)$ và biểu diễn độ trễ có trọng số nhân $a_{ujo}=\sum_{\tau\in T_{ujo}}K_j(\tau)\ell_{i(\tau)}$.
 
-Để phân biệt ứng viên đang hoạt động hoặc mới khởi phát ở bước gần nhất với ứng viên cũ đã chấm dứt từ các bước trước (vốn có thể tích lũy $w_{ujo}$ lớn qua nhiều bước xa), mô hình trích xuất các chuyển tiếp khởi phát $p_{ujo}^+(\tau)=p_{ujo}(\tau)(1-p_{ujo}(\tau-1))$ và chấm dứt $p_{ujo}^-(\tau)=p_{ujo}(\tau-1)(1-p_{ujo}(\tau))$ trên chuỗi khe thời gian bằng ba bảng nhúng độ trễ không trộn nhân $\ell^{\rm slot},\ell^{\rm on},\ell^{\rm off}$, đồng thời tính vector chuyển đối tác loại trừ chủ thể $q_{-u,jo}^{\rm sw}$ trên các chủ thể khác $u'\ne u$ cùng chia sẻ $(j,o)$:
+Để phân biệt ứng viên đang hoạt động liên tục đến sát thời điểm truy vấn với ứng viên cũ đã đứt quãng hoặc đã bị đối tác khác chiếm dụng, mô hình trích xuất khởi phát $p_{ujo}^+(\tau)=p_{ujo}(\tau)(1-p_{ujo}(\tau-1))$, chấm dứt $p_{ujo}^-(\tau)=p_{ujo}(\tau-1)(1-p_{ujo}(\tau))$ và tích hậu tố duy trì liên tục đến bước gần nhất $p_{ujo}^{\rm surv}(\tau)=\prod_{s=\tau}^{H-1}p_{ujo}(s)$ bằng bốn bảng nhúng độ trễ không trộn nhân $\ell^{\rm slot},\ell^{\rm on},\ell^{\rm off},\ell^{\rm surv}$, đồng thời tính vector chuyển đối tác loại trừ chủ thể $q_{-u,jo}^{\rm sw}$ cùng vector tải đối tác đồng hoạt động $q_{-u,jo}^{\rm load}$ trên các chủ thể khác $u'\ne u$ cùng chia sẻ $(j,o)$:
 
 $$
+z_{ujo}^{\rm slot}=\sum_\tau p_{ujo}(\tau)\,\ell_{i(\tau)}^{\rm slot},\qquad
 z_{ujo}^{\rm on}=\sum_\tau p_{ujo}^+(\tau)\,\ell_{i(\tau)}^{\rm on},\qquad
-z_{ujo}=\sum_\tau p_{ujo}(\tau)\,\ell_{i(\tau)}^{\rm slot}+z_{ujo}^{\rm on}-\sum_\tau p_{ujo}^-(\tau)\,\ell_{i(\tau)}^{\rm off},
+z_{ujo}=z_{ujo}^{\rm slot}+z_{ujo}^{\rm on}-\sum_\tau p_{ujo}^-(\tau)\,\ell_{i(\tau)}^{\rm off},\qquad
+z_{ujo}^{\rm surv}=\sum_\tau p_{ujo}^{\rm surv}(\tau)\,\ell_{i(\tau)}^{\rm surv},
 $$
 
 $$
 q_{-u,jo}^{\rm sw}=\begin{cases}\dfrac{1}{N_{-u,jo}}\sum_{u'\ne u:\,T_{u'jo}\ne\varnothing}z_{u'jo}^{\rm on},& N_{-u,jo}>0,\\ 0,& N_{-u,jo}=0,\end{cases}\qquad
-c_{ujo}=\operatorname{GELU}\big(L_o(E_o^*)+L_J(R_j(t))+W_\tau a_{ujo}+W_z z_{ujo}+W_{\rm sw}q_{-u,jo}^{\rm sw}\big).
+q_{-u,jo}^{\rm load}=\begin{cases}\dfrac{1}{N_{-u,jo}}\sum_{u'\ne u:\,T_{u'jo}\ne\varnothing}z_{u'jo}^{\rm slot},& N_{-u,jo}>0,\\ 0,& N_{-u,jo}=0,\end{cases}
+$$
+
+$$
+c_{ujo}=\operatorname{GELU}\big(L_o(E_o^*)+L_J(R_j(t))+W_\tau a_{ujo}+W_z z_{ujo}+W_{\rm sw}q_{-u,jo}^{\rm sw}+W_{\rm surv}z_{ujo}^{\rm surv}+W_{\rm load}q_{-u,jo}^{\rm load}\big).
 $$
 
 Cạnh trùng trong cùng một đồ thị chỉ đặt một chỉ báo hiện diện. Hệ số truyền trong không gian ngữ cảnh từ quan hệ $j$ sang $r$ là $m_{rj}=L_m(L_s(R_j(t))\odot\sigma(L_t(R_r(t))))$. Các phép chiếu trong phần này có tham số riêng với RATK.
 
-**Same.** Phép nhân cổng theo từng tọa độ làm quay $E_o^*$ lệch khỏi phương thực sự của ứng viên trên $\mathcal S_d$. Do đó kênh lặp trực tiếp điều biên đẳng hướng bằng hệ số vô hướng dương $\beta_{sro}=\sigma\big(L_\beta(c_{sro})+w_{\beta,a}^\top a_{sro}+w_{\beta,z}^\top z_{sro}\big)\in(0,1)$ để bảo toàn chính xác góc $0^\circ$ với $E_o^*$ ($\tilde e_{sro}=\beta_{sro}E_o^*$), kết hợp trọng số hóa quỹ đạo và bóc tách tuần tự $M$ hướng đích phân biệt ($h=1,\dots,M$) theo bán kính cầu $\sqrt d$:
+**Same.** Phép nhân cổng theo từng tọa độ làm quay $E_o^*$ lệch khỏi phương thực sự của ứng viên trên $\mathcal S_d$. Do đó kênh lặp trực tiếp điều biên đẳng hướng bằng hệ số vô hướng dương $\beta_{sro}=\sigma\big(L_\beta(c_{sro})+w_{\beta,a}^\top a_{sro}+w_{\beta,z}^\top z_{sro}+w_{\beta,{\rm surv}}^\top z_{sro}^{\rm surv}\big)\in(0,1)$ để bảo toàn chính xác góc $0^\circ$ với $E_o^*$ ($\tilde e_{sro}=\beta_{sro}E_o^*$). Thay vì cộng dồn tuyến tính không chặn làm nhiễu các cặp bậc cao có hàng chục đích lịch sử cũ trong cửa sổ $K=16$, cả nhánh chính $H_S$ lẫn $M$ hướng bóc tách tuần tự ($h=1,\dots,M$) đều chuẩn hóa cạnh tranh trên tập ứng viên $T_{sro}\ne\varnothing$:
 
 $$
-\rho_{sro}=w_{sro}\,\operatorname{softplus}\big(W_\rho a_{sro}+W_{\rho,z}z_{sro}+W_{\rho,{\rm sw}}q_{-s,ro}^{\rm sw}\big),\qquad
-H_S=\sum_{o:T_{sro}\ne\varnothing}\rho_{sro}\,\tilde e_{sro},
+\eta_{sro}^{(0)}=W_\rho a_{sro}+W_{\rho,z}z_{sro}+W_{\rho,{\rm sw}}q_{-s,ro}^{\rm sw}+W_{\rho,{\rm surv}}z_{sro}^{\rm surv}+W_{\rho,{\rm load}}q_{-s,ro}^{\rm load}+\log w_{sro},\qquad
+\alpha_{sro}^{(0)}=\frac{\exp\eta_{sro}^{(0)}}{\sum_{o':T_{sro'}\ne\varnothing}\exp\eta_{sro'}^{(0)}},\qquad
+H_S=\sum_{o:T_{sro}\ne\varnothing}\alpha_{sro}^{(0)}\,\tilde e_{sro},
 $$
 
 $$
-\eta_{sro}^{(h)}=W_{\eta,c}^{(h)}c_{sro}+W_{\eta,a}^{(h)}a_{sro}+W_{\eta,z}^{(h)}z_{sro}+W_{\eta,{\rm sw}}^{(h)}q_{-s,ro}^{\rm sw}+\log w_{sro}-\sqrt d\sum_{j<h}\alpha_{sro}^{(j)},
+\eta_{sro}^{(h)}=W_{\eta,c}^{(h)}c_{sro}+W_{\eta,a}^{(h)}a_{sro}+W_{\eta,z}^{(h)}z_{sro}+W_{\eta,{\rm sw}}^{(h)}q_{-s,ro}^{\rm sw}+W_{\eta,{\rm surv}}^{(h)}z_{sro}^{\rm surv}+W_{\eta,{\rm load}}^{(h)}q_{-s,ro}^{\rm load}+\log w_{sro}-\sqrt d\sum_{j=1}^{h-1}\alpha_{sro}^{(j)},
 $$
 
 $$
@@ -140,7 +147,7 @@ $$
 H_S^{(h)}=\sum_{o:T_{sro}\ne\varnothing}\alpha_{sro}^{(h)}\,\tilde e_{sro}.
 $$
 
-Khi cặp $(s,r)$ chỉ có đúng một đích lịch sử trong cửa sổ, $\alpha_{sro}^{(h)}=1$ với mọi $h$. Khi $(s,r)$ có nhiều đích đồng thời hoặc chuyển giao qua các bước, từng đầu $h$ bóc tách một hướng ứng viên chuẩn xác trên $\mathcal S_d$ dựa trên trạng thái khởi phát/chấm dứt $z_{sro}$ và tín hiệu chuyển sang đối tác khác $q_{-s,ro}^{\rm sw}$.
+Khi cặp $(s,r)$ chỉ có đúng một đích lịch sử trong cửa sổ, $\alpha_{sro}^{(0)}=\alpha_{sro}^{(h)}=1$ với mọi $h$. Khi $(s,r)$ có nhiều đích lịch sử hoặc nhiều đích đồng hoạt động ở bước cuối, trọng số cạnh tranh lọc bỏ đám mây đích cũ đã chấm dứt dựa trên duy trì liên tục $z_{sro}^{\rm surv}$ và tải đối tác $q_{-s,ro}^{\rm load}$.
 
 **Cross.** Khác với kênh lặp trực tiếp, chuyển giao giữa hai quan hệ khác nhau $j\ne r$ cần biến đổi theo từng tọa độ. Với cổng tọa độ $g_{ujo}=\sigma(L_c(c_{ujo})+L_a(a_{ujo}))$, $\hat e_{ujo}=E_o^*\odot g_{ujo}$ và hệ số truyền có dấu $T_{rj}^{\rm align}=\tanh\big(W_m^{\rm align}(\sigma(L_t^{\rm align}(R_r(t)))\odot L_s^{\rm align}(R_j(t)))\big)$, kênh này gồm tổng ngữ cảnh $H_C$ và tổng căn chỉnh tọa độ $H_C^{\rm align}$:
 
@@ -149,7 +156,7 @@ H_C=\sum_{j\ne r}m_{rj}\odot\sum_{o:T_{sjo}\ne\varnothing}w_{sjo}\,c_{sjo},\qqua
 H_C^{\rm align}=\sum_{j\ne r}T_{rj}^{\rm align}\odot\sum_{o:T_{sjo}\ne\varnothing}w_{sjo}\,\hat e_{sjo}.
 $$
 
-**Peer.** Xét các đường cộng tác $(s,j,a),(p,j,a),(p,j,b)$ với $p\ne s$ và $b\ne a$. Để ngăn các neo bậc cao lấn át các neo đặc thù, mô hình chuẩn hóa theo tổng khối lượng nhân của các đích khác tại đồng cấp $(p,j)$ và tổng khối lượng nhân của các chủ thể đồng cấp khác tại neo chung $(j,a)$:
+**Peer và căn chỉnh tọa độ cộng tác liên quan hệ.** Trong không gian ngữ cảnh, xét các đường cộng tác cùng vai trò $(s,j,a),(p,j,a),(p,j,b)$ với $p\ne s$ và $b\ne a$, chuẩn hóa theo tổng khối lượng nhân của các đích khác tại đồng cấp $(p,j)$ và tổng khối lượng nhân của các chủ thể đồng cấp khác tại neo chung $(j,a)$:
 
 $$
 M_{pj,-a}^{\rm tgt}=\sum_{b\ne a}w_{pjb},\qquad
@@ -158,11 +165,25 @@ $$
 
 $$
 M_{-s,ja}^{\rm anc}=\sum_{p\ne s}w_{pja},\qquad
-\bar q_{-s,ja}=\begin{cases}\frac{1}{M_{-s,ja}^{\rm anc}}\sum_{p\ne s}\big(w_{pja}\,\sigma(W_Bc_{pja})\big)\odot\bar c_{pj,-a},& N_{-s,ja}^{\rm anc}>0,\\ 0,& N_{-s,ja}^{\rm anc}=0,\end{cases}
+\bar q_{-s,ja}=\begin{cases}\frac{1}{M_{-s,ja}^{\rm anc}}\sum_{p\ne s}\big(w_{pja}\,\sigma(W_Bc_{pja})\big)\odot\bar c_{pj,-a},& N_{-s,ja}^{\rm anc}>0,\\ 0,& N_{-s,ja}^{\rm anc}=0,\end{cases}\qquad
+H_P=\sum_j m_{rj}\odot\sum_{a:T_{sja}\ne\varnothing}\big(w_{sja}\,\sigma(W_Ac_{sja})\big)\odot\bar q_{-s,ja}.
+$$
+
+Đồng thời, để suy diễn quy nạp trực tiếp trong hệ tọa độ của $E^*$ cho các truy vấn đích mới (`new_tail`) và cặp mới (`unseen_pair`), mô hình tổng hợp hai nguồn đề xuất tọa độ đẳng hướng: (i) **căn chỉnh đồng cấp liên quan hệ** $H_P^{\rm align}$ dọc theo đường đi 3 chặng kết thúc đúng tại quan hệ truy vấn $(s,j,a)\leftarrow(p,j,a)\rightarrow(p,r,o)$ ($p\ne s$, $T_{pro}\ne\varnothing$), và (ii) **tâm miền đích loại trừ chủ thể** $H_R^{\rm align}$ của quan hệ $r$:
+
+$$
+\bar e_{pr}=\frac{\sum_{o:T_{pro}\ne\varnothing}w_{pro}\tilde e_{pro}}{\sum_{o:T_{pro}\ne\varnothing}w_{pro}},\qquad
+\hat w_{uja}=w_{uja}\,\sigma(L_{\rm anc}(c_{uja})),\qquad
+\bar e_{-s,ja,r}^{\rm peer}=\begin{cases}\dfrac{\sum_{p\ne s:\,T_{pja}\ne\varnothing,\,T_{pr}\ne\varnothing}\hat w_{pja}\,\bar e_{pr}}{\sum_{p\ne s:\,T_{pja}\ne\varnothing,\,T_{pr}\ne\varnothing}\hat w_{pja}},& \exists p\ne s:\,T_{pja}\ne\varnothing,\,T_{pr}\ne\varnothing,\\ 0,& \text{ngược lại},\end{cases}
 $$
 
 $$
-H_P=\sum_j m_{rj}\odot\sum_{a:T_{sja}\ne\varnothing}\big(w_{sja}\,\sigma(W_Ac_{sja})\big)\odot\bar q_{-s,ja}.
+\gamma_{rj}^{\rm peer}=\sigma\Big(w_m^{\rm peer\,\top}\big(\sigma(L_t^{\rm peer}(R_r(t)))\odot L_s^{\rm peer}(R_j(t))\big)\Big),\qquad
+H_P^{\rm align}=\sum_j\gamma_{rj}^{\rm peer}\sum_{a:T_{sja}\ne\varnothing}\hat w_{sja}\,\bar e_{-s,ja,r}^{\rm peer},
+$$
+
+$$
+H_R^{\rm align}=\begin{cases}\dfrac{\sum_{p\ne s}\sum_{o:T_{pro}\ne\varnothing}w_{pro}\,\sigma(L_{\rm rng}(c_{pro}))\,E_o^*}{\sum_{p\ne s}\sum_{o:T_{pro}\ne\varnothing}w_{pro}},& \exists p\ne s:\,T_{pr}\ne\varnothing,\\ 0,& \text{ngược lại}.\end{cases}
 $$
 
 ### 4.3. Điều kiện hóa theo truy vấn
@@ -170,10 +191,10 @@ $$
 Đặt $p_q=W_sE_s^*\odot\tanh(W_rR_r(t))$. Với $k\in\{S,C,P\}$, mô hình co từng tổng $H_k$ một lần qua $S(H_k)$ rồi tính $u_k=U_kS(H_k)$. Biểu diễn ngữ cảnh lịch sử và các nhánh căn chỉnh tọa độ là
 
 $$
-h_q=\sum_k u_k\odot\sigma((V_kp_q)\odot u_k),\qquad \tilde s_q=S(H_S),\qquad \tilde s_q^{(h)}=S\big(H_S^{(h)}\big),\qquad \tilde c_q=S(H_C^{\rm align}).
+h_q=\sum_k u_k\odot\sigma((V_kp_q)\odot u_k),\qquad \tilde s_q=S(H_S),\qquad \tilde s_q^{(h)}=S\big(H_S^{(h)}\big),\qquad \tilde c_q=S(H_C^{\rm align}),\qquad \tilde p_q=S(H_P^{\rm align}),\qquad \tilde r_q=S(H_R^{\rm align}).
 $$
 
-Kênh không có quan sát đóng góp vector không. Phép co hướng tâm giữ nguyên hướng tọa độ của $\tilde s_q$, $\{\tilde s_q^{(h)}\}_{h=1}^M$ và $\tilde c_q$ trong cơ sở của $E^*$ đồng thời chặn chuẩn khi chủ thể có nhiều sự kiện lịch sử.
+Kênh không có quan sát đóng góp vector không. Phép co hướng tâm giữ nguyên hướng tọa độ của $\tilde s_q$, $\{\tilde s_q^{(h)}\}_{h=1}^M$, $\tilde c_q$, $\tilde p_q$ và $\tilde r_q$ trong cơ sở của $E^*$ đồng thời chặn chuẩn khi chủ thể hoặc quan hệ có nhiều sự kiện lịch sử.
 
 ## 5. Biểu diễn thời gian, giải mã và hàm mục tiêu
 
@@ -202,26 +223,33 @@ g_q=W_o\,\operatorname{Drop}(u_q\odot v_q)+W_d(E_s^*\odot R_q^{\rm obj})+W_hh_q+
 c_q=\operatorname{GELU}(C_sE_s^*+C_rR_q^{\rm obj}+C_tT_q+b_c).
 $$
 
-Nhánh liên quan hệ căn chỉnh tọa độ $\tilde c_q$ được chiếu lên phần bù trực giao của $\tilde s_q$ để không can thiệp dọc theo hướng lặp trực tiếp:
+Ký hiệu phép chiếu trực giao lên phần bù của $\tilde s_q$ là $\mathcal P_{\tilde s_q}^\perp(x)=x-\frac{\langle x,\tilde s_q\rangle}{\|\tilde s_q\|^2}\tilde s_q$ khi $\|\tilde s_q\|^2>\varepsilon$ và $\mathcal P_{\tilde s_q}^\perp(x)=x$ khi $\|\tilde s_q\|^2\le\varepsilon$. Đặt $\tilde c_q^\perp=\mathcal P_{\tilde s_q}^\perp(\tilde c_q)$, $\tilde p_q^\perp=\mathcal P_{\tilde s_q}^\perp(\tilde p_q)$ và $\tilde r_q^\perp=\mathcal P_{\tilde s_q}^\perp(\tilde r_q)$. Hướng nền không chứa Same là
 
 $$
-\tilde c_q^\perp=\begin{cases}\tilde c_q-\dfrac{\langle\tilde c_q,\tilde s_q\rangle}{\|\tilde s_q\|^2}\tilde s_q,& \|\tilde s_q\|^2>\varepsilon,\\ \tilde c_q,& \|\tilde s_q\|^2\le\varepsilon,\end{cases}\qquad
-\gamma_q=\sigma\big(L_\gamma(c_q)+W_{\gamma,a}a_q+W_{\gamma,c}\tilde c_q^\perp\big),
+\gamma_q=\sigma\big(L_\gamma(c_q)+W_{\gamma,a}a_q+W_{\gamma,c}\tilde c_q^\perp\big),\qquad
+z_q^{\rm base}=\operatorname{softplus}(L_\kappa(c_q))\odot\operatorname{LN}(g_q)+\gamma_q\odot\tilde c_q^\perp.
+$$
+
+Để các đề xuất tọa độ từ đồng cấp và miền đích ($\tilde p_q^\perp,\tilde r_q^\perp$, vốn trỏ tới đích của các chủ thể khác) không làm lệch phương cầu của các hướng lặp trực tiếp khi cặp $(s,r)$ có nhiều ứng viên lịch sử, bộ giải mã tách hẳn đề xuất quy nạp thành **một thành phần hỗn hợp von Mises–Fisher độc lập** $z_q^{({\rm ind})}=z_q^{\rm base}+\Delta_q^{\rm ind}$ bên cạnh $(M+1)$ hướng lặp trực tiếp $z_q^{(0)},\dots,z_q^{(M)}$ ($m\in\{0,\dots,M,{\rm ind}\}$):
+
+$$
+\Delta_q^{\rm ind}=\operatorname{softplus}\big(L_p(c_q)+W_p\tilde p_q^\perp\big)\odot\tilde p_q^\perp+\operatorname{softplus}\big(L_r(c_q)+W_r^{\rm rng}\tilde r_q^\perp\big)\odot\tilde r_q^\perp,\qquad
+z_q^{({\rm ind})}=z_q^{\rm base}+\Delta_q^{\rm ind},
 $$
 
 $$
-z_q^{\rm base}=\operatorname{softplus}(L_\kappa(c_q))\odot\operatorname{LN}(g_q)+\gamma_q\odot\tilde c_q^\perp,\qquad
-z_q^{(0)}=z_q^{\rm base}+\operatorname{softplus}(L_\alpha(c_q)+W_\alpha\tilde s_q)\odot\tilde s_q.
+z_q^{(0)}=z_q^{\rm base}+\operatorname{softplus}(L_\alpha(c_q)+W_\alpha\tilde s_q)\odot\tilde s_q,\qquad
+z_q^{(h)}=z_q^{\rm base}+\operatorname{softplus}\big(L_{\alpha,h}(c_q)+W_\beta\tilde s_q^{(h)}\big)\odot\tilde s_q^{(h)}\quad (h=1,\dots,M).
 $$
 
-Để biểu diễn phân phối đa đỉnh trên mặt cầu $\mathcal S_d$ khi cặp $(s,r)$ có nhiều đích lịch sử mà không bị suy biến về một vector trung bình đơn đỉnh, bộ giải mã kết hợp nhánh cơ sở $z_q^{(0)}$ với $M$ hướng hỗn hợp von Mises–Fisher $z_q^{(h)}$ ($h=1,\dots,M$) cùng trọng số trộn $\pi_q=\operatorname{softmax}(L_\pi(c_q))\in\Delta^M$ trên cùng bảng ứng viên $E^*$:
+Trọng số trộn $\pi_q=\operatorname{softmax}(\xi_q)\in\Delta^{M+1}$ kết hợp ngữ cảnh truy vấn $c_q$, mức hoạt động cặp $a_q$ và độ tập trung vector của từng thành phần để tự động hạ trọng số các đầu thứ cấp bị rỗng hoặc pha loãng:
 
 $$
-z_q^{(h)}=z_q^{\rm base}+\operatorname{softplus}\big(L_{\alpha,h}(c_q)+W_\beta\tilde s_q^{(h)}\big)\odot\tilde s_q^{(h)},\qquad
-f_q(v)=\log\sum_{m=0}^M\pi_{q,m}\exp\frac{\langle z_q^{(m)},E_v^*\rangle}{\sqrt d}.
+\xi_{q,m}=\big(L_\pi(c_q)+W_{\pi,a}a_q\big)_m+\begin{cases}w_{\pi,s}^\top\tilde s_q,& m=0,\\ w_{\pi,s}^\top\tilde s_q^{(m)},& 1\le m\le M,\\ w_{\pi,{\rm ind}}^\top\Delta_q^{\rm ind},& m={\rm ind},\end{cases}\qquad
+f_q(v)=\log\sum_{m\in\{0,\dots,M,{\rm ind}\}}\pi_{q,m}\exp\frac{\langle z_q^{(m)},E_v^*\rangle}{\sqrt d}.
 $$
 
-Khi cặp $(s,r)$ chưa có lịch sử trực tiếp ($\tilde s_q=0,\tilde s_q^{(h)}=0$) hoặc chỉ có đúng một đích lịch sử duy nhất trong cửa sổ ($\tilde s_q^{(1)}=\dots=\tilde s_q^{(M)}$), mô hình gộp kì vọng tuyến tính của $(M+1)$ kênh nồng độ thành một vector truy vấn đơn đỉnh $z_q^{\rm single}=z_q^{\rm base}+\big(\pi_{q,0}\kappa_{q,0}+\sum_{h=1}^M\pi_{q,h}\kappa_{q,h}(\tilde s_q)\big)\odot\tilde s_q$ và chỉ thực hiện một phép nhân ma trận duy nhất trên toàn từ vựng; riêng các cặp đa ứng viên thực sự ($\exists h>1:\tilde s_q^{(h)}\ne\tilde s_q^{(1)}$) được đánh giá bằng hỗn hợp $(M+1)$ thành phần von Mises–Fisher theo từng khối nhỏ mà không cấp phát toàn bộ tensor ba chiều $(Q,M+1,|\mathcal E|)$. Cổng $\gamma_q\in(0,1)^d$ nhận trực tiếp hoạt động cặp $a_q$, cho phép các cặp đã hoạt động ($a_q\ne 0$) điều tiết nhánh liên quan hệ trong khi các cặp chưa có lịch sử trực tiếp nhận chuyển giao tọa độ $E_o^*$ từ các quan hệ khác của cùng chủ thể.
+Khi cặp $(s,r)$ chưa có lịch sử trực tiếp ($\tilde s_q=0,\tilde s_q^{(h)}=0$) hoặc chỉ có đúng một đích lịch sử trong cửa sổ ($\tilde s_q^{(1)}=\dots=\tilde s_q^{(M)}$), $(M+1)$ hướng Same gộp chính xác thành một hướng đơn đỉnh $z_q^{\rm single}$ theo kì vọng trọng số con $\tilde\pi_{q,0..M}$ và hợp nhất với thành phần quy nạp $z_q^{({\rm ind})}$ chỉ bằng hai phép nhân ma trận trên toàn từ vựng; riêng các cặp đa ứng viên thực sự ($\exists h>1:\tilde s_q^{(h)}\ne\tilde s_q^{(1)}$) đánh giá đầy đủ $(M+2)$ thành phần theo từng khối nhỏ mà không làm nhiễm bẩn hướng của $z_q^{(0..M)}$.
 
 Với hàng đích $i$, gọi $A_t(s_i,r_i)$ là tập đáp án đúng tại thời điểm $t$ và $D_i=\mathcal E\setminus(A_t(s_i,r_i)\setminus\{o_i\})$. PredictionNLL lấy trung bình trên $N_t$ hàng của đồ thị đích.
 

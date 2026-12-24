@@ -192,7 +192,7 @@ class SnapshotEventCache:
         return val
 
     def get_window_triple_structure(self, history_graphs, num_nodes: int, num_rels: int, device):
-        """Cached static triple structure `(keys, groups, sr, obj_ids, role_ids, active, present, onset_mask, drop_mask, objects, ro, other_ro_cnt)`."""
+        """Cached static triple structure `(keys, groups, sr, obj_ids, role_ids, key_roles, active_bool, present_bool, onset_bool, drop_bool, surv_bool, objects, ro, other_ro_cnt)`."""
         graphs = list(history_graphs)
         horizon = len(graphs)
         signatures = tuple(_snapshot_signature(g) for g in graphs)
@@ -218,7 +218,7 @@ class SnapshotEventCache:
 
 
 def build_triple_structure_from_events(events, horizon: int, num_nodes: int, num_rels: int):
-    """Build static unique-triple, `(s, r)` group, `(r, o)` partner, and slot transition masks from `(src, j, dst, tau)`."""
+    """Build static unique-triple, `(s, r)` group, `(r, o)` partner, and slot transition/survival masks from `(src, j, dst, tau)`."""
     with torch.inference_mode(False):
         src, j, dst, tau = events
         n, r = int(num_nodes), int(num_rels)
@@ -238,6 +238,10 @@ def build_triple_structure_from_events(events, horizon: int, num_nodes: int, num
         prev_bool = F.pad(present_bool[:, :-1], (1, 0))
         onset_bool = present_bool & (~prev_bool)
         drop_bool = prev_bool & (~present_bool)
+        if horizon > 0:
+            surv_bool = present_bool.to(torch.long).flip(1).cumprod(dim=1).flip(1).to(torch.bool)
+        else:
+            surv_bool = present_bool
 
         objects, ro = torch.unique(keys % (r * n), return_inverse=True)
         ro_counts = group_counts(ro, len(objects))
@@ -253,6 +257,7 @@ def build_triple_structure_from_events(events, horizon: int, num_nodes: int, num
             present_bool,
             onset_bool,
             drop_bool,
+            surv_bool,
             objects,
             ro,
             other_ro_cnt,
