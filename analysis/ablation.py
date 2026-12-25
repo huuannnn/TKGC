@@ -122,7 +122,7 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
 
     Presets:
       - `"full"`     : All 16 variants (`Reference` + Groups `A`, `B`, `C`, `D`, `E`)
-      - `"core"`     : 13 fixed-window `(L=4, K=16)` architectural & supervision variants (`A..D`)
+      - `"core"`     : 13 fixed-window `(L=2, K=16)` architectural & supervision variants (`A..D`)
       - `"geometry"` : `Reference` + 4-step Riemannian ladder (`A1`, `A4`, `A2`, `A3`)
       - `"dynamics"` : `Reference` + `2x2` RATK relation-state/kernel factorial (`B1`, `B1a`, `B1b`)
       - `"channels"` : `Reference` + historical channels (`C1_without_same`, `C2_without_cross`, `C3_without_peer`, `C4_no_inductive_composer`)
@@ -293,9 +293,9 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
     group_e = [
         AblationSpec(
             variant_id="E1_local_horizon_L1",
-            display_name="Local Entity Evolution Horizon L = 1 (vs. L = 4)",
+            display_name="Local Entity Evolution Horizon L = 1 (vs. L = 2)",
             contribution_group="E: Horizon Sensitivity",
-            research_hypothesis="Multi-step local spherical RGCN evolution (L = 4) captures discontinuous subject transitions beyond L = 1.",
+            research_hypothesis="Multi-step local spherical RGCN evolution (L = 2) captures discontinuous subject transitions beyond L = 1.",
             target_regimes=("all", "new_tail", "unseen_pair"),
             manipulation_check_metric="mrr",
             primary_evidence_metric="mrr",
@@ -980,7 +980,7 @@ class AblationStudyRunner:
     def _get_splits_and_filters(self, ds_cfg: dict[str, Any]):
         key = (
             ds_cfg.get("dataset"),
-            int(ds_cfg.get("history_len", 4)),
+            int(ds_cfg.get("history_len", 2)),
             int(ds_cfg.get("max_global_len", 16)),
             int(ds_cfg.get("dilate_len", 1)),
             bool(ds_cfg.get("add_inverse", True)),
