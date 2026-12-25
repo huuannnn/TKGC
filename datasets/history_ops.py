@@ -659,19 +659,20 @@ class CausalStreamIndex:
                                     (max_hist_snap + 1 - h2_l[kp_2]).clamp_min(1).to(device=dev, dtype=torch.float32),
                                 )
 
-            # 3) Cumulative entity-role memberships `<= max_hist_snap` across ALL entities:
+            # 3) Strictly OUT-OF-WINDOW (`last_sr < win_first_snap`) entity-role memberships across ALL entities:
             role_mem_out = None
-            if len(self.u_sr):
+            if win_first_snap > 0 and len(self.u_sr):
                 val_sr, cnt_sr, last_sr = self._bsearch_inclusive(
                     self.sr_occ_starts, self.sr_occ_counts, self.sr_first_snap, self.sr_occ_snap, max_hist_snap
                 )
-                if bool(val_sr.any()):
-                    act_sr_keys = self.u_sr[val_sr]
+                out_sr = val_sr & (last_sr < win_first_snap)
+                if bool(out_sr.any()):
+                    act_sr_keys = self.u_sr[out_sr]
                     role_mem_out = (
                         (act_sr_keys // r).to(dev),
                         (act_sr_keys % r).to(dev),
-                        cnt_sr[val_sr].to(device=dev, dtype=torch.float32),
-                        (max_hist_snap + 1 - last_sr[val_sr]).clamp_min(1).to(device=dev, dtype=torch.float32),
+                        cnt_sr[out_sr].to(device=dev, dtype=torch.float32),
+                        (max_hist_snap + 1 - last_sr[out_sr]).clamp_min(1).to(device=dev, dtype=torch.float32),
                     )
 
             return same_out, cross_out, hop2_out, role_mem_out
