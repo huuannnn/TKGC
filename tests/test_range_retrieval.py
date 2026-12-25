@@ -35,7 +35,6 @@ class FunctionalModelTests(unittest.TestCase):
             'training/evaluation.py',
             'datasets/dataset.py',
             'datasets/tkg.py',
-            'analysis/profiles.py',
             'analysis/ablation.py',
         ):
             sources[name] = (root / name).read_text()
@@ -236,33 +235,6 @@ class SnapshotReuseTests(unittest.TestCase):
         (path / 'test.txt').write_text('0 0 5 90\n')
         self.cfg = dict(dataset='toy', data_root=self.root, history_len=2, max_global_len=3)
 
-    def test_log_geometry_history_and_trace_cleanup(self):
-        from analysis.relation_geometry import collect_relation_geometry
-        ns = notebook_model()
-        ds = TKGDataset(**dict(self.cfg, mode='test'))
-        logger = SimpleNamespace(get_log_dir=lambda: self.root, log=lambda *args: None)
-        with torch.random.fork_rng(), redirect_stdout(io.StringIO()):
-            model = ns['Model'].from_config(ns['model_config'], self.cfg, ds.num_nodes, ds.num_rels)
-            trainer = Trainer(model, logger, ns['model_config'], dict(ns['train_config'], device='cpu'), self.cfg)
-            model.train()
-            conv = model.evolution.evolution_blocks.local_extractor.rgcn.eval()
-            old = {'previous': True}
-            conv.capture_transport_trace, conv.last_transport_trace = True, old
-            data = collect_relation_geometry(trainer, ds.get_loader())
-            self.assertTrue(data['coverage']['full'])
-            for layer in data['layers']:
-                self.assertGreater(layer['messages'], layer['pairs'])
-                self.assertEqual(len(layer['radius']), layer['pairs'])
-                self.assertEqual(len(layer['span']), layer['multi'])
-            with patch('analysis.relation_geometry._measure', side_effect=RuntimeError('trace error')):
-                with self.assertRaisesRegex(RuntimeError, 'trace error'):
-                    collect_relation_geometry(trainer, ds.get_loader())
-            self.assertTrue(model.training)
-            self.assertFalse(conv.training)
-            self.assertTrue(conv.capture_transport_trace)
-            self.assertIs(conv.last_transport_trace, old)
-            self.assertFalse(conv._forward_hooks)
-
     def test_single_graph_per_split_and_stable_chronological_views(self):
         for inverse in (False, True):
             cfg = dict(self.cfg, add_inverse=inverse, dilate_len=2)
@@ -459,30 +431,6 @@ class SnapshotReuseTests(unittest.TestCase):
                                            trace["relation_delta"] if dynamic else torch.zeros_like(base))
                 torch.testing.assert_close(inputs["log_kernel"],
                                            trace["evidence_log_kernel"] if adapted else uniform)
-
-    def test_ratk_audit_restores_modes_and_reports_empty_windows(self):
-        from analysis.profiles import RelationDynamicsVisualizer
-        ns = notebook_model()
-        ds = TKGDataset(**dict(self.cfg, mode="test"))
-        model = ns["Model"].from_config(ns["model_config"], self.cfg, ds.num_nodes, ds.num_rels)
-        logger = SimpleNamespace(get_log_dir=lambda: self.root, log=lambda *args: None)
-        trainer = Trainer(model, logger, ns["model_config"], dict(ns["train_config"], device="cpu"), self.cfg)
-        model.train()
-        model.ratk.eval()
-        viz = RelationDynamicsVisualizer(trainer, ds)
-        with redirect_stdout(io.StringIO()):
-            empty = viz.collect_dynamics(ds.get_loader(), max_batches=0)
-            full = viz.collect_dynamics(ds.get_loader())
-        self.assertTrue(model.training and not model.ratk.training)
-        self.assertFalse(empty["coverage"]["full"])
-        self.assertTrue(torch.as_tensor(empty["mean_norm"]).isnan().all())
-        self.assertTrue(full["coverage"]["full"])
-        self.assertEqual(full["mean_norm"].shape, (ds.raw_num_rels, 4))
-        self.assertEqual(full["components"], ("Short", "Long", "Burst", "Periodic"))
-        with patch.object(model.ratk, "forward", side_effect=RuntimeError("trace failure")):
-            with self.assertRaisesRegex(RuntimeError, "trace failure"):
-                viz.collect_dynamics(ds.get_loader())
-        self.assertTrue(model.training and not model.ratk.training)
 
     def test_ratk_backpropagates_through_local_and_historical_roles(self):
         ns = notebook_model()

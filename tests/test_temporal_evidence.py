@@ -63,23 +63,6 @@ class TemporalEvidenceTests(unittest.TestCase):
             projected = m.temporal_proj[i](states[i])
             torch.testing.assert_close(F.normalize(content[:, i]), F.normalize(projected))
 
-    def test_l1_heatmap_preserves_ratios_and_marks_undefined(self):
-        import numpy as np
-        from unittest.mock import patch
-        from analysis.profiles import RelationDynamicsVisualizer
-        viz = RelationDynamicsVisualizer(None)
-        norms = np.array([[0., 1., 2., 7.], [0., 0., 0., 0.]])
-        stats = dict(active_windows=np.array([2, 1]), components=self.m.COMPONENTS,
-                     mean_norm=norms, label="Test fixture")
-        with patch.object(viz, "collect_dynamics", return_value=stats):
-            result = viz.plot_heatmap(None, show=False)
-        shares = result["heatmap_values"]
-        np.testing.assert_allclose(shares[0], [0., .1, .2, .7])
-        self.assertTrue(np.isnan(shares[1]).all())
-        labels = [t.get_text() for t in result["figure"].axes[0].texts]
-        self.assertEqual(labels.count("N/A"), 4)
-        self.assertIn("0.0%", labels)
-
     def test_all_ratk_parameters_receive_finite_gradients(self):
         from types import SimpleNamespace
         m, r = self.m, self.base
