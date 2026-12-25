@@ -1,4 +1,5 @@
 """Numerical contracts for the semantic and temporal query channels and prediction-only decoder."""
+import math
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -66,8 +67,14 @@ class EmbeddingTests(unittest.TestCase):
             m.surv_lag_emb.weight[1] + m.surv_lag_emb.weight[0],
             m.surv_lag_emb.weight[0],
         ))
-        switch = torch.stack((m.onset_lag_emb.weight[1], torch.zeros_like(m.onset_lag_emb.weight[0])))
-        load = torch.stack((m.slot_lag_emb.weight[1], torch.zeros_like(m.slot_lag_emb.weight[0])))
+        switch = torch.stack((
+            m._radial_squash(m.onset_lag_emb.weight[1].unsqueeze(0)).squeeze(0),
+            torch.zeros_like(m.onset_lag_emb.weight[0]),
+        ))
+        load = torch.stack((
+            m._radial_squash((math.log(2.0) * m.slot_lag_emb.weight[1]).unsqueeze(0)).squeeze(0),
+            torch.zeros_like(m.slot_lag_emb.weight[0]),
+        ))
         ro_persist = torch.stack((-m.drop_lag_emb.weight[0], torch.zeros_like(m.drop_lag_emb.weight[0])))
         x = F.gelu(
             m.event_object(dst) + m.event_relation(self.rel[0]) + m.event_time(timing)
@@ -76,17 +83,26 @@ class EmbeddingTests(unittest.TestCase):
         )
         pair_vec_0 = m.triple_sub_proj(self.ent[0]) * torch.tanh(m.triple_rel_proj(self.rel[0]))
         struct_c = (pair_vec_0 * m.triple_obj_proj(dst)).sum(dim=-1, keepdim=True) / (8.0 ** 0.5)
+        # Role 0 has 4 distinct triples in [self.snap, later]: (0,0,1) persists [1,1], (0,0,4) turns on [0,1], (2,0,1) & (2,0,3) [1,0]
+        role0_pers = m._radial_squash(((m.persist_lag_emb.weight[0] - m.turn_lag_emb.weight[0]) / 4.0).unsqueeze(0)).squeeze(0)
+        q_surv_0 = F.gelu(m.surv_q_sub(self.ent[0]) + m.surv_q_rel(self.rel[0]) + m.surv_q_persist(role0_pers))
+        h_surv = (
+            m.surv_h_time(timing) + m.surv_h_traj(traj) + m.surv_h_switch(switch)
+            + m.surv_h_surv(surv) + m.surv_h_load(load) + m.surv_h_ro_persist(ro_persist)
+        )
+        riv_c = torch.stack((h_surv[0] - h_surv[1], h_surv[1] - h_surv[0]))
+        surv_bi = ((q_surv_0 * (h_surv + m.surv_h_rival(riv_c))).sum(dim=-1, keepdim=True)) / (8.0 ** 0.5)
         amp = torch.sigmoid(
             m.same_amp_content(x) + m.same_amp_time(timing) + m.same_amp_traj(traj)
             + m.same_amp_surv(surv) + m.same_amp_switch(switch) + m.same_amp_load(load)
-            + m.same_amp_ro_persist(ro_persist) + struct_c
+            + m.same_amp_ro_persist(ro_persist) + m.surv_amp_scale(surv_bi) + struct_c
         )
         # Isotropic scalar binding preserves 0-degree spherical alignment with each candidate dst!
         self.assertEqual(amp.shape, (2, 1))
         rec_logits = (
             m.same_content_recency(x) + m.same_recency(timing) + m.same_traj_recency(traj)
             + m.same_switch_recency(switch) + m.same_surv_recency(surv) + m.same_load_recency(load)
-            + m.same_ro_persist_recency(ro_persist) + struct_c + mass.log()
+            + m.same_ro_persist_recency(ro_persist) + surv_bi + struct_c + mass.log()
         )
         recency = F.softmax(rec_logits, dim=0)
         torch.testing.assert_close(c["same"][0], (dst * amp * recency).sum(0))
@@ -120,7 +136,13 @@ class EmbeddingTests(unittest.TestCase):
         # `self.pairs[1]` is `[0, 2]`, so `c["same"][1]` is for subject 0, relation 2, object 4!
         pair_vec_02 = m.triple_sub_proj(self.ent[0]) * torch.tanh(m.triple_rel_proj(self.rel[2]))
         struct_024 = ((pair_vec_02 * m.triple_obj_proj(self.ent[4])).sum() / (8.0 ** 0.5)).unsqueeze(0)
-        amp = torch.sigmoid(m.same_amp_content(x) + m.same_amp_time(t_lag) + m.same_amp_traj(traj) + struct_024)
+        q_surv_02 = F.gelu(m.surv_q_sub(self.ent[0]) + m.surv_q_rel(self.rel[2]))
+        h_surv_024 = m.surv_h_time(t_lag) + m.surv_h_traj(traj)
+        surv_bi_024 = ((q_surv_02 * h_surv_024).sum() / (8.0 ** 0.5)).unsqueeze(0)
+        amp = torch.sigmoid(
+            m.same_amp_content(x) + m.same_amp_time(t_lag) + m.same_amp_traj(traj)
+            + m.surv_amp_scale(surv_bi_024) + struct_024
+        )
         # Competitive group softmax equals 1.0 on a unique historical target in (0, 2)!
         torch.testing.assert_close(c["same"][1], self.ent[4] * amp)
         # With a single historical target in (0, 2), exact unblurred pole 0 captures 0-degree isotropic ent[4] * (0.5 + 0.5 * amp) and excess poles h >= 1 are exactly zero!
@@ -174,6 +196,12 @@ class EmbeddingTests(unittest.TestCase):
             m.same_amp_switch.weight.zero_()
             m.same_amp_load.weight.zero_()
             m.same_amp_ro_persist.weight.zero_()
+            m.surv_h_time.weight.zero_()
+            m.surv_h_traj.weight.zero_()
+            m.surv_h_switch.weight.zero_()
+            m.surv_h_surv.weight.zero_()
+            m.surv_h_load.weight.zero_()
+            m.surv_h_ro_persist.weight.zero_()
             m.triple_obj_proj.weight.zero_()
         graphs = [self.snap, snapshot([(0, 0, 1), (0, 0, 4)])]
         dst = self.ent[[1, 4]]
@@ -396,16 +424,20 @@ class EmbeddingTests(unittest.TestCase):
         on_l = m.onset_lag_emb.weight[:1]
         sv_l = m.surv_lag_emb.weight[:1]
         traj_1 = slot_l[0] + on_l[0]
-        def triple_c(u_id, j_id, o_id, shared_partners):
-            sw = on_l[0] if shared_partners else torch.zeros_like(on_l[0])
-            ld = slot_l[0] if shared_partners else torch.zeros_like(slot_l[0])
+        def triple_c(u_id, j_id, o_id, n_other_partners: int):
+            if n_other_partners > 0:
+                sw = m._radial_squash((n_other_partners * on_l[0]).unsqueeze(0)).squeeze(0)
+                ld = m._radial_squash((math.log1p(n_other_partners) * slot_l[0]).unsqueeze(0)).squeeze(0)
+            else:
+                sw = torch.zeros_like(on_l[0])
+                ld = torch.zeros_like(slot_l[0])
             return F.gelu(
                 m.event_object(self.ent[o_id]) + m.event_relation(self.rel[j_id]) + m.event_time(lags[0])
                 + m.event_traj(traj_1) + m.event_switch(sw) + m.event_surv(sv_l[0]) + m.event_load(ld)
             )
-        c_015 = triple_c(0, 1, 5, True)
-        c_215 = triple_c(2, 1, 5, True)
-        c_315 = triple_c(3, 1, 5, True)
+        c_015 = triple_c(0, 1, 5, 2)
+        c_215 = triple_c(2, 1, 5, 2)
+        c_315 = triple_c(3, 1, 5, 2)
         w_015 = (0.5 + torch.sigmoid(m.peer_align_anchor(c_015))) / 3.0
         w_215 = (0.5 + torch.sigmoid(m.peer_align_anchor(c_215))) / 3.0
         w_315 = (0.5 + torch.sigmoid(m.peer_align_anchor(c_315))) / 3.0
@@ -422,11 +454,22 @@ class EmbeddingTests(unittest.TestCase):
         inv_sd = 8.0 ** -0.5
         g_7 = F.softmax(p_sharp * ((self.ent[7:8] * inv_sd) @ p_probes.T), dim=-1).squeeze(0)
         g_8 = F.softmax(p_sharp * ((self.ent[8:9] * inv_sd) @ p_probes.T), dim=-1).squeeze(0)
+        c_207 = triple_c(2, 0, 7, 0)
+        c_308 = triple_c(3, 0, 8, 0)
+        rb_7 = F.softplus(m.range_amp(c_207) + m.range_onset_proj(on_l[0]) + m.range_time_proj(lags[0]))
+        rb_8 = F.softplus(m.range_amp(c_308) + m.range_onset_proj(on_l[0]) + m.range_time_proj(lags[0]))
+        rng_gate_0 = torch.sigmoid(m.range_sector_sub(self.ent[0]) + m.range_sector_rel(self.rel[0]))
+        rng_scale_0 = rng_gate_0 / (rb_7 + rb_8)
+        rng_sec_num = rng_scale_0 * (
+            rb_7 * g_7.unsqueeze(-1) * self.ent[7].unsqueeze(0)
+            + rb_8 * g_8.unsqueeze(-1) * self.ent[8].unsqueeze(0)
+        )
+        rng_sec_den = rng_scale_0 * (rb_7 * g_7 + rb_8 * g_8)
         sec_num = compat_01 * w_015 * (
             w_215 * k_02 * g_7.unsqueeze(-1) * self.ent[7].unsqueeze(0)
             + w_315 * k_03 * g_8.unsqueeze(-1) * self.ent[8].unsqueeze(0)
-        )
-        sec_den = compat_01 * w_015 * (w_215 * k_02 * g_7 + w_315 * k_03 * g_8)
+        ) + rng_sec_num
+        sec_den = compat_01 * w_015 * (w_215 * k_02 * g_7 + w_315 * k_03 * g_8) + rng_sec_den
         expected_modes = m._radial_squash(sec_num / sec_den.unsqueeze(-1))
         expected_peer_ent = (sec_den.unsqueeze(-1) * expected_modes).sum(0) / sec_den.sum()
         torch.testing.assert_close(cm["peer_ent_mass"][0], sec_den)
