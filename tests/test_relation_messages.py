@@ -318,15 +318,17 @@ class EmbeddingTests(unittest.TestCase):
         step = ratk.read_object_memory(aux["object_memory"], self.pairs, rel, dyn, True)
         (
             h, r, history, temporal,
-            same, same_modes, cross, peer_aligned, range_aligned, activity,
+            same, same_modes, cross, peer_aligned, range_aligned, activity, role_signatures,
         ) = self.comp(
             ent, dyn, kernel, [early, late], self.pairs,
             relation_delta=aux["relation_delta"], object_step=step, return_aligned=True,
         )
+        sub_role_sig = role_signatures[self.pairs[:, 0]]
         decoder = self.ns["SphericalQueryDecoder"](8).double().eval()
         loss = -decoder(
             h, r, history, ent, temporal=temporal, same=same, same_modes=same_modes,
             cross=cross, peer=peer_aligned, range_aligned=range_aligned, activity=activity,
+            role_signatures=role_signatures, sub_role_sig=sub_role_sig,
         )[:, 4].mean()
         gradients = torch.autograd.grad(loss, (ent, rel, kernel, *self.comp.parameters(), *decoder.parameters()))
         for grad in gradients:
@@ -334,21 +336,69 @@ class EmbeddingTests(unittest.TestCase):
 
     def test_peer_aligned_and_range_aligned_exclude_query_subject_and_preserve_direction(self):
         m = self.comp
-        # Subject 0 shares anchor (rel 1, obj 5) with peer 2; peer 2 has target 7 on query relation 0!
-        # Subject 0 itself also has old target 1 on relation 0 (which must be excluded from range_aligned and peer_aligned!).
+        # Subject 0 shares anchor (rel 1, obj 5) with peers 2 and 3; peer 2 has target 7 and peer 3 has target 8 on rel 0.
+        # First verify single-peer exact 0-degree alignment in Role-Signature space Phi and exact leave-subject-out exclusion:
         snap_hist = snapshot([(0, 1, 5), (2, 1, 5), (2, 0, 7), (0, 0, 1)])
         k = self.ent.new_ones(4, 1)
         events = history_ops.collect_window_events([snap_hist], self.ent.device)
         c, _ = m._contexts(self.ent, self.rel, k, events, torch.tensor([[0, 0], [2, 0]]))
-        # For query (0, 0): peer 2 is the unique peer on (1, 5) and has unique target 7 on rel 0 -> 0-deg cosine with ent[7]!
-        cos_peer = F.cosine_similarity(c["peer_aligned"][0].unsqueeze(0), self.ent[7].unsqueeze(0)).item()
+        phi = c["role_signatures"]
+        # Every entity role signature lives on S_d (`||Phi_v||_2 = sqrt(d)`), and cold entities match `_base_role_signatures`!
+        torch.testing.assert_close(phi.norm(dim=1), self.ent.norm(dim=1))
+        base_phi = m._base_role_signatures(self.ent, True)
+        torch.testing.assert_close(phi[9], base_phi[9], atol=0, rtol=0)
+        # For query (0, 0): peer 2 is the unique peer on (1, 5) and has unique target 7 on rel 0 -> 0-deg cosine with Phi[7]!
+        cos_peer = F.cosine_similarity(c["peer_aligned"][0].unsqueeze(0), phi[7].unsqueeze(0)).item()
         self.assertAlmostEqual(cos_peer, 1.0, places=12)
-        # Leave-subject-out range_aligned for (0, 0) excludes (0, 0, 1) and sees only (2, 0, 7) -> 0-deg cosine with ent[7]!
-        cos_range_0 = F.cosine_similarity(c["range_aligned"][0].unsqueeze(0), self.ent[7].unsqueeze(0)).item()
+        # Leave-subject-out range_aligned for (0, 0) excludes (0, 0, 1) and sees only (2, 0, 7) -> 0-deg cosine with Phi[7]!
+        cos_range_0 = F.cosine_similarity(c["range_aligned"][0].unsqueeze(0), phi[7].unsqueeze(0)).item()
         self.assertAlmostEqual(cos_range_0, 1.0, places=12)
-        # Leave-subject-out range_aligned for (2, 0) excludes (2, 0, 7) and sees only (0, 0, 1) -> 0-deg cosine with ent[1]!
-        cos_range_2 = F.cosine_similarity(c["range_aligned"][1].unsqueeze(0), self.ent[1].unsqueeze(0)).item()
+        # Leave-subject-out range_aligned for (2, 0) excludes (2, 0, 7) and sees only (0, 0, 1) -> 0-deg cosine with Phi[1]!
+        cos_range_2 = F.cosine_similarity(c["range_aligned"][1].unsqueeze(0), phi[1].unsqueeze(0)).item()
         self.assertAlmostEqual(cos_range_2, 1.0, places=12)
+
+        # Second, verify factorized spherical kernel peer regression matches explicit `<psi(s), psi(p)>` Nadaraya-Watson formula!
+        snap_multi = snapshot([(0, 1, 5), (2, 1, 5), (3, 1, 5), (2, 0, 7), (3, 0, 8), (0, 0, 1)])
+        ev_multi = history_ops.collect_window_events([snap_multi], self.ent.device)
+        cm, _ = m._contexts(self.ent, self.rel, k, ev_multi, torch.tensor([[0, 0]]))
+        phi_m = cm["role_signatures"]
+        psi_raw = F.elu(m.peer_kernel_sig(phi_m) + m.peer_kernel_ent(self.ent)) + 1.0
+        psi = psi_raw / psi_raw.norm(dim=-1, keepdim=True)
+        # Explicit kernel weights between query subject 0 and peers p in {2, 3} on shared anchor (1, 5):
+        ts = history_ops.build_triple_structure_from_events(ev_multi, 1, len(self.ent), m.num_rels)
+        keys_m = ts[0].tolist()
+        # Reconstruct exact content & anchor weights from unique triples
+        idx_map = {(u // (4 * 10), (u // 10) % 4, u % 10): idx for idx, u in enumerate(keys_m)}
+        lags = m.lag_emb.weight[:1]
+        slot_l = m.slot_lag_emb.weight[:1]
+        on_l = m.onset_lag_emb.weight[:1]
+        sv_l = m.surv_lag_emb.weight[:1]
+        traj_1 = slot_l[0] + on_l[0]
+        # On (1, 5), subjects {0, 2, 3} all appear at slot 0, so each sees 2 other partners -> switch = on_l[0], load = slot_l[0]
+        def triple_c(u_id, j_id, o_id, shared_partners):
+            sw = on_l[0] if shared_partners else torch.zeros_like(on_l[0])
+            ld = slot_l[0] if shared_partners else torch.zeros_like(slot_l[0])
+            return F.gelu(
+                m.event_object(self.ent[o_id]) + m.event_relation(self.rel[j_id]) + m.event_time(lags[0])
+                + m.event_traj(traj_1) + m.event_switch(sw) + m.event_surv(sv_l[0]) + m.event_load(ld)
+            )
+        c_015 = triple_c(0, 1, 5, True)
+        c_215 = triple_c(2, 1, 5, True)
+        c_315 = triple_c(3, 1, 5, True)
+        c_207 = triple_c(2, 0, 7, False)
+        c_308 = triple_c(3, 0, 8, False)
+        w_015 = torch.sigmoid(m.peer_align_anchor(c_015))
+        w_215 = torch.sigmoid(m.peer_align_anchor(c_215))
+        w_315 = torch.sigmoid(m.peer_align_anchor(c_315))
+        beta_207 = torch.sigmoid(m.same_amp_content(c_207) + m.same_amp_time(lags[0]) + m.same_amp_traj(traj_1) + m.same_amp_surv(sv_l[0]))
+        beta_308 = torch.sigmoid(m.same_amp_content(c_308) + m.same_amp_time(lags[0]) + m.same_amp_traj(traj_1) + m.same_amp_surv(sv_l[0]))
+        k_02 = (psi[0] * psi[2]).sum()
+        k_03 = (psi[0] * psi[3]).sum()
+        read_expected = (w_215 * k_02 * (beta_207 * phi_m[7]) + w_315 * k_03 * (beta_308 * phi_m[8])) / (w_215 * k_02 + w_315 * k_03)
+        res_len = (read_expected.norm() / (8.0 ** 0.5)).clamp_max(1.0)
+        compat_01 = torch.sigmoid(m.peer_align_msg(m.peer_align_receiver(self.rel[0]).sigmoid() * m.peer_align_sender(self.rel[1])))
+        expected_peer = compat_01 * w_015 * res_len * read_expected
+        torch.testing.assert_close(cm["peer_aligned"][0], expected_peer)
 
     def test_isotropic_same_and_partner_switch_preserve_direction_and_unseen_identity(self):
         # 1. Isotropic Same mode preserves 0-degree alignment with candidate on S_d
@@ -452,15 +502,24 @@ class EmbeddingTests(unittest.TestCase):
         peer = decode.call_args.kwargs["peer"]
         range_aligned = decode.call_args.kwargs["range_aligned"]
         activity = decode.call_args.kwargs["activity"]
+        role_signatures = decode.call_args.kwargs["role_signatures"]
+        sub_role_sig = decode.call_args.kwargs["sub_role_sig"]
+        torch.testing.assert_close(sub_role_sig, role_signatures[[0, 5]])
         self.assertTrue(same[0].norm() > 0)
         self.assertFalse(same[1].any())
         self.assertTrue(same_modes[0].norm() > 0)
         self.assertFalse(same_modes[1].any())
-        modes, log_w, _ = model.ent_decoder.compose_modes(
+        modes, log_w, _, q_ind_sig = model.ent_decoder.compose_modes(
             subject, relation, history, temporal=temporal, same=same, same_modes=same_modes,
             cross=cross, peer=peer, range_aligned=range_aligned, activity=activity,
+            role_signatures=role_signatures, sub_role_sig=sub_role_sig, return_sig_query=True,
         )
-        mode_logits = torch.einsum("qhd,vd->qhv", modes, entities) / 8**.5
+        point_logits = torch.einsum("qhd,vd->qhv", modes, entities) / 8**.5
+        sig_pad = torch.cat((
+            point_logits.new_zeros(len(subject), modes.size(1) - 1, len(entities)),
+            ((q_ind_sig @ role_signatures.T) / 8**.5).unsqueeze(1),
+        ), dim=1)
+        mode_logits = point_logits + sig_pad
         reference = torch.logsumexp(mode_logits + log_w.unsqueeze(-1), dim=1).log_softmax(1)[[0, 0, 0, 1]]
         torch.testing.assert_close(full, reference)
         altered = q.clone()
@@ -524,29 +583,44 @@ class EmbeddingTests(unittest.TestCase):
         torch.testing.assert_close(q_zero_cross, q_no_cross_act)
         self.assertFalse(torch.allclose(q_cross[:2], q_no_cross_act[:2]))
         torch.testing.assert_close(q_cross[2], q_no_cross_act[2], atol=1e-12, rtol=0)
-        # Dedicated Inductive vMF mode boosts peer/range candidates without shifting Same mode vectors!
-        peer_vec = torch.stack((ent[2], ent[4], ent[9]))
-        range_vec = torch.stack((ent[6], ent[8], ent[9]))
+        # Dedicated Dual-Space Inductive vMF mode boosts peer/range candidates in Phi space without shifting Same mode vectors!
+        phi = self.ns["spherical_project"](torch.randn(12, 8, dtype=torch.double))
+        sub_phi = phi[[0, 3, 7]]
+        peer_vec = torch.stack((phi[2], phi[4], phi[9]))
+        range_vec = torch.stack((phi[6], phi[8], phi[9]))
         same_modes = torch.zeros(3, dec.num_same_modes, 8, dtype=torch.double)
         same_modes[0, 0] = ent[5]
         same_modes[0, 1] = ent[6]
-        modes_ind, lw_ind, q_same_ind = dec.compose_modes(
+        modes_ind, lw_ind, q_same_ind, q_sig_ind = dec.compose_modes(
             sub, rel, hist, temporal=temp, same=same, same_modes=same_modes, cross=cross,
             peer=peer_vec, range_aligned=range_vec, activity=act,
+            role_signatures=phi, sub_role_sig=sub_phi, return_sig_query=True,
         )
-        # `q_same_single` (`q_same_ind`) stays completely unpolluted by `peer_vec` / `range_vec`!
+        # `q_same_single` (`q_same_ind`) stays completely unpolluted by `peer_vec`, `range_vec`, and `phi`!
         torch.testing.assert_close(q_same_ind, q_cross)
         self.assertEqual(modes_ind.size(1), dec.num_same_modes + 2)
         self.assertEqual(lw_ind.size(1), dec.num_same_modes + 2)
-        # Row 2 has `peer_vec[2] == range_vec[2] == same[2] == ent[9]`, so orthogonal projection zeroes `ind_delta`!
+        self.assertEqual(q_sig_ind.shape, (3, 8))
         base_2 = dec._non_same_base(
             sub[2:3], rel[2:3], hist[2:3], temporal=temp[2:3], same=same[2:3], cross=cross[2:3], activity=act[2:3]
         )[0].squeeze(0)
         torch.testing.assert_close(modes_ind[2, -1], base_2, atol=1e-12, rtol=0)
-        # When Same is inactive (row 1: same=0, same_modes=0), multi-mode vMF collapses identically to single-mode!
-        scores_vmf = dec(sub, rel, hist, ent, temporal=temp, same=same, same_modes=same_modes,
-                         cross=cross, peer=peer_vec, range_aligned=range_vec, activity=act)
-        scores_single_mode = dec(sub, rel, hist, ent, temporal=temp, same=same, same_modes=None,
-                                 cross=cross, peer=peer_vec, range_aligned=range_vec, activity=act)
+        # Dual-space batch independence and exact single-mode collapse when Same has <= 1 distinct target!
+        scores_vmf = dec(
+            sub, rel, hist, ent, temporal=temp, same=same, same_modes=same_modes,
+            cross=cross, peer=peer_vec, range_aligned=range_vec, activity=act,
+            role_signatures=phi, sub_role_sig=sub_phi,
+        )
+        scores_vmf_row0 = dec(
+            sub[:1], rel[:1], hist[:1], ent, temporal=temp[:1], same=same[:1], same_modes=same_modes[:1],
+            cross=cross[:1], peer=peer_vec[:1], range_aligned=range_vec[:1], activity=act[:1],
+            role_signatures=phi, sub_role_sig=sub_phi[:1],
+        )
+        torch.testing.assert_close(scores_vmf[:1], scores_vmf_row0)
+        scores_single_mode = dec(
+            sub, rel, hist, ent, temporal=temp, same=same, same_modes=None,
+            cross=cross, peer=peer_vec, range_aligned=range_vec, activity=act,
+            role_signatures=phi, sub_role_sig=sub_phi,
+        )
         torch.testing.assert_close(scores_vmf[1], scores_single_mode[1])
         self.assertFalse(torch.allclose(scores_vmf[0], scores_single_mode[0]))
