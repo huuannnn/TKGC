@@ -414,8 +414,8 @@ class Trainer:
 
                 col_ids = torch.arange(num_cand, device=pair_scores.device)
                 rank_chunks = []
-                for st in range(0, n_q, 2048):
-                    ed = min(st + 2048, n_q)
+                for st in range(0, n_q, 512):
+                    ed = min(st + 512, n_q)
                     ps_c = masked_ps[q_to_pair[st:ed]]
                     ts_c = target_scores[st:ed].unsqueeze(1)
                     ties_before = (ps_c == ts_c) & (col_ids < targets[st:ed, None])

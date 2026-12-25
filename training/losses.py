@@ -145,6 +145,36 @@ class TrueAnswerMasker:
         return cls.exclude(scores, rows, candidates)
 
 
+class _ChunkedRowLogSumExp64(torch.autograd.Function):
+    """Exact FP64 row-wise `logsumexp(pair_scores.to(float64), dim=-1)` without materializing `(P, |V|) float64`."""
+
+    @staticmethod
+    def forward(ctx, pair_scores: torch.Tensor, chunk_rows: int = 512) -> torch.Tensor:
+        num_pairs = pair_scores.size(0)
+        chunks = []
+        for st in range(0, num_pairs, chunk_rows):
+            ed = min(st + chunk_rows, num_pairs)
+            chunks.append(torch.logsumexp(pair_scores[st:ed].to(torch.float64), dim=-1))
+        lse64 = torch.cat(chunks, dim=0) if len(chunks) > 1 else chunks[0]
+        ctx.save_for_backward(pair_scores, lse64)
+        ctx.chunk_rows = chunk_rows
+        return lse64
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        pair_scores, lse64 = ctx.saved_tensors
+        chunk_rows = ctx.chunk_rows
+        num_pairs = pair_scores.size(0)
+        grad_chunks = []
+        for st in range(0, num_pairs, chunk_rows):
+            ed = min(st + chunk_rows, num_pairs)
+            p_c = (pair_scores[st:ed].to(torch.float64) - lse64[st:ed].unsqueeze(-1)).exp()
+            g_c = (grad_output[st:ed].to(torch.float64).unsqueeze(-1) * p_c).to(pair_scores.dtype)
+            grad_chunks.append(g_c)
+        grad_ps = torch.cat(grad_chunks, dim=0) if len(grad_chunks) > 1 else grad_chunks[0]
+        return grad_ps, None
+
+
 class PredictionNLL(nn.Module):
     """One full-domain prediction per distinct pair, filtered independently per answer."""
 
@@ -168,17 +198,20 @@ class PredictionNLL(nn.Module):
     ) -> torch.Tensor:
         """Clone-free exact categorical NLL `-log P(o_i | q_i)` normalized over `D_i = {o_i} U Neg(q_i)`.
 
-        Computes the full-row log-partition `lse_all64` in `float64` so `sum_v exp(score_v - lse_all64) == 1`
-        to `1e-16` precision (eliminating `float32` `log_softmax` rounding drift), and falls back to an exact
-        masked sub-row `logsumexp` whenever `rem_ratio64 <= 1e-4` (`> 99.99%` mass on `A_t(s, r)`).
+        Computes the full-row log-partition `lse_all64` in `float64` in row chunks (without materializing a
+        full `(P, |V|) float64` tensor) so `sum_v exp(score_v - lse_all64) == 1` to `1e-16` precision, and falls
+        back to an exact masked sub-row `logsumexp` whenever `rem_ratio64 <= 1e-4` (`> 99.99%` mass on `A_t(s, r)`).
         """
         n_q = targets.size(0)
         if n_q == 0:
             return pair_scores.new_empty(0)
         num_pairs, num_ent = pair_scores.shape
-        scores64 = pair_scores.to(torch.float64)
-        lse_all64 = torch.logsumexp(scores64, dim=-1) if lse_all is None else lse_all.to(torch.float64)
-        pos_q64 = scores64[q_to_pair, targets]
+        lse_all64 = (
+            _ChunkedRowLogSumExp64.apply(pair_scores, 512)
+            if lse_all is None
+            else lse_all.to(torch.float64)
+        )
+        pos_q64 = pair_scores[q_to_pair, targets].to(torch.float64)
         if p_ans.numel() == 0:
             lse_q0 = lse_all64[q_to_pair]
             out64 = torch.where(
@@ -195,7 +228,7 @@ class PredictionNLL(nn.Module):
         else:
             u_p, u_o = p_ans, o_ans
 
-        m_diff64 = scores64[u_p, u_o] - lse_all64[u_p]
+        m_diff64 = pair_scores[u_p, u_o].to(torch.float64) - lse_all64[u_p]
         m_exp64 = m_diff64.exp()
         sum_mask_ratio64 = m_exp64.new_zeros(num_pairs).index_add(0, u_p, m_exp64)
         rem_ratio64 = 1.0 - sum_mask_ratio64
@@ -211,11 +244,19 @@ class PredictionNLL(nn.Module):
         if fb_pids.numel():
             p_to_fb = torch.full((num_pairs,), -1, device=pair_scores.device, dtype=torch.long)
             p_to_fb = p_to_fb.index_copy(0, fb_pids, torch.arange(fb_pids.numel(), device=pair_scores.device))
-            sub_ps64 = scores64[fb_pids]
             mp_fb = p_to_fb[u_p]
             keep_m = mp_fb >= 0
-            sub_ps64 = TrueAnswerMasker.exclude(sub_ps64, mp_fb[keep_m], u_o[keep_m])
-            lse_fb64 = torch.logsumexp(sub_ps64, dim=-1)
+            fb_rows_all = mp_fb[keep_m]
+            fb_cols_all = u_o[keep_m]
+            fb_chunks = []
+            for st in range(0, fb_pids.numel(), 256):
+                ed = min(st + 256, fb_pids.numel())
+                sub_ps64 = pair_scores[fb_pids[st:ed]].to(torch.float64)
+                in_c = (fb_rows_all >= st) & (fb_rows_all < ed)
+                if bool(in_c.any()):
+                    sub_ps64 = TrueAnswerMasker.exclude(sub_ps64, fb_rows_all[in_c] - st, fb_cols_all[in_c])
+                fb_chunks.append(torch.logsumexp(sub_ps64, dim=-1))
+            lse_fb64 = torch.cat(fb_chunks, dim=0) if len(fb_chunks) > 1 else fb_chunks[0]
             lse_neg64 = lse_neg64.index_copy(0, fb_pids, lse_fb64)
 
         lse_q64 = lse_neg64[q_to_pair]
