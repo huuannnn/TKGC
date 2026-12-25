@@ -168,25 +168,25 @@ class PredictionNLL(nn.Module):
     ) -> torch.Tensor:
         """Clone-free exact categorical NLL `-log P(o_i | q_i)` normalized over `D_i = {o_i} U Neg(q_i)`.
 
-        Uses exact `float64` partition subtraction for `Neg(q_i) = E \\ A_t(s_i, r_i)`:
-            `lse_neg[p] = lse_all[p] + log(1 - sum_{o in M_p} exp(pair_scores[p, o] - lse_all[p]))`,
-        and evaluates `-log P(o_i | D_i) = log(exp(pos_q) + exp(lse_neg)) - pos_q`,
-        falling back to a sub-row `logsumexp` only for rare pairs with `rem_ratio64 <= 1e-11`.
+        Computes the full-row log-partition `lse_all64` in `float64` so `sum_v exp(score_v - lse_all64) == 1`
+        to `1e-16` precision (eliminating `float32` `log_softmax` rounding drift), and falls back to an exact
+        masked sub-row `logsumexp` whenever `rem_ratio64 <= 1e-4` (`> 99.99%` mass on `A_t(s, r)`).
         """
         n_q = targets.size(0)
         if n_q == 0:
             return pair_scores.new_empty(0)
         num_pairs, num_ent = pair_scores.shape
-        if lse_all is None:
-            lse_all = torch.logsumexp(pair_scores, dim=-1)
-        pos_q = pair_scores[q_to_pair, targets]
+        scores64 = pair_scores.to(torch.float64)
+        lse_all64 = torch.logsumexp(scores64, dim=-1) if lse_all is None else lse_all.to(torch.float64)
+        pos_q64 = scores64[q_to_pair, targets]
         if p_ans.numel() == 0:
-            lse_q0 = lse_all[q_to_pair]
-            return torch.where(
+            lse_q0 = lse_all64[q_to_pair]
+            out64 = torch.where(
                 torch.isfinite(lse_q0),
-                lse_q0 - pos_q,
-                pos_q.new_zeros(pos_q.shape),
+                lse_q0 - pos_q64,
+                pos_q64.new_zeros(pos_q64.shape),
             )
+            return out64.to(pair_scores.dtype)
 
         if not assume_unique_mask:
             u_keys = torch.unique(p_ans * num_ent + o_ans)
@@ -195,35 +195,36 @@ class PredictionNLL(nn.Module):
         else:
             u_p, u_o = p_ans, o_ans
 
-        lse_all64 = lse_all.to(torch.float64)
-        m_diff64 = pair_scores[u_p, u_o].to(torch.float64) - lse_all64[u_p]
+        m_diff64 = scores64[u_p, u_o] - lse_all64[u_p]
         m_exp64 = m_diff64.exp()
         sum_mask_ratio64 = m_exp64.new_zeros(num_pairs).index_add(0, u_p, m_exp64)
         rem_ratio64 = 1.0 - sum_mask_ratio64
-        lse_neg = lse_all + rem_ratio64.clamp_min(1e-30).log().to(pair_scores.dtype)
+        lse_neg64 = lse_all64 + rem_ratio64.clamp_min(1e-30).log()
 
         with torch.no_grad():
             has_mask = torch.zeros(num_pairs, device=pair_scores.device, dtype=torch.bool)
             has_mask = has_mask.index_fill(0, u_p, True)
-            need_fb = has_mask & (rem_ratio64.detach() <= 1e-11)
+            tol = 1e-11 if pair_scores.dtype == torch.float64 else 1e-4
+            need_fb = has_mask & (rem_ratio64.detach() <= tol)
 
         fb_pids = torch.where(need_fb)[0]
         if fb_pids.numel():
             p_to_fb = torch.full((num_pairs,), -1, device=pair_scores.device, dtype=torch.long)
             p_to_fb = p_to_fb.index_copy(0, fb_pids, torch.arange(fb_pids.numel(), device=pair_scores.device))
-            sub_ps = pair_scores[fb_pids]
+            sub_ps64 = scores64[fb_pids]
             mp_fb = p_to_fb[u_p]
             keep_m = mp_fb >= 0
-            sub_ps = TrueAnswerMasker.exclude(sub_ps, mp_fb[keep_m], u_o[keep_m])
-            lse_fb = torch.logsumexp(sub_ps, dim=-1)
-            lse_neg = lse_neg.index_copy(0, fb_pids, lse_fb)
+            sub_ps64 = TrueAnswerMasker.exclude(sub_ps64, mp_fb[keep_m], u_o[keep_m])
+            lse_fb64 = torch.logsumexp(sub_ps64, dim=-1)
+            lse_neg64 = lse_neg64.index_copy(0, fb_pids, lse_fb64)
 
-        lse_q = lse_neg[q_to_pair]
-        return torch.where(
-            torch.isfinite(lse_q),
-            torch.logaddexp(pos_q, lse_q) - pos_q,
-            pos_q.new_zeros(pos_q.shape),
+        lse_q64 = lse_neg64[q_to_pair]
+        out64 = torch.where(
+            torch.isfinite(lse_q64),
+            torch.logaddexp(pos_q64, lse_q64) - pos_q64,
+            pos_q64.new_zeros(pos_q64.shape),
         )
+        return out64.to(pair_scores.dtype)
 
     def forward(self, ent_score, rel_score, target_quads, auxiliary=None):
         aux = auxiliary if auxiliary is not None else {}
@@ -233,13 +234,8 @@ class PredictionNLL(nn.Module):
             if self.mask_true_answers:
                 rows, cols, _, _ = TrueAnswerMasker.cached_pair_answer_masks(
                     target_quads, inverse, include_relations=False)
-                lse_known = (
-                    scores.new_zeros(scores.size(0))
-                    if aux.get("entity_scores_are_log_probs")
-                    else None
-                )
                 per_query = self._pair_masked_nll(
-                    scores, inverse, target, rows, cols, lse_all=lse_known, assume_unique_mask=True)
+                    scores, inverse, target, rows, cols, assume_unique_mask=True)
             else:
                 per_query = -scores[inverse, target]
         elif self.mask_true_answers:

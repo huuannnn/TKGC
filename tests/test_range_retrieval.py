@@ -186,6 +186,40 @@ class FunctionalModelTests(unittest.TestCase):
         grad, = torch.autograd.grad(masked[torch.isfinite(masked)].sum(), scores)
         torch.testing.assert_close(grad, torch.tensor([[1., 0., 1.], [1., 1., 0.]]))
 
+    def test_pair_masked_nll_matches_dense_across_saturated_float32_peaks(self):
+        from training.losses import PredictionNLL
+        with torch.random.fork_rng():
+            torch.manual_seed(42)
+            loss_fn = PredictionNLL({'mask_true_answers': True})
+            for peak in (15.0, 26.05, 34.321, 60.0):
+                logits = torch.randn(3, 512, dtype=torch.float32) * 2.0
+                logits[0, :5] = peak + torch.randn(5) * 0.3
+                logits[0, 5] = 10.0
+                logits[1, :8] = peak + torch.randn(8) * 0.1
+                logits[1, 8] = 0.0
+                logits[2, 0] = peak
+
+                lf = logits.clone().detach().requires_grad_(True)
+                lr = logits.clone().detach().requires_grad_(True)
+                sf = torch.log_softmax(lf, dim=-1)
+                sr = torch.log_softmax(lr, dim=-1)
+                sf.retain_grad()
+                sr.retain_grad()
+
+                q_rows = [[0, 0, i, 1] for i in range(6)] + [[1, 0, i, 1] for i in range(9)] + [[2, 0, 0, 1]]
+                quads = torch.tensor(q_rows, dtype=torch.long)
+                loss_pair, _ = loss_fn(None, None, quads, {
+                    'pair_ent_score': sf,
+                    'q_to_pair': quads[:, 0],
+                    'entity_scores_are_log_probs': True,
+                })
+                loss_pair.backward()
+                loss_dense, _ = loss_fn(sr[quads[:, 0]], None, quads)
+                loss_dense.backward()
+                torch.testing.assert_close(loss_pair, loss_dense, atol=1e-5, rtol=1e-5)
+                torch.testing.assert_close(sf.grad, sr.grad, atol=1e-5, rtol=1e-5)
+                torch.testing.assert_close(lf.grad, lr.grad, atol=1e-5, rtol=1e-5)
+
 
 class SnapshotReuseTests(unittest.TestCase):
     def setUp(self):
