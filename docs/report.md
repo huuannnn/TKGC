@@ -107,11 +107,11 @@ $$
 
 Thực thể chưa xuất hiện trong cả hai cửa sổ có $\tilde E_i=E_i^0$ ($\delta_i^0=0$) nên giữ nguyên $E_i^*=E_i^0$.
 
-### 4.2. Phổ vai trò trực giao trên mặt cầu, chữ ký sống sót điều kiện hóa theo quan hệ và ba nguồn thông tin lịch sử
+### 4.2. Phổ vai trò trực giao trên mặt cầu, điều biến dấu sống sót cấp quan hệ và ba nguồn thông tin lịch sử
 
 Vector $\ell_{i(\tau)}$ mã hóa vị trí của đồ thị trong cửa sổ, với chỉ số 0 ứng với đồ thị gần nhất. Mỗi bộ ba phân biệt $(u,j,o)$ trong cửa sổ có chỉ báo hiện diện nhị phân $p_{ujo}(\tau)\in\{0,1\}$ tại khe $\tau$ ($p_{ujo}(-1)=0$), tập thời điểm xuất hiện $T_{ujo}$, khối lượng nhân thời gian $w_{ujo}=\sum_{\tau\in T_{ujo}}K_j(\tau)$ và biểu diễn độ trễ có trọng số nhân $a_{ujo}=\sum_{\tau\in T_{ujo}}K_j(\tau)\ell_{i(\tau)}$.
 
-Để phân biệt ứng viên đang hoạt động liên tục đến sát thời điểm truy vấn với ứng viên cũ đã chuyển đối tác hoặc đứt quãng mà không làm loãng cảnh báo chuyển đối tác hay bậc hoạt động khi $N_{-u,jo}$ lớn, mô hình trích xuất khởi phát $p_{ujo}^+(\tau)=p_{ujo}(\tau)(1-p_{ujo}(\tau-1))$, chấm dứt $p_{ujo}^-(\tau)=p_{ujo}(\tau-1)(1-p_{ujo}(\tau))$, tự duy trì bước kề $p_{ujo}^{\rm pers}(\tau)=p_{ujo}(\tau)p_{ujo}(\tau-1)$ ($\tau\ge 1$) và tích hậu tố duy trì liên tục đến bước gần nhất $p_{ujo}^{\rm surv}(\tau)=\prod_{s=\tau}^{H-1}p_{ujo}(s)$, đồng thời tính ba đại lượng loại trừ chủ thể trên các chủ thể khác $u'\ne u$ cùng chia sẻ $(j,o)$ gồm tổng khởi phát co bán kính $q_{-u,jo}^{\rm sw}$, tải đồng hoạt động bảo toàn bậc logarit $q_{-u,jo}^{\rm load}$ và chữ ký sống sót nội tại của đích $q_{-u,jo}^{\rm ro}$:
+Để phân biệt ứng viên đang hoạt động liên tục đến sát thời điểm truy vấn với ứng viên cũ đã đứt quãng hoặc thuộc đích có tần suất luân chuyển cao, mô hình trích xuất khởi phát $p_{ujo}^+(\tau)=p_{ujo}(\tau)(1-p_{ujo}(\tau-1))$, chấm dứt $p_{ujo}^-(\tau)=p_{ujo}(\tau-1)(1-p_{ujo}(\tau))$, tự duy trì bước kề $p_{ujo}^{\rm pers}(\tau)=p_{ujo}(\tau)p_{ujo}(\tau-1)$ ($\tau\ge 1$) và tích hậu tố duy trì liên tục đến bước gần nhất $p_{ujo}^{\rm surv}(\tau)=\prod_{s=\tau}^{H-1}p_{ujo}(s)$, đồng thời tính ba đại lượng chuẩn hóa trung bình loại trừ chủ thể trên các chủ thể khác $u'\ne u$ cùng chia sẻ $(j,o)$ gồm vector chuyển đối tác $q_{-u,jo}^{\rm sw}$, vector tải đồng hoạt động $q_{-u,jo}^{\rm load}$ và chữ ký sống sót nội tại của đích $q_{-u,jo}^{\rm ro}$:
 
 $$
 z_{ujo}^{\rm slot}=\sum_\tau p_{ujo}(\tau)\,\ell_{i(\tau)}^{\rm slot},\qquad
@@ -126,9 +126,7 @@ z_{ujo}^{\rm ro}=\sum_{\tau=1}^{H-1}p_{ujo}^{\rm pers}(\tau)\,\ell_{i(\tau)}^{\r
 $$
 
 $$
-q_{-u,jo}^{\rm sw}=\begin{cases}S\!\Big(\sum_{u'\ne u:\,T_{u'jo}\ne\varnothing}z_{u'jo}^{\rm on}\Big),& N_{-u,jo}>0,\\ 0,& N_{-u,jo}=0,\end{cases}\qquad
-q_{-u,jo}^{\rm load}=\begin{cases}S\!\Big(\dfrac{\log(1+N_{-u,jo})}{N_{-u,jo}}\sum_{u'\ne u:\,T_{u'jo}\ne\varnothing}z_{u'jo}^{\rm slot}\Big),& N_{-u,jo}>0,\\ 0,& N_{-u,jo}=0,\end{cases}\qquad
-q_{-u,jo}^{\rm ro}=\begin{cases}\dfrac{1}{N_{-u,jo}}\sum_{u'\ne u:\,T_{u'jo}\ne\varnothing}z_{u'jo}^{\rm ro},& N_{-u,jo}>0,\\ 0,& N_{-u,jo}=0,\end{cases}
+\big(q_{-u,jo}^{\rm sw},\,q_{-u,jo}^{\rm load},\,q_{-u,jo}^{\rm ro}\big)=\begin{cases}\dfrac{1}{N_{-u,jo}}\sum_{u'\ne u:\,T_{u'jo}\ne\varnothing}\big(z_{u'jo}^{\rm on},\,z_{u'jo}^{\rm slot},\,z_{u'jo}^{\rm ro}\big),& N_{-u,jo}>0,\\ (0,0,0),& N_{-u,jo}=0,\end{cases}
 $$
 
 $$
@@ -150,14 +148,10 @@ $$
 
 Cạnh trùng trong cùng một đồ thị chỉ đặt một chỉ báo hiện diện. Hệ số truyền ngữ cảnh từ quan hệ $j$ sang $r$ là $m_{rj}=L_m(L_s(R_j(t))\odot\sigma(L_t(R_r(t))))$.
 
-**Same, tương tác sống sót song tuyến theo quan hệ–đối thủ và gán trực tiếp cực ứng viên không pha trộn ($M=84$).** Vì hướng tác động của độ dài chuỗi duy trì, bậc hoạt động và khởi phát đối tác khác có thể đảo dấu hoàn toàn giữa các quan hệ thuận/nghịch đảo, mô hình tính trạng thái sống sót ứng viên $h_{sro}^{\rm surv}$, độ tương phản đối thủ cùng nhóm $h_{sro}^{\rm riv}=h_{sro}^{\rm surv}-\frac{1}{k_q-1}\sum_{o'\ne o}h_{sro'}^{\rm surv}$ ($h_{sro}^{\rm riv}=0$ khi $k_q=1$) và điểm tương thích sống sót song tuyến điều kiện hóa theo cặp–quan hệ $\psi_{sro}^{\rm surv}$ bên cạnh tương thích cấu trúc $\chi_{sro}=\frac{1}{\sqrt d}\langle L_{\chi,s}(E_s^*)\odot\tanh(L_{\chi,r}(R_r(t))),\,W_{\chi,o}E_o^*\rangle$:
+**Same, điều biến dấu sống sót thuần cấp quan hệ và gán trực tiếp cực ứng viên không pha trộn ($M=84$).** Vì hướng tác động của độ dài chuỗi duy trì, tải đối tác và khởi phát đối tác khác có thể đảo dấu hoàn toàn giữa các quan hệ thuận/nghịch đảo trong khi việc phụ thuộc vào định danh cá nhân chủ thể dễ gây khớp quá mức, mô hình điều biến dấu sống sót thuần theo trạng thái và chữ ký bền bỉ của quan hệ $g_r^{\rm surv}=\tanh\big(L_{\psi,r}(R_r(t))+W_{\psi,p}v_r^{\rm pers}\big)\in(-1,1)^d$ trên vector quỹ đạo $h_{sro}^{\rm surv}=W_{h,\tau}a_{sro}+W_{h,z}z_{sro}+W_{h,{\rm sw}}q_{-s,ro}^{\rm sw}+W_{h,{\rm surv}}z_{sro}^{\rm surv}+W_{h,{\rm load}}q_{-s,ro}^{\rm load}+W_{h,{\rm ro}}q_{-s,ro}^{\rm ro}$ bên cạnh tương thích cấu trúc $\chi_{sro}=\frac{1}{\sqrt d}\langle L_{\chi,s}(E_s^*)\odot\tanh(L_{\chi,r}(R_r(t))),\,W_{\chi,o}E_o^*\rangle$:
 
 $$
-q_{sr}^{\rm surv}=\operatorname{GELU}\big(L_{\psi,s}(E_s^*)+L_{\psi,r}(R_r(t))+W_{\psi,p}v_r^{\rm pers}\big),\qquad
-\psi_{sro}^{\rm surv}=\frac{1}{\sqrt d}\big\langle q_{sr}^{\rm surv},\,h_{sro}^{\rm surv}+W_{\psi,{\rm riv}}h_{sro}^{\rm riv}\big\rangle,
-$$
-
-$$
+\psi_{sro}^{\rm surv}=\frac{1}{\sqrt d}\langle g_r^{\rm surv},\,h_{sro}^{\rm surv}\rangle,\qquad
 \eta_{sro}^{(0)}=w_{\rho,c}^\top c_{sro}+w_\rho^\top a_{sro}+w_{\rho,z}^\top z_{sro}+w_{\rho,{\rm sw}}^\top q_{-s,ro}^{\rm sw}+w_{\rho,{\rm surv}}^\top z_{sro}^{\rm surv}+w_{\rho,{\rm load}}^\top q_{-s,ro}^{\rm load}+w_{\rho,{\rm ro}}^\top q_{-s,ro}^{\rm ro}+\psi_{sro}^{\rm surv}+\chi_{sro}+\log w_{sro},
 $$
 
@@ -176,7 +170,7 @@ H_C=\sum_{j\ne r}m_{rj}\odot\sum_{o:T_{sjo}\ne\varnothing}w_{sjo}\,c_{sjo},\qqua
 H_C^{\rm align}=\sum_{j\ne r}T_{rj}^{\rm align}\odot\sum_{o:T_{sjo}\ne\varnothing}w_{sjo}\,\hat e_{sjo}.
 $$
 
-**Peer, luồng chuyển dịch đích Markov và phân khu đa cực miền đích trên $E^*$.** Trong không gian ngữ cảnh, kênh cộng tác cùng vai trò $(s,j,a),(p,j,a),(p,j,b)$ ($p\ne s,b\ne a$) tạo tổng chuẩn hóa $H_P$. Để suy diễn quy nạp cho cả truy vấn đích mới (`new_tail`) lẫn cặp chưa xuất hiện có chủ thể lạnh trong cửa sổ (`unseen_pair`), mô hình kết hợp trong số học chính xác kép (`float64`) ba nguồn cực trực giao trên cùng khung $M_p=8$ khu vực của $E^*$ mà không phát sinh thêm phép nhân ma trận ở bộ giải mã: (i) hồi quy nhân đồng cấp dọc $(s,j,a)\leftarrow(p,j,a)\rightarrow(p,r,o)$ ($p\ne s$) tạo ước lượng vai trò $\tilde p_q$ trên $\Phi$ và $M_p$ khu vực cực trên $E^*$; (ii) luồng chuyển dịch đích cùng quan hệ $(s,r,a_{\rm old})\leftarrow(p,r,a_{\rm old})\rightsquigarrow(p,r,o_{\rm new})$ ($p\ne s$); và (iii) **phân khu $M_p$ cực miền đích nhạy khởi phát loại trừ chủ thể** được chuẩn hóa khối lượng đơn vị và điều tiết bởi cổng $\lambda_q^{\rm rng}=\sigma(L_{{\rm rng},s}(E_s^*)+W_{{\rm rng},r}R_r(t))$, song song với cặp tâm miền đích $(\tilde r_q,\tilde r_q^E)$:
+**Peer, luồng chuyển dịch đích Markov và hồi quy nhân đồng cấp đa khu vực.** Trong không gian ngữ cảnh, kênh cộng tác cùng vai trò $(s,j,a),(p,j,a),(p,j,b)$ ($p\ne s,b\ne a$) tạo tổng chuẩn hóa $H_P$. Để suy diễn quy nạp cho truy vấn đích mới (`new_tail`) và cặp mới (`unseen_pair`), mô hình kết hợp ba thành phần loại trừ chủ thể trong số học chính xác kép (`float64`): (i) hồi quy nhân đồng cấp dọc $(s,j,a)\leftarrow(p,j,a)\rightarrow(p,r,o)$ ($p\ne s$) phân hoạch thành ước lượng vai trò $\tilde p_q$ trên $\Phi$ và $M_p=8$ khu vực cực trực giao trên $E^*$ với trọng số đích ưu tiên khởi phát sát bước hiện tại; (ii) **luồng chuyển dịch đích cùng quan hệ** $(s,r,a_{\rm old})\leftarrow(p,r,a_{\rm old})\rightsquigarrow(p,r,o_{\rm new})$ ($p\ne s$, với $o_{\rm new}$ có khởi phát mới trong cửa sổ) cộng gộp trực tiếp vào $M_p$ khu vực cực $(\tilde p_{q,k}^E,m_{q,k}^{\rm sec})$; và (iii) cặp vector miền đích loại trừ chủ thể trên cả không gian phổ vai trò $\tilde r_q=S(H_R^{\rm align})$ lẫn không gian điểm nhạy khởi phát $\tilde r_q^E=S(H_{R,E}^{\rm burst})$:
 
 $$
 H_R^{\rm align}=\begin{cases}\dfrac{\sum_{p\ne s}\sum_{o:T_{pro}\ne\varnothing}w_{pro}\,\sigma(L_{\rm rng}(c_{pro}))\,\Phi_o}{\sum_{p\ne s}\sum_{o:T_{pro}\ne\varnothing}w_{pro}},& \exists p\ne s:\,T_{pr}\ne\varnothing,\\ 0,& \text{ngược lại},\end{cases}\qquad
