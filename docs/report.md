@@ -107,11 +107,11 @@ $$
 
 Thực thể chưa xuất hiện trong cả hai cửa sổ có $\tilde E_i=E_i^0$ ($\delta_i^0=0$) nên giữ nguyên $E_i^*=E_i^0$.
 
-### 4.2. Phổ vai trò trực giao trên mặt cầu, điều biến dấu sống sót cấp quan hệ và ba nguồn thông tin lịch sử
+### 4.2. Phổ vai trò trực giao trên mặt cầu, chữ ký sống sót cấp đích và ba nguồn thông tin lịch sử
 
 Vector $\ell_{i(\tau)}$ mã hóa vị trí của đồ thị trong cửa sổ, với chỉ số 0 ứng với đồ thị gần nhất. Mỗi bộ ba phân biệt $(u,j,o)$ trong cửa sổ có chỉ báo hiện diện nhị phân $p_{ujo}(\tau)\in\{0,1\}$ tại khe $\tau$ ($p_{ujo}(-1)=0$), tập thời điểm xuất hiện $T_{ujo}$, khối lượng nhân thời gian $w_{ujo}=\sum_{\tau\in T_{ujo}}K_j(\tau)$ và biểu diễn độ trễ có trọng số nhân $a_{ujo}=\sum_{\tau\in T_{ujo}}K_j(\tau)\ell_{i(\tau)}$.
 
-Để phân biệt ứng viên đang hoạt động liên tục đến sát thời điểm truy vấn với ứng viên cũ đã đứt quãng hoặc thuộc đích có tần suất luân chuyển cao, mô hình trích xuất khởi phát $p_{ujo}^+(\tau)=p_{ujo}(\tau)(1-p_{ujo}(\tau-1))$, chấm dứt $p_{ujo}^-(\tau)=p_{ujo}(\tau-1)(1-p_{ujo}(\tau))$, tự duy trì bước kề $p_{ujo}^{\rm pers}(\tau)=p_{ujo}(\tau)p_{ujo}(\tau-1)$ ($\tau\ge 1$) và tích hậu tố duy trì liên tục đến bước gần nhất $p_{ujo}^{\rm surv}(\tau)=\prod_{s=\tau}^{H-1}p_{ujo}(s)$, đồng thời tính ba đại lượng chuẩn hóa trung bình loại trừ chủ thể trên các chủ thể khác $u'\ne u$ cùng chia sẻ $(j,o)$ gồm vector chuyển đối tác $q_{-u,jo}^{\rm sw}$, vector tải đồng hoạt động $q_{-u,jo}^{\rm load}$ và chữ ký sống sót nội tại của đích $q_{-u,jo}^{\rm ro}$:
+Để phân biệt ứng viên đang hoạt động liên tục đến sát thời điểm truy vấn với ứng viên cũ đã đứt quãng hoặc thuộc đích có tần suất luân chuyển cao, mô hình trích xuất khởi phát $p_{ujo}^+(\tau)=p_{ujo}(\tau)(1-p_{ujo}(\tau-1))$, chấm dứt $p_{ujo}^-(\tau)=p_{ujo}(\tau-1)(1-p_{ujo}(\tau))$, tự duy trì bước kề $p_{ujo}^{\rm pers}(\tau)=p_{ujo}(\tau)p_{ujo}(\tau-1)$ ($\tau\ge 1$) và tích hậu tố duy trì liên tục đến bước gần nhất $p_{ujo}^{\rm surv}(\tau)=\prod_{s=\tau}^{H-1}p_{ujo}(s)$, đồng thời tính ba đại lượng loại trừ chủ thể trên các chủ thể khác $u'\ne u$ cùng chia sẻ $(j,o)$ gồm vector chuyển đối tác $q_{-u,jo}^{\rm sw}$, vector tải đồng hoạt động $q_{-u,jo}^{\rm load}$ và **chữ ký sống sót nội tại của đích** $q_{-u,jo}^{\rm ro}$:
 
 $$
 z_{ujo}^{\rm slot}=\sum_\tau p_{ujo}(\tau)\,\ell_{i(\tau)}^{\rm slot},\qquad
@@ -148,20 +148,15 @@ $$
 
 Cạnh trùng trong cùng một đồ thị chỉ đặt một chỉ báo hiện diện. Hệ số truyền ngữ cảnh từ quan hệ $j$ sang $r$ là $m_{rj}=L_m(L_s(R_j(t))\odot\sigma(L_t(R_r(t))))$.
 
-**Same, điều biến dấu sống sót thuần cấp quan hệ và gán trực tiếp cực ứng viên không pha trộn ($M=84$).** Vì hướng tác động của độ dài chuỗi duy trì, tải đối tác và khởi phát đối tác khác có thể đảo dấu hoàn toàn giữa các quan hệ thuận/nghịch đảo trong khi việc phụ thuộc vào định danh cá nhân chủ thể dễ gây khớp quá mức, mô hình điều biến dấu sống sót thuần theo trạng thái và chữ ký bền bỉ của quan hệ $g_r^{\rm surv}=\tanh\big(L_{\psi,r}(R_r(t))+W_{\psi,p}v_r^{\rm pers}\big)\in(-1,1)^d$ trên vector quỹ đạo $h_{sro}^{\rm surv}=W_{h,\tau}a_{sro}+W_{h,z}z_{sro}+W_{h,{\rm sw}}q_{-s,ro}^{\rm sw}+W_{h,{\rm surv}}z_{sro}^{\rm surv}+W_{h,{\rm load}}q_{-s,ro}^{\rm load}+W_{h,{\rm ro}}q_{-s,ro}^{\rm ro}$ bên cạnh tương thích cấu trúc $\chi_{sro}=\frac{1}{\sqrt d}\langle L_{\chi,s}(E_s^*)\odot\tanh(L_{\chi,r}(R_r(t))),\,W_{\chi,o}E_o^*\rangle$:
+**Same và gán trực tiếp cực ứng viên đẳng hướng không pha trộn ($M=84$).** Với độ tương thích cấu trúc bộ ba $\chi_{ujo}=\frac{1}{\sqrt d}\langle L_{\chi,s}(E_u^*)\odot\tanh(L_{\chi,r}(R_j(t))),\,W_{\chi,o}E_o^*\rangle$, kênh lặp trực tiếp điều biên đẳng hướng từng ứng viên bằng hệ số vô hướng dương $\beta_{sro}\in(0,1)$ bảo toàn chính xác góc $0^\circ$ với $E_o^*$ ($\tilde e_{sro}=\beta_{sro}E_o^*$), đồng thời ước lượng tiên nghiệm sống sót cạnh tranh $\alpha_{sro}^{(0)}$ trên nhóm $(s,r)$:
 
 $$
-\psi_{sro}^{\rm surv}=\frac{1}{\sqrt d}\langle g_r^{\rm surv},\,h_{sro}^{\rm surv}\rangle,\qquad
-\eta_{sro}^{(0)}=w_{\rho,c}^\top c_{sro}+w_\rho^\top a_{sro}+w_{\rho,z}^\top z_{sro}+w_{\rho,{\rm sw}}^\top q_{-s,ro}^{\rm sw}+w_{\rho,{\rm surv}}^\top z_{sro}^{\rm surv}+w_{\rho,{\rm load}}^\top q_{-s,ro}^{\rm load}+w_{\rho,{\rm ro}}^\top q_{-s,ro}^{\rm ro}+\psi_{sro}^{\rm surv}+\chi_{sro}+\log w_{sro},
-$$
-
-$$
+\eta_{sro}^{(0)}=w_{\rho,c}^\top c_{sro}+w_\rho^\top a_{sro}+w_{\rho,z}^\top z_{sro}+w_{\rho,{\rm sw}}^\top q_{-s,ro}^{\rm sw}+w_{\rho,{\rm surv}}^\top z_{sro}^{\rm surv}+w_{\rho,{\rm load}}^\top q_{-s,ro}^{\rm load}+w_{\rho,{\rm ro}}^\top q_{-s,ro}^{\rm ro}+\chi_{sro}+\log w_{sro},\qquad
 \alpha_{sro}^{(0)}=\frac{\exp\eta_{sro}^{(0)}}{\sum_{o':T_{sro'}\ne\varnothing}\exp\eta_{sro'}^{(0)}},\qquad
-\tilde e_{sro}=\beta_{sro}E_o^*,\qquad
 H_S=\sum_{o:T_{sro}\ne\varnothing}\alpha_{sro}^{(0)}\,\tilde e_{sro}.
 $$
 
-Với tập đích lịch sử $U_{sr}=\{o_1,\dots,o_{k_q}\}$ của $(s,r)$ được sắp thứ tự giảm dần theo $\eta_{sro}^{(0)}$, tối đa $M$ ứng viên đầu tiên ($1\le h\le\min(M,k_q)$) được đặt trực tiếp làm các cực cầu đơn lẻ không pha trộn $\tilde s_q^{(h)}=\frac{1+\beta_{sro_h}}{2}E_{o_h}^*$ kèm log-tiên nghiệm sống sót chính xác $\bar\ell_q^{(h)}=\log\alpha_{sro_h}^{(0)}$ (các khe $h>k_q$ có $\tilde s_q^{(h)}=0$, $\bar\ell_q^{(h)}=-\infty$). Nhờ đó mọi ứng viên đồng hoạt động đều giữ nguyên $100\%$ phương cầu $0^\circ$ và bán kính đầy đủ khi chấm điểm toàn cục trên bảng $E^*$, hoàn toàn loại bỏ nhiễu tâm khối mờ ở truy vấn đa đích.
+Thay vì xấp xỉ qua vòng lặp dò tuần tự dễ gây chồng lấn làm suy giảm chuẩn cực $\kappa$, với tập đích lịch sử $U_{sr}=\{o_1,\dots,o_{k_q}\}$ của $(s,r)$ được sắp thứ tự giảm dần theo $\eta_{sro}^{(0)}$, tối đa $M$ ứng viên đầu tiên ($1\le h\le\min(M,k_q)$) được đặt trực tiếp làm các cực cầu đơn lẻ không pha trộn $\tilde s_q^{(h)}=\frac{1+\beta_{sro_h}}{2}E_{o_h}^*$ kèm log-tiên nghiệm sống sót chính xác $\bar\ell_q^{(h)}=\log\alpha_{sro_h}^{(0)}$ (các khe $h>k_q$ có $\tilde s_q^{(h)}=0$, $\bar\ell_q^{(h)}=-\infty$). Nhờ đó mọi ứng viên đồng hoạt động đều giữ nguyên $100\%$ phương cầu $0^\circ$ và bán kính đầy đủ khi chấm điểm toàn cục trên bảng $E^*$, hoàn toàn loại bỏ nhiễu tâm khối mờ ở truy vấn đa đích.
 
 **Cross.** Khác với kênh lặp trực tiếp, chuyển giao giữa hai quan hệ khác nhau $j\ne r$ biến đổi theo từng tọa độ trên $E^*$ qua cổng $g_{ujo}=\sigma(L_c(c_{ujo})+L_a(a_{ujo}))$, $\hat e_{ujo}=E_o^*\odot g_{ujo}$ và hệ số truyền có dấu $T_{rj}^{\rm align}=\tanh\big(W_m^{\rm align}(\sigma(L_t^{\rm align}(R_r(t)))\odot L_s^{\rm align}(R_j(t)))\big)$:
 

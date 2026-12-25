@@ -1,5 +1,4 @@
 """Numerical contracts for the semantic and temporal query channels and prediction-only decoder."""
-import math
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -77,14 +76,6 @@ class EmbeddingTests(unittest.TestCase):
         )
         pair_vec_0 = m.triple_sub_proj(self.ent[0]) * torch.tanh(m.triple_rel_proj(self.rel[0]))
         struct_c = (pair_vec_0 * m.triple_obj_proj(dst)).sum(dim=-1, keepdim=True) / (8.0 ** 0.5)
-        # Role 0 has 4 distinct triples in [self.snap, later]: (0,0,1) persists [1,1], (0,0,4) turns on [0,1], (2,0,1) & (2,0,3) [1,0]
-        role0_pers = m._radial_squash(((m.persist_lag_emb.weight[0] - m.turn_lag_emb.weight[0]) / 4.0).unsqueeze(0)).squeeze(0)
-        g_surv_0 = torch.tanh(m.surv_q_rel(self.rel[0]) + m.surv_q_persist(role0_pers))
-        h_surv = (
-            m.surv_h_time(timing) + m.surv_h_traj(traj) + m.surv_h_switch(switch)
-            + m.surv_h_surv(surv) + m.surv_h_load(load) + m.surv_h_ro_persist(ro_persist)
-        )
-        surv_rel_0 = ((g_surv_0 * h_surv).sum(dim=-1, keepdim=True)) / (8.0 ** 0.5)
         amp = torch.sigmoid(
             m.same_amp_content(x) + m.same_amp_time(timing) + m.same_amp_traj(traj)
             + m.same_amp_surv(surv) + m.same_amp_switch(switch) + m.same_amp_load(load)
@@ -95,7 +86,7 @@ class EmbeddingTests(unittest.TestCase):
         rec_logits = (
             m.same_content_recency(x) + m.same_recency(timing) + m.same_traj_recency(traj)
             + m.same_switch_recency(switch) + m.same_surv_recency(surv) + m.same_load_recency(load)
-            + m.same_ro_persist_recency(ro_persist) + surv_rel_0 + struct_c + mass.log()
+            + m.same_ro_persist_recency(ro_persist) + struct_c + mass.log()
         )
         recency = F.softmax(rec_logits, dim=0)
         torch.testing.assert_close(c["same"][0], (dst * amp * recency).sum(0))
@@ -183,12 +174,6 @@ class EmbeddingTests(unittest.TestCase):
             m.same_amp_switch.weight.zero_()
             m.same_amp_load.weight.zero_()
             m.same_amp_ro_persist.weight.zero_()
-            m.surv_h_time.weight.zero_()
-            m.surv_h_traj.weight.zero_()
-            m.surv_h_switch.weight.zero_()
-            m.surv_h_surv.weight.zero_()
-            m.surv_h_load.weight.zero_()
-            m.surv_h_ro_persist.weight.zero_()
             m.triple_obj_proj.weight.zero_()
         graphs = [self.snap, snapshot([(0, 0, 1), (0, 0, 4)])]
         dst = self.ent[[1, 4]]

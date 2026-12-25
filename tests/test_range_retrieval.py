@@ -313,8 +313,6 @@ class SnapshotReuseTests(unittest.TestCase):
                      c.event_time, c.event_traj, c.event_switch, c.event_surv, c.event_load,
                      c.event_ro_persist,
                      c.triple_obj_proj,
-                     c.surv_q_persist, c.surv_h_time, c.surv_h_traj, c.surv_h_switch,
-                     c.surv_h_surv, c.surv_h_load, c.surv_h_ro_persist,
                      c.same_amp_time, c.same_amp_traj, c.same_amp_surv, c.same_amp_switch,
                      c.same_amp_load, c.same_amp_ro_persist,
                      c.same_content_recency, c.same_recency, c.same_traj_recency,
