@@ -36,6 +36,7 @@ class SnapshotEventCache:
         self._window_ratk: OrderedDict = OrderedDict()
         self._window_fusion: OrderedDict = OrderedDict()
         self._window_triples: OrderedDict = OrderedDict()
+        self._peer_anchor_graphs: OrderedDict = OrderedDict()
 
     def clear(self) -> None:
         self._snapshot_events.clear()
@@ -44,6 +45,7 @@ class SnapshotEventCache:
         self._window_ratk.clear()
         self._window_fusion.clear()
         self._window_triples.clear()
+        self._peer_anchor_graphs.clear()
 
     def get_snapshot_events(self, snapshot, device) -> torch.Tensor:
         attrs = snapshot.edge_attr
@@ -216,6 +218,47 @@ class SnapshotEventCache:
                 self._window_triples.popitem(last=False)
         return val
 
+    def get_peer_anchor_graph(
+        self, groups: torch.Tensor, sr: torch.Tensor, ro: torch.Tensor,
+        n_objects: int, num_rels: int,
+    ):
+        """Cached static leave-self-out anchor-coworker incidence `(win_subs, e1_idx, e2_idx, gu_inv, gu_g1, gu_s1, gu_u2)`."""
+        cacheable = (
+            not torch.is_inference_mode_enabled()
+            and not torch.is_inference(groups)
+            and not torch.is_inference(sr)
+            and not torch.is_inference(ro)
+        )
+        key = (
+            (
+                id(groups), groups._version,
+                id(sr), sr._version,
+                id(ro), ro._version,
+                int(n_objects), int(num_rels), str(groups.device),
+            )
+            if cacheable
+            else None
+        )
+        if cacheable:
+            hit = self._peer_anchor_graphs.get(key)
+            if (
+                hit is not None
+                and hit[0]() is groups
+                and hit[1]() is sr
+                and hit[2]() is ro
+            ):
+                self._peer_anchor_graphs.move_to_end(key)
+                return hit[3]
+
+        val = build_peer_anchor_graph(groups, sr, ro, n_objects, num_rels)
+        if cacheable:
+            self._peer_anchor_graphs[key] = (
+                weakref.ref(groups), weakref.ref(sr), weakref.ref(ro), val
+            )
+            while len(self._peer_anchor_graphs) > self.max_windows:
+                self._peer_anchor_graphs.popitem(last=False)
+        return val
+
 
 def build_triple_structure_from_events(events, horizon: int, num_nodes: int, num_rels: int):
     """Build static unique-triple, `(s, r)` group, `(r, o)` partner, and slot transition/survival masks from `(src, j, dst, tau)`."""
@@ -289,6 +332,44 @@ def fusion_window_indices(history_graphs, num_roles: int, device):
 
 def window_triple_structure(history_graphs, num_nodes: int, num_rels: int, device):
     return _DEFAULT_EVENT_CACHE.get_window_triple_structure(history_graphs, num_nodes, num_rels, device)
+
+
+def build_peer_anchor_graph(
+    groups: torch.Tensor, sr: torch.Tensor, ro: torch.Tensor, n_objects: int, num_rels: int
+):
+    """Build exact leave-self-out anchor-coworker pairs `(e1_idx, e2_idx)` and unique `(group_1, peer_2)` indexation."""
+    with torch.inference_mode(False):
+        win_subs, group_sub = torch.unique_consecutive(groups // int(num_rels), return_inverse=True)
+        key_sub = group_sub[sr]
+        n_ws = len(win_subs)
+        if not len(ro) or n_ws <= 1:
+            empty = ro.new_empty(0)
+            return win_subs, empty, empty, empty, empty, empty, empty
+        ro_perm = torch.argsort(ro)
+        ro_counts = group_counts(ro, int(n_objects))
+        ro_starts = ro_counts.cumsum(0) - ro_counts
+        deg_per_e = ro_counts[ro]
+        e1_rep = torch.repeat_interleave(torch.arange(len(ro), device=ro.device), deg_per_e)
+        off_e2 = torch.arange(len(e1_rep), device=ro.device) - (deg_per_e.cumsum(0) - deg_per_e)[e1_rep]
+        e2_rep = ro_perm[ro_starts[ro[e1_rep]] + off_e2]
+        diff_sub = key_sub[e1_rep] != key_sub[e2_rep]
+        e1_idx = e1_rep[diff_sub]
+        e2_idx = e2_rep[diff_sub]
+        if not len(e1_idx):
+            empty = ro.new_empty(0)
+            return win_subs, empty, empty, empty, empty, empty, empty
+        gu_key = sr[e1_idx].to(torch.int64) * int(n_ws) + key_sub[e2_idx].to(torch.int64)
+        u_gu, gu_inv = torch.unique(gu_key, return_inverse=True)
+        gu_g1 = u_gu // int(n_ws)
+        gu_u2 = u_gu % int(n_ws)
+        gu_s1 = group_sub[gu_g1]
+        return win_subs, e1_idx, e2_idx, gu_inv, gu_g1, gu_s1, gu_u2
+
+
+def peer_anchor_graph(
+    groups: torch.Tensor, sr: torch.Tensor, ro: torch.Tensor, n_objects: int, num_rels: int
+):
+    return _DEFAULT_EVENT_CACHE.get_peer_anchor_graph(groups, sr, ro, n_objects, num_rels)
 
 
 def clear_event_cache() -> None:
