@@ -392,3 +392,460 @@ def expand_ranges(sorted_prefix: torch.Tensor, query_prefix: torch.Tensor):
     )
     offset = torch.arange(row.numel(), device=row.device) - (lengths.cumsum(0) - lengths)[row]
     return row, starts[row] + offset
+
+
+class CausalStreamIndex:
+    """Strictly causal (`<= cutoff_snap < target_time`) CSR index over a `TemporalKnowledgeGraph`.
+
+    Constructed once per `TemporalKnowledgeGraph` (`~3 MB` on YAGO, `~26 MB` on ICEWS18) and queried
+    through the chronological prefix reference `snapshots[-1]._tkg_ref` so every forward pass in
+    train/valid/test (including shuffled training epochs) retrieves strictly past out-of-window
+    subject interactions, persistent entity-role profiles, and 2-hop relational bridges with zero
+    future leakage and `O(1)` VRAM overhead.
+    """
+
+    def __init__(self, tkg):
+        with torch.inference_mode(False):
+            n = int(tkg.num_nodes)
+            r = int(tkg.num_rels)
+            self.num_nodes = n
+            self.num_rels = r
+            self.num_snapshots = int(tkg.num_snapshots)
+            quads = tkg.quadruples
+
+            if not len(quads):
+                empty64 = torch.empty(0, dtype=torch.int64)
+                empty32 = torch.empty(0, dtype=torch.int32)
+                self.tr_starts = empty64
+                self.tr_counts = empty32
+                self.occ_snap = empty32
+                self.tr_s = empty64
+                self.tr_r = empty64
+                self.tr_o = empty64
+                self.tr_first_snap = empty32
+                self.u_sr = empty64
+                self.sr_starts = empty64
+                self.sr_deg = empty64
+                self.sr_first_snap = empty32
+                self.sr_occ_snap = empty32
+                self.sr_occ_starts = empty64
+                self.sr_occ_counts = empty32
+                self.sub_starts = torch.zeros(n, dtype=torch.int64)
+                self.sub_deg = torch.zeros(n, dtype=torch.int64)
+                return
+
+            _, snap_counts = torch.unique_consecutive(quads[:, 3], return_counts=True)
+            n_snaps = len(snap_counts)
+            snap_ids = torch.repeat_interleave(torch.arange(n_snaps, dtype=torch.int64), snap_counts)
+            s_col = quads[:, 0].to(torch.int64)
+            r_col = quads[:, 1].to(torch.int64)
+            o_col = quads[:, 2].to(torch.int64)
+            triple_key = (s_col * r + r_col) * n + o_col
+
+            u_ts = torch.unique(triple_key * max(n_snaps, 1) + snap_ids)
+            occ_triple = u_ts // max(n_snaps, 1)
+            occ_snap = (u_ts % max(n_snaps, 1)).to(torch.int32)
+
+            u_triples, tr_counts = torch.unique_consecutive(occ_triple, return_counts=True)
+            self.tr_starts = (tr_counts.cumsum(0) - tr_counts).to(torch.int64)
+            self.tr_counts = tr_counts.to(torch.int32)
+            self.occ_snap = occ_snap
+
+            self.tr_s = (u_triples // (r * n)).to(torch.int64)
+            self.tr_r = ((u_triples // n) % r).to(torch.int64)
+            self.tr_o = (u_triples % n).to(torch.int64)
+            self.tr_first_snap = occ_snap[self.tr_starts]
+
+            tr_sr = u_triples // n
+            self.u_sr, sr_inv, sr_deg = torch.unique_consecutive(
+                tr_sr, return_inverse=True, return_counts=True
+            )
+            self.sr_starts = (sr_deg.cumsum(0) - sr_deg).to(torch.int64)
+            self.sr_deg = sr_deg.to(torch.int64)
+            self.sr_first_snap = torch.full((len(self.u_sr),), n_snaps + 1, dtype=torch.int32).scatter_reduce(
+                0, sr_inv, self.tr_first_snap, reduce="amin", include_self=True
+            )
+
+            rep_tr = torch.repeat_interleave(torch.arange(len(u_triples), dtype=torch.int64), tr_counts)
+            sr_occ_key = tr_sr[rep_tr] * max(n_snaps, 1) + occ_snap.to(torch.int64)
+            u_sr_occ = torch.unique(sr_occ_key)
+            sr_occ_grp = u_sr_occ // max(n_snaps, 1)
+            self.sr_occ_snap = (u_sr_occ % max(n_snaps, 1)).to(torch.int32)
+            _, sr_occ_c = torch.unique_consecutive(sr_occ_grp, return_counts=True)
+            self.sr_occ_starts = (sr_occ_c.cumsum(0) - sr_occ_c).to(torch.int64)
+            self.sr_occ_counts = sr_occ_c.to(torch.int32)
+
+            sub_counts = group_counts(self.tr_s, n)
+            self.sub_starts = sub_counts.cumsum(0) - sub_counts
+            self.sub_deg = sub_counts
+
+    @staticmethod
+    def _bsearch_inclusive(
+        starts: torch.Tensor, cnts_i32: torch.Tensor, first_snap: torch.Tensor,
+        occ_arr: torch.Tensor, max_snap: int,
+    ):
+        """Vectorized binary search counting occurrences `<= max_snap` inside each CSR segment."""
+        if not len(starts) or max_snap < 0:
+            z = starts.new_zeros(len(starts), dtype=torch.int32)
+            return starts.new_zeros(len(starts), dtype=torch.bool), z, z
+        cnts = cnts_i32.to(torch.int64)
+        valid = first_snap <= max_snap
+        lo = torch.zeros_like(starts)
+        hi = cnts
+        max_c = int(cnts.amax().item())
+        for _ in range(max_c.bit_length()):
+            mid = (lo + hi) >> 1
+            act = lo < hi
+            probe = (starts + mid).clamp_max(max(len(occ_arr) - 1, 0))
+            is_le = occ_arr[probe] <= max_snap
+            lo = torch.where(act & is_le, mid + 1, lo)
+            hi = torch.where(act & (~is_le), mid, hi)
+        cnt_le = torch.where(valid, lo, torch.zeros_like(lo))
+        last_idx = (starts + (cnt_le - 1).clamp_min(0)).clamp_max(max(len(occ_arr) - 1, 0))
+        last_s = torch.where(valid, occ_arr[last_idx], torch.zeros_like(first_snap))
+        return valid, cnt_le.to(torch.int32), last_s
+
+    def _triple_stats_through(self, tr_ids: torch.Tensor, max_snap: int):
+        return self._bsearch_inclusive(
+            self.tr_starts[tr_ids], self.tr_counts[tr_ids],
+            self.tr_first_snap[tr_ids], self.occ_snap, max_snap,
+        )
+
+    @staticmethod
+    def _top_k_per_group(group_ids: torch.Tensor, num_groups: int, rank_score: torch.Tensor, k: int) -> torch.Tensor:
+        order_s = torch.argsort(rank_score, descending=True)
+        perm = order_s[torch.argsort(group_ids[order_s], stable=True)]
+        g_sorted = group_ids[perm]
+        g_cnts = group_counts(g_sorted, num_groups)
+        local_rk = torch.arange(len(g_sorted), device=g_sorted.device) - (g_cnts.cumsum(0) - g_cnts)[g_sorted]
+        return perm[local_rk < k]
+
+    def query_causal_prefix(
+        self,
+        pairs_dev: torch.Tensor,
+        max_hist_snap: int,
+        win_first_snap: int,
+        *,
+        max_same_poles: int = 84,
+        max_cross_per_sub: int = 48,
+        hop1_cap: int = 12,
+        hop2_cap: int = 16,
+    ):
+        """Retrieve strictly causal (`<= max_hist_snap`) out-of-window (`< win_first_snap`) Same & Cross facts,
+        2-hop relational paths `(s, r1, z) -> (z, r2, o)`, and cumulative entity-role profiles on `pairs_dev.device`.
+        """
+        with torch.inference_mode(False):
+            dev = pairs_dev.device
+            pairs_cpu = pairs_dev.detach().to(device="cpu", dtype=torch.int64)
+            q_len = len(pairs_cpu)
+            r = self.num_rels
+
+            # 1) Out-of-window Same triples `(s_q, r_q, o)` whose latest occurrence `<= max_hist_snap` is `< win_first_snap`:
+            if q_len and win_first_snap > 0 and len(self.u_sr):
+                q_sr = pairs_cpu[:, 0] * r + pairs_cpu[:, 1]
+                pos_sr = torch.searchsorted(self.u_sr, q_sr).clamp_max(len(self.u_sr) - 1)
+                hit_sr = (self.u_sr[pos_sr] == q_sr) & (self.sr_first_snap[pos_sr] < win_first_snap)
+                hit_q = torch.where(hit_sr)[0]
+            else:
+                hit_q = torch.empty(0, dtype=torch.int64)
+
+            if len(hit_q):
+                st_sr = self.sr_starts[pos_sr[hit_q]]
+                dg_sr = self.sr_deg[pos_sr[hit_q]]
+                loc_i = torch.repeat_interleave(torch.arange(len(hit_q)), dg_sr)
+                q_rep = hit_q[loc_i]
+                off_sr = torch.arange(len(q_rep)) - (dg_sr.cumsum(0) - dg_sr)[loc_i]
+                tr_cand = st_sr[loc_i] + off_sr
+                val_b, cnt_b, last_b = self._triple_stats_through(tr_cand, max_hist_snap)
+                out_win = val_b & (last_b < win_first_snap)
+                sq_all = q_rep[out_win]
+                so_all = self.tr_o[tr_cand[out_win]]
+                sc_all = cnt_b[out_win]
+                sl_all = last_b[out_win]
+                if len(sq_all):
+                    kp_s = self._top_k_per_group(
+                        sq_all, q_len, sl_all.to(torch.int64) * 100000 + sc_all.to(torch.int64), max_same_poles
+                    )
+                    same_out = (
+                        sq_all[kp_s].to(dev),
+                        so_all[kp_s].to(dev),
+                        sc_all[kp_s].to(device=dev, dtype=torch.float32),
+                        (max_hist_snap + 1 - sl_all[kp_s]).clamp_min(1).to(device=dev, dtype=torch.float32),
+                    )
+                else:
+                    same_out = None
+            else:
+                same_out = None
+
+            # 2) Subject-centric historical interactions (`<= max_hist_snap`) for Cross (`< win_first_snap`) & 2-Hop:
+            cross_out = None
+            hop2_out = None
+            if q_len and len(self.tr_s):
+                u_subs, q_sub_inv = torch.unique(pairs_cpu[:, 0], return_inverse=True)
+                st_s, dg_s = self.sub_starts[u_subs], self.sub_deg[u_subs]
+                act_u = torch.where(dg_s > 0)[0]
+                if len(act_u):
+                    st_a, dg_a = st_s[act_u], dg_s[act_u]
+                    loc_u = torch.repeat_interleave(torch.arange(len(act_u)), dg_a)
+                    u_rep = act_u[loc_u]
+                    off_a = torch.arange(len(u_rep)) - (dg_a.cumsum(0) - dg_a)[loc_u]
+                    tr_s_cand = st_a[loc_u] + off_a
+                    val_sb, cnt_sb, last_sb = self._triple_stats_through(tr_s_cand, max_hist_snap)
+
+                    if win_first_snap > 0:
+                        out_s = val_sb & (last_sb < win_first_snap)
+                        cu_all = u_rep[out_s]
+                        if len(cu_all):
+                            ctr_all = tr_s_cand[out_s]
+                            cc_all = cnt_sb[out_s]
+                            cl_all = last_sb[out_s]
+                            kp_c = self._top_k_per_group(
+                                cu_all, len(u_subs), cl_all.to(torch.int64) * 100000 + cc_all.to(torch.int64), max_cross_per_sub
+                            )
+                            cross_out = (
+                                len(u_subs),
+                                q_sub_inv.to(dev),
+                                cu_all[kp_c].to(dev),
+                                self.tr_r[ctr_all[kp_c]].to(dev),
+                                self.tr_o[ctr_all[kp_c]].to(dev),
+                                cc_all[kp_c].to(device=dev, dtype=torch.float32),
+                                (max_hist_snap + 1 - cl_all[kp_c]).clamp_min(1).to(device=dev, dtype=torch.float32),
+                            )
+
+                    h1_u = u_rep[val_sb]
+                    if len(h1_u):
+                        h1_tr = tr_s_cand[val_sb]
+                        h1_c = cnt_sb[val_sb]
+                        h1_l = last_sb[val_sb]
+                        kp_1 = self._top_k_per_group(
+                            h1_u, len(u_subs), h1_l.to(torch.int64) * 100000 + h1_c.to(torch.int64), hop1_cap
+                        )
+                        e1_u = h1_u[kp_1]
+                        e1_r = self.tr_r[h1_tr[kp_1]]
+                        e1_z = self.tr_o[h1_tr[kp_1]]
+                        e1_l = h1_l[kp_1]
+                        e1_s_id = u_subs[e1_u]
+
+                        u_z, e1_z_inv = torch.unique(e1_z, return_inverse=True)
+                        st_z, dg_z = self.sub_starts[u_z], self.sub_deg[u_z]
+                        act_z = torch.where(dg_z > 0)[0]
+                        if len(act_z):
+                            st_za, dg_za = st_z[act_z], dg_z[act_z]
+                            loc_z = torch.repeat_interleave(torch.arange(len(act_z)), dg_za)
+                            z_rep = act_z[loc_z]
+                            off_za = torch.arange(len(z_rep)) - (dg_za.cumsum(0) - dg_za)[loc_z]
+                            tr_z_cand = st_za[loc_z] + off_za
+                            val_zb, cnt_zb, last_zb = self._triple_stats_through(tr_z_cand, max_hist_snap)
+                            h2_z = z_rep[val_zb]
+                            if len(h2_z):
+                                h2_tr = tr_z_cand[val_zb]
+                                h2_c = cnt_zb[val_zb]
+                                h2_l = last_zb[val_zb]
+                                kp_2 = self._top_k_per_group(
+                                    h2_z, len(u_z), h2_l.to(torch.int64) * 100000 + h2_c.to(torch.int64), hop2_cap
+                                )
+                                hop2_out = (
+                                    len(u_subs),
+                                    q_sub_inv.to(dev),
+                                    e1_u.to(dev),
+                                    e1_r.to(dev),
+                                    e1_z_inv.to(dev),
+                                    e1_s_id.to(dev),
+                                    (max_hist_snap + 1 - e1_l).clamp_min(1).to(device=dev, dtype=torch.float32),
+                                    len(u_z),
+                                    h2_z[kp_2].to(dev),
+                                    self.tr_r[h2_tr[kp_2]].to(dev),
+                                    self.tr_o[h2_tr[kp_2]].to(dev),
+                                    (max_hist_snap + 1 - h2_l[kp_2]).clamp_min(1).to(device=dev, dtype=torch.float32),
+                                )
+
+            # 3) Cumulative entity-role memberships `<= max_hist_snap` across ALL entities:
+            role_mem_out = None
+            if len(self.u_sr):
+                val_sr, cnt_sr, last_sr = self._bsearch_inclusive(
+                    self.sr_occ_starts, self.sr_occ_counts, self.sr_first_snap, self.sr_occ_snap, max_hist_snap
+                )
+                if bool(val_sr.any()):
+                    act_sr_keys = self.u_sr[val_sr]
+                    role_mem_out = (
+                        (act_sr_keys // r).to(dev),
+                        (act_sr_keys % r).to(dev),
+                        cnt_sr[val_sr].to(device=dev, dtype=torch.float32),
+                        (max_hist_snap + 1 - last_sr[val_sr]).clamp_min(1).to(device=dev, dtype=torch.float32),
+                    )
+
+            return same_out, cross_out, hop2_out, role_mem_out
+
+
+_TKG_CAUSAL_INDEX_CACHE: OrderedDict = OrderedDict()
+
+
+def build_in_window_hop2(
+    groups: torch.Tensor,
+    sr: torch.Tensor,
+    obj_ids: torch.Tensor,
+    present_bool: torch.Tensor,
+    pair_queries: torch.Tensor,
+    num_rels: int,
+    *,
+    hop1_cap: int = 12,
+    hop2_cap: int = 16,
+):
+    """Fallback causal 2-hop extraction `(s, r1, z) -> (z, r2, o)` directly from an in-window `triple_struct`
+    when `snapshots` are standalone graphs without a `_tkg_ref` timeline."""
+    with torch.inference_mode(False):
+        q_len = len(pair_queries)
+        if not q_len or not len(sr):
+            return None
+        r = int(num_rels)
+        horizon = present_bool.size(1)
+        tr_sub = (groups // r)[sr]
+        tr_rel = (groups % r)[sr]
+        tr_cnt = present_bool.sum(dim=1).to(torch.float32)
+        if horizon > 0:
+            slot_idx = torch.arange(1, horizon + 1, device=present_bool.device, dtype=torch.int64)
+            last_slot1 = (present_bool.to(torch.int64) * slot_idx.unsqueeze(0)).amax(dim=1)
+            tr_gap = (horizon + 1 - last_slot1).clamp_min(1).to(torch.float32)
+        else:
+            tr_gap = torch.ones_like(tr_cnt)
+
+        u_subs, q_sub_inv = torch.unique(pair_queries[:, 0], return_inverse=True)
+        # Match triples whose subject is in `u_subs`:
+        pos_u = torch.searchsorted(u_subs, tr_sub).clamp_max(len(u_subs) - 1)
+        in_u = u_subs[pos_u] == tr_sub
+        if not bool(in_u.any()):
+            return None
+        cand1 = torch.where(in_u)[0]
+        h1_u = pos_u[cand1]
+        h1_score = -tr_gap[cand1] * 1000.0 + tr_cnt[cand1]
+        kp1 = CausalStreamIndex._top_k_per_group(h1_u, len(u_subs), h1_score, hop1_cap)
+        sel1 = cand1[kp1]
+        e1_u = h1_u[kp1]
+        e1_r = tr_rel[sel1]
+        e1_z = obj_ids[sel1]
+        e1_s_id = tr_sub[sel1]
+        e1_gap = tr_gap[sel1]
+
+        u_z, e1_z_inv = torch.unique(e1_z, return_inverse=True)
+        pos_z = torch.searchsorted(u_z, tr_sub).clamp_max(len(u_z) - 1)
+        in_z = u_z[pos_z] == tr_sub
+        if not bool(in_z.any()):
+            return None
+        cand2 = torch.where(in_z)[0]
+        h2_z = pos_z[cand2]
+        h2_score = -tr_gap[cand2] * 1000.0 + tr_cnt[cand2]
+        kp2 = CausalStreamIndex._top_k_per_group(h2_z, len(u_z), h2_score, hop2_cap)
+        sel2 = cand2[kp2]
+        return (
+            len(u_subs),
+            q_sub_inv,
+            e1_u,
+            e1_r,
+            e1_z_inv,
+            e1_s_id,
+            e1_gap,
+            len(u_z),
+            h2_z[kp2],
+            tr_rel[sel2],
+            obj_ids[sel2],
+            tr_gap[sel2],
+        )
+
+
+def causal_prefix_role_memberships(snapshots, device):
+    """Return strictly causal out-of-window (`< win_first_snap`) `(entity, role, cnt, gap)` memberships when backed by a `TemporalKnowledgeGraph`."""
+    if not snapshots:
+        return None
+    last_ref = getattr(snapshots[-1], "_tkg_ref", None)
+    first_ref = getattr(snapshots[0], "_tkg_ref", None)
+    if last_ref is None or first_ref is None:
+        return None
+    tkg, max_hist_snap = last_ref
+    tkg_first, win_first_snap = first_ref
+    if tkg is not tkg_first or max_hist_snap < win_first_snap or win_first_snap <= 0:
+        return None
+    if len(snapshots) != (max_hist_snap - win_first_snap + 1):
+        return None
+    for off, g in enumerate(snapshots):
+        ref = getattr(g, "_tkg_ref", None)
+        if ref is None or ref[0] is not tkg or ref[1] != win_first_snap + off:
+            return None
+
+    key = id(tkg)
+    hit = _TKG_CAUSAL_INDEX_CACHE.get(key)
+    if hit is not None and hit[0]() is tkg:
+        _TKG_CAUSAL_INDEX_CACHE.move_to_end(key)
+        cidx = hit[1]
+    else:
+        cidx = CausalStreamIndex(tkg)
+        _TKG_CAUSAL_INDEX_CACHE[key] = (weakref.ref(tkg), cidx)
+        while len(_TKG_CAUSAL_INDEX_CACHE) > 16:
+            _TKG_CAUSAL_INDEX_CACHE.popitem(last=False)
+
+    with torch.inference_mode(False):
+        if not len(cidx.u_sr):
+            return None
+        val_sr, cnt_sr, last_sr = cidx._bsearch_inclusive(
+            cidx.sr_occ_starts, cidx.sr_occ_counts, cidx.sr_first_snap, cidx.sr_occ_snap, int(max_hist_snap)
+        )
+        out_sr = val_sr & (last_sr < int(win_first_snap))
+        if not bool(out_sr.any()):
+            return None
+        act_keys = cidx.u_sr[out_sr]
+        r = cidx.num_rels
+        return (
+            (act_keys // r).to(device),
+            (act_keys % r).to(device),
+            cnt_sr[out_sr].to(device=device, dtype=torch.float32),
+            (int(max_hist_snap) + 1 - last_sr[out_sr]).clamp_min(1).to(device=device, dtype=torch.float32),
+        )
+
+
+def causal_prefix_context(
+    snapshots,
+    pair_queries: torch.Tensor,
+    *,
+    max_same_poles: int = 84,
+    max_cross_per_sub: int = 48,
+    hop1_cap: int = 12,
+    hop2_cap: int = 16,
+):
+    """Return strictly causal prefix context for `snapshots` when backed by a `TemporalKnowledgeGraph`, else `None`."""
+    if not snapshots:
+        return None
+    last_ref = getattr(snapshots[-1], "_tkg_ref", None)
+    first_ref = getattr(snapshots[0], "_tkg_ref", None)
+    if last_ref is None or first_ref is None:
+        return None
+    tkg, max_hist_snap = last_ref
+    tkg_first, win_first_snap = first_ref
+    if tkg is not tkg_first or max_hist_snap < win_first_snap:
+        return None
+    # Verify contiguous chronological window `[win_first_snap .. max_hist_snap]` (rejects synthetic/permuted lists):
+    if len(snapshots) != (max_hist_snap - win_first_snap + 1):
+        return None
+    for off, g in enumerate(snapshots):
+        ref = getattr(g, "_tkg_ref", None)
+        if ref is None or ref[0] is not tkg or ref[1] != win_first_snap + off:
+            return None
+
+    key = id(tkg)
+    hit = _TKG_CAUSAL_INDEX_CACHE.get(key)
+    if hit is not None and hit[0]() is tkg:
+        _TKG_CAUSAL_INDEX_CACHE.move_to_end(key)
+        cidx = hit[1]
+    else:
+        cidx = CausalStreamIndex(tkg)
+        _TKG_CAUSAL_INDEX_CACHE[key] = (weakref.ref(tkg), cidx)
+        while len(_TKG_CAUSAL_INDEX_CACHE) > 16:
+            _TKG_CAUSAL_INDEX_CACHE.popitem(last=False)
+
+    return cidx.query_causal_prefix(
+        pair_queries,
+        max_hist_snap=int(max_hist_snap),
+        win_first_snap=int(win_first_snap),
+        max_same_poles=max_same_poles,
+        max_cross_per_sub=max_cross_per_sub,
+        hop1_cap=hop1_cap,
+        hop2_cap=hop2_cap,
+    )

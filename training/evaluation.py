@@ -103,22 +103,28 @@ def build_filter_answers_from_datasets(*datasets, add_inverse: bool = True):
     return FilterAnswerBuilder.from_datasets(*datasets, add_inverse=add_inverse)
 
 
-def compute_raw_ranks(scores: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-    """Exact O(Q * N) rank computation (matches stable descending sort tie-breaking without allocating [Q, N] sort indices)."""
-    if scores.size(0) == 0:
+def compute_raw_ranks(scores: torch.Tensor, targets: torch.Tensor, *, chunk_size: int = 256) -> torch.Tensor:
+    """Exact chunked O(Q * N) rank computation matching stable descending sort tie-breaking with O(chunk_size * N) peak memory."""
+    n_q = scores.size(0)
+    if n_q == 0:
         return scores.new_empty(0, dtype=torch.float32)
     targets = targets.to(device=scores.device, dtype=torch.long)
-    target_scores = scores.gather(1, targets.unsqueeze(1))
-    strictly_greater = (scores > target_scores).sum(dim=1)
-    # Exact tie-breaking matching stable sort (smaller candidate index ranks ahead on ties)
-    ties = scores == target_scores
-    if ties.any():
-        col_ids = torch.arange(scores.size(1), device=scores.device).unsqueeze(0)
-        ties_before = (ties & (col_ids < targets.unsqueeze(1))).sum(dim=1)
-        ranks = strictly_greater + ties_before + 1
-    else:
-        ranks = strictly_greater + 1
-    return ranks.float()
+    col_ids = torch.arange(scores.size(1), device=scores.device).unsqueeze(0)
+    rank_chunks = []
+    for st in range(0, n_q, chunk_size):
+        ed = min(st + chunk_size, n_q)
+        sc_c = scores[st:ed]
+        tg_c = targets[st:ed].unsqueeze(1)
+        ts_c = sc_c.gather(1, tg_c)
+        greater_c = (sc_c > ts_c).sum(dim=1)
+        ties_c = sc_c == ts_c
+        if bool(ties_c.any()):
+            ties_before_c = (ties_c & (col_ids < tg_c)).sum(dim=1)
+            rk_c = greater_c + ties_before_c + 1
+        else:
+            rk_c = greater_c + 1
+        rank_chunks.append(rk_c.float())
+    return torch.cat(rank_chunks) if len(rank_chunks) > 1 else rank_chunks[0]
 
 
 def mask_filtered_scores(
@@ -164,11 +170,55 @@ def compute_filtered_ranks(
     targets: torch.Tensor,
     filter_answers: list[set[int]] | None = None,
     strict: bool = True,
+    *,
+    chunk_size: int = 256,
 ) -> torch.Tensor:
+    n_q = scores.size(0)
+    if n_q == 0:
+        return scores.new_empty(0, dtype=torch.float32)
     if filter_answers is None:
-        return compute_raw_ranks(scores, targets)
-    filtered_scores = mask_filtered_scores(scores, targets, filter_answers, strict=strict)
-    return compute_raw_ranks(filtered_scores, targets)
+        return compute_raw_ranks(scores, targets, chunk_size=chunk_size)
+    targets = targets.to(device=scores.device, dtype=torch.long)
+    rank_chunks = []
+    for st in range(0, n_q, chunk_size):
+        ed = min(st + chunk_size, n_q)
+        flt_c = mask_filtered_scores(scores[st:ed], targets[st:ed], filter_answers[st:ed], strict=strict)
+        rank_chunks.append(compute_raw_ranks(flt_c, targets[st:ed], chunk_size=chunk_size))
+    return torch.cat(rank_chunks) if len(rank_chunks) > 1 else rank_chunks[0]
+
+
+def compute_pair_ranks(
+    pair_scores: torch.Tensor,
+    q_to_pair: torch.Tensor,
+    targets: torch.Tensor,
+    filter_answers: list[set[int]] | None = None,
+    strict: bool = True,
+    *,
+    chunk_size: int = 256,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute exact `(ent_raw, ent_filter)` ranks directly from `[P, |V|]` pair scores without `[Q, |V|]` expansion."""
+    n_q = targets.numel()
+    if n_q == 0:
+        empty = pair_scores.new_empty(0, dtype=torch.float32)
+        return empty, empty
+    targets = targets.to(device=pair_scores.device, dtype=torch.long)
+    q_to_pair = q_to_pair.to(device=pair_scores.device, dtype=torch.long)
+    raw_chunks = []
+    flt_chunks = []
+    for st in range(0, n_q, chunk_size):
+        ed = min(st + chunk_size, n_q)
+        sc_c = pair_scores[q_to_pair[st:ed]]
+        tg_c = targets[st:ed]
+        raw_c = compute_raw_ranks(sc_c, tg_c, chunk_size=chunk_size)
+        raw_chunks.append(raw_c)
+        if filter_answers is None:
+            flt_chunks.append(raw_c)
+        else:
+            masked_c = mask_filtered_scores(sc_c, tg_c, filter_answers[st:ed], strict=strict)
+            flt_chunks.append(compute_raw_ranks(masked_c, tg_c, chunk_size=chunk_size))
+    raw_out = torch.cat(raw_chunks) if len(raw_chunks) > 1 else raw_chunks[0]
+    flt_out = torch.cat(flt_chunks) if len(flt_chunks) > 1 else flt_chunks[0]
+    return raw_out, flt_out
 
 
 def compute_mrr(ranks: torch.Tensor) -> float:
@@ -211,11 +261,14 @@ class RankingEvaluator:
 
     def rank_batch(
         self,
-        ent_score: torch.Tensor,
+        ent_score: Optional[torch.Tensor],
         rel_score: Optional[torch.Tensor],
         target_quads: torch.Tensor,
         ent_answers: Optional[dict] = None,
         rel_answers: Optional[dict] = None,
+        *,
+        pair_scores: Optional[torch.Tensor] = None,
+        q_to_pair: Optional[torch.Tensor] = None,
     ) -> dict[str, torch.Tensor]:
         ent_targets = target_quads[:, 2]
         rel_targets = target_quads[:, 1]
@@ -231,12 +284,17 @@ class RankingEvaluator:
             else None
         )
 
-        ent_raw = compute_raw_ranks(ent_score, ent_targets)
-        ent_flt = (
-            compute_filtered_ranks(ent_score, ent_targets, ent_filter, strict=self.strict_filter)
-            if ent_filter is not None
-            else ent_raw
-        )
+        if ent_score is None and pair_scores is not None and q_to_pair is not None:
+            ent_raw, ent_flt = compute_pair_ranks(
+                pair_scores, q_to_pair, ent_targets, ent_filter, strict=self.strict_filter
+            )
+        else:
+            ent_raw = compute_raw_ranks(ent_score, ent_targets)
+            ent_flt = (
+                compute_filtered_ranks(ent_score, ent_targets, ent_filter, strict=self.strict_filter)
+                if ent_filter is not None
+                else ent_raw
+            )
 
         ranks = {"ent_raw": ent_raw.detach().cpu(), "ent_filter": ent_flt.detach().cpu()}
         if rel_score is None:
@@ -270,13 +328,22 @@ class RankingEvaluator:
         )
         with torch.no_grad():
             for batch in iterator:
-                ent_score, rel_score, target_quads = forward_batch_fn(batch)
+                fwd_out = forward_batch_fn(batch)
+                if len(fwd_out) == 4:
+                    ent_score, rel_score, target_quads, aux = fwd_out
+                else:
+                    ent_score, rel_score, target_quads = fwd_out
+                    aux = None
+                pair_sc = aux.get("pair_ent_score") if isinstance(aux, dict) else None
+                q2p = aux.get("q_to_pair") if isinstance(aux, dict) else None
                 ranks = self.rank_batch(
                     ent_score=ent_score,
                     rel_score=rel_score,
                     target_quads=target_quads,
                     ent_answers=ent_answers,
                     rel_answers=rel_answers,
+                    pair_scores=pair_sc,
+                    q_to_pair=q2p,
                 )
                 if not buffers["ent_raw"] and "rel_raw" in ranks:
                     buffers.update(rel_raw=[], rel_filter=[])
@@ -457,12 +524,21 @@ class HistoricalRegimeEvaluator:
 
         def forward(batch):
             t, start = coverage.check(trainer, batch)
-            ent, rel, quads = forward_batch(batch)
+            if forward_batch_fn is None:
+                ent, rel, quads = trainer._forward_batch(batch, return_pair_only=True)
+                aux = trainer._last_auxiliary
+            else:
+                fwd_res = forward_batch(batch)
+                if len(fwd_res) == 4:
+                    ent, rel, quads, aux = fwd_res
+                else:
+                    ent, rel, quads = fwd_res
+                    aux = trainer._last_auxiliary
             rows = quads.detach().cpu()
             if not torch.equal(rows, batch[2][0].cpu()):
                 raise ValueError(f"Forward changed query order at {t}")
             snapshots.append((rows, start))
-            return ent, rel, quads
+            return ent, rel, quads, aux
 
         ranks = evaluator.collect_ranks(
             loader=loader, forward_batch_fn=forward, ent_answers=ent_answers,

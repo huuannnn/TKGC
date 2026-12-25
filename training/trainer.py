@@ -756,8 +756,12 @@ class Trainer:
             self.model.eval()
             start_time = time.time()
             if regimes is None:
+                def _pair_forward(b):
+                    e_s, r_s, t_q = self._forward_batch(b, return_pair_only=True)
+                    return e_s, r_s, t_q, self._last_auxiliary
+
                 ranks = evaluator.collect_ranks(
-                    loader=test_loader, forward_batch_fn=self._forward_batch,
+                    loader=test_loader, forward_batch_fn=_pair_forward,
                     ent_answers=ent_answers, rel_answers=rel_answers,
                 )
             else:

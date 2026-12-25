@@ -102,7 +102,7 @@ class TemporalKnowledgeGraph:
 
         snapshots = []
         seen_before = torch.zeros(self.num_nodes, dtype=torch.bool)
-        for chunk in chunks:
+        for snap_idx, chunk in enumerate(chunks):
             edge_index = torch.stack((chunk[:, 0], chunk[:, 2]), dim=0).contiguous()
             rel = chunk[:, 1].contiguous()
             snap = Data(edge_index=edge_index, edge_attr=rel, num_nodes=self.num_nodes)
@@ -110,6 +110,7 @@ class TemporalKnowledgeGraph:
                 seen_before = seen_before.index_fill(0, edge_index.flatten(), True)
             # Cumulative entity visibility strictly through this snapshot (<= this snapshot's timestamp)
             snap.seen_entities_through = seen_before
+            snap._tkg_ref = (self, snap_idx)
             snapshots.append(snap)
         return snapshots, snapshot_times, chunks
 

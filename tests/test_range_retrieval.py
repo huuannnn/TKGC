@@ -321,7 +321,7 @@ class SnapshotReuseTests(unittest.TestCase):
                      c.cross_align_msg, c.sig_time_proj, c.sig_surv_proj,
                      c.sig_role_act_surv, c.sig_role_act_part,
                      c.peer_sender, c.peer_receiver, c.peer_align_msg, c.peer_kernel_ent,
-                     c.peer_target_onset, c.peer_target_time,
+                     c.peer_target_onset, c.peer_target_time, c.hop2_compat,
                      c.range_onset_proj, c.range_time_proj,
                      model.fusion.entity_gate, model.fusion.motion_gate,
                      c.cross.value, c.cross.gate, c.peer.value, c.peer.gate, roles.sender_role, roles.receiver_role, roles.receiver_inverse,
@@ -832,6 +832,53 @@ class ModelContractTests(unittest.TestCase):
                 with self.subTest(local=local, glob=glob), self.assertRaisesRegex(ValueError, reason):
                     model([None] * 2, q, history_times=local, target_time=3,
                           global_history=[None] * 3, global_history_times=glob)
+
+    def test_causal_stream_recovers_out_of_window_repeat_and_has_zero_future_leakage(self):
+        from datasets.tkg import TemporalKnowledgeGraph
+        from training.evaluation import compute_pair_ranks
+        ns = notebook_model()
+        with torch.random.fork_rng():
+            torch.manual_seed(31)
+            # Snapshot 0 (t=10): (0, 0, 5) and 2-hop chain (3, 0, 4) -> (4, 1, 6); Snapshots 1..2 (t=20, 30): filler facts;
+            # Snapshot 3 (t=40): query (0, 0, 5) is `repeat_out_window` under `max_global_len=2`!
+            quads_a = [
+                (0, 0, 5, 10), (3, 0, 4, 10), (4, 1, 6, 10),
+                (1, 0, 2, 20),
+                (2, 1, 1, 30),
+                (0, 0, 5, 40), (3, 1, 6, 40), (7, 0, 8, 50),
+            ]
+            # Modify future facts at t >= 40 completely in `quads_b` — predictions at t=40 MUST be bit-for-bit identical!
+            quads_b = [
+                (0, 0, 5, 10), (3, 0, 4, 10), (4, 1, 6, 10),
+                (1, 0, 2, 20),
+                (2, 1, 1, 30),
+                (0, 0, 8, 40), (3, 1, 7, 40), (0, 0, 7, 50), (3, 0, 8, 60),
+            ]
+            tkg_a = TemporalKnowledgeGraph(quads_a, num_nodes=9, num_rels=2, add_inverse=True)
+            tkg_b = TemporalKnowledgeGraph(quads_b, num_nodes=9, num_rels=2, add_inverse=True)
+            cfg = dict(ns['model_config'], embedding_dim=8, channels=4)
+            dcfg = dict(history_len=1, max_global_len=2, time_interval=10.0)
+            model = ns['Model'].from_config(cfg, dcfg, 9, 4).eval()
+
+            probe_q = torch.tensor([[0, 0, 5, 40], [3, 1, 6, 40]], dtype=torch.long)
+            with torch.no_grad():
+                model([tkg_a.get_snapshot(2)], probe_q, [30], 40,
+                      [tkg_a.get_snapshot(1), tkg_a.get_snapshot(2)], [20, 30], _return_pair_only=True)
+                sc_a = model.last_auxiliary['pair_ent_score'].clone()
+                q2p = model.last_auxiliary['q_to_pair'].clone()
+
+                model([tkg_b.get_snapshot(2)], probe_q, [30], 40,
+                      [tkg_b.get_snapshot(1), tkg_b.get_snapshot(2)], [20, 30], _return_pair_only=True)
+                sc_b = model.last_auxiliary['pair_ent_score'].clone()
+
+            # Zero future leakage (`>= t=40` edits cannot alter scores at `t=40` by a single bit!):
+            torch.testing.assert_close(sc_a, sc_b, rtol=0, atol=0)
+            # Verify `compute_pair_ranks` matches dense `compute_filtered_ranks` bit-for-bit:
+            from training.evaluation import compute_filtered_ranks, compute_raw_ranks
+            flt = [{5, 2}, {6}]
+            raw_p, flt_p = compute_pair_ranks(sc_a, q2p, probe_q[:, 2], flt, chunk_size=1)
+            torch.testing.assert_close(raw_p, compute_raw_ranks(sc_a[q2p], probe_q[:, 2]), rtol=0, atol=0)
+            torch.testing.assert_close(flt_p, compute_filtered_ranks(sc_a[q2p], probe_q[:, 2], flt), rtol=0, atol=0)
 
 
 if __name__ == '__main__':
