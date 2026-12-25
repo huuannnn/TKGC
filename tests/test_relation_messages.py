@@ -68,21 +68,25 @@ class EmbeddingTests(unittest.TestCase):
         ))
         switch = torch.stack((m.onset_lag_emb.weight[1], torch.zeros_like(m.onset_lag_emb.weight[0])))
         load = torch.stack((m.slot_lag_emb.weight[1], torch.zeros_like(m.slot_lag_emb.weight[0])))
+        ro_persist = torch.stack((-m.drop_lag_emb.weight[0], torch.zeros_like(m.drop_lag_emb.weight[0])))
         x = F.gelu(
             m.event_object(dst) + m.event_relation(self.rel[0]) + m.event_time(timing)
-            + m.event_traj(traj) + m.event_switch(switch) + m.event_surv(surv) + m.event_load(load)
+            + m.event_traj(traj) + m.event_switch(switch) + m.event_surv(surv)
+            + m.event_load(load) + m.event_ro_persist(ro_persist)
         )
         pair_vec_0 = m.triple_sub_proj(self.ent[0]) * torch.tanh(m.triple_rel_proj(self.rel[0]))
         struct_c = (pair_vec_0 * m.triple_obj_proj(dst)).sum(dim=-1, keepdim=True) / (8.0 ** 0.5)
         amp = torch.sigmoid(
             m.same_amp_content(x) + m.same_amp_time(timing) + m.same_amp_traj(traj)
-            + m.same_amp_surv(surv) + m.same_amp_switch(switch) + m.same_amp_load(load) + struct_c
+            + m.same_amp_surv(surv) + m.same_amp_switch(switch) + m.same_amp_load(load)
+            + m.same_amp_ro_persist(ro_persist) + struct_c
         )
         # Isotropic scalar binding preserves 0-degree spherical alignment with each candidate dst!
         self.assertEqual(amp.shape, (2, 1))
         rec_logits = (
-            m.same_recency(timing) + m.same_traj_recency(traj) + m.same_switch_recency(switch)
-            + m.same_surv_recency(surv) + m.same_load_recency(load) + struct_c + mass.log()
+            m.same_content_recency(x) + m.same_recency(timing) + m.same_traj_recency(traj)
+            + m.same_switch_recency(switch) + m.same_surv_recency(surv) + m.same_load_recency(load)
+            + m.same_ro_persist_recency(ro_persist) + struct_c + mass.log()
         )
         recency = F.softmax(rec_logits, dim=0)
         torch.testing.assert_close(c["same"][0], (dst * amp * recency).sum(0))
@@ -119,10 +123,10 @@ class EmbeddingTests(unittest.TestCase):
         amp = torch.sigmoid(m.same_amp_content(x) + m.same_amp_time(t_lag) + m.same_amp_traj(traj) + struct_024)
         # Competitive group softmax equals 1.0 on a unique historical target in (0, 2)!
         torch.testing.assert_close(c["same"][1], self.ent[4] * amp)
-        # With a single historical target in (0, 2), peeled mode 0 captures exact 0-degree isotropic ent[4] * amp and excess modes h >= 1 are capacity-gated to zero!
-        torch.testing.assert_close(c["same_modes"][1, 0], self.ent[4] * amp)
+        # With a single historical target in (0, 2), exact unblurred pole 0 captures 0-degree isotropic ent[4] * (0.5 + 0.5 * amp) and excess poles h >= 1 are exactly zero!
+        torch.testing.assert_close(c["same_modes"][1, 0], self.ent[4] * (0.5 + 0.5 * amp))
         torch.testing.assert_close(
-            c["same_modes"][1, 1:], torch.zeros_like(c["same_modes"][1, 1:]), atol=1e-12, rtol=0
+            c["same_modes"][1, 1:], torch.zeros_like(c["same_modes"][1, 1:]), atol=0, rtol=0
         )
         torch.testing.assert_close(activity[1], t_lag)
         self.assertFalse(
@@ -156,16 +160,20 @@ class EmbeddingTests(unittest.TestCase):
             m.event_switch.weight.zero_()
             m.event_surv.weight.zero_()
             m.event_load.weight.zero_()
+            m.event_ro_persist.weight.zero_()
+            m.same_content_recency.weight.zero_()
             m.same_recency.weight.zero_()
             m.same_traj_recency.weight.zero_()
             m.same_switch_recency.weight.zero_()
             m.same_surv_recency.weight.zero_()
             m.same_load_recency.weight.zero_()
+            m.same_ro_persist_recency.weight.zero_()
             m.same_amp_time.weight.zero_()
             m.same_amp_traj.weight.zero_()
             m.same_amp_surv.weight.zero_()
             m.same_amp_switch.weight.zero_()
             m.same_amp_load.weight.zero_()
+            m.same_amp_ro_persist.weight.zero_()
             m.triple_obj_proj.weight.zero_()
         graphs = [self.snap, snapshot([(0, 0, 1), (0, 0, 4)])]
         dst = self.ent[[1, 4]]
@@ -332,7 +340,7 @@ class EmbeddingTests(unittest.TestCase):
             h, r, history, temporal,
             same, same_modes, cross, peer_aligned, peer_ent_aligned,
             range_aligned, activity, role_signatures, same_log_priors,
-            rel_persist, peer_ent_modes, peer_ent_mass,
+            rel_persist, peer_ent_modes, peer_ent_mass, range_ent_burst,
         ) = self.comp(
             ent, dyn, kernel, [early, late], self.pairs,
             relation_delta=aux["relation_delta"], object_step=step, return_aligned=True,
@@ -343,7 +351,8 @@ class EmbeddingTests(unittest.TestCase):
             h, r, history, ent, temporal=temporal, same=same, same_modes=same_modes,
             same_log_priors=same_log_priors, cross=cross, peer=peer_aligned, peer_ent=peer_ent_aligned,
             peer_ent_modes=peer_ent_modes, peer_ent_mass=peer_ent_mass,
-            range_aligned=range_aligned, activity=activity, rel_persist=rel_persist,
+            range_aligned=range_aligned, range_ent_burst=range_ent_burst,
+            activity=activity, rel_persist=rel_persist,
             role_signatures=role_signatures, sub_role_sig=sub_role_sig,
         )[:, 4].mean()
         gradients = torch.autograd.grad(loss, (ent, rel, kernel, *self.comp.parameters(), *decoder.parameters()))
@@ -529,6 +538,7 @@ class EmbeddingTests(unittest.TestCase):
         peer_ent_modes = decode.call_args.kwargs["peer_ent_modes"]
         peer_ent_mass = decode.call_args.kwargs["peer_ent_mass"]
         range_aligned = decode.call_args.kwargs["range_aligned"]
+        range_ent_burst = decode.call_args.kwargs["range_ent_burst"]
         activity = decode.call_args.kwargs["activity"]
         rel_persist = decode.call_args.kwargs["rel_persist"]
         role_signatures = decode.call_args.kwargs["role_signatures"]
@@ -542,11 +552,12 @@ class EmbeddingTests(unittest.TestCase):
             subject, relation, history, temporal=temporal, same=same, same_modes=same_modes,
             same_log_priors=same_log_priors, cross=cross, peer=peer, peer_ent=peer_ent,
             peer_ent_modes=peer_ent_modes, peer_ent_mass=peer_ent_mass,
-            range_aligned=range_aligned, activity=activity, rel_persist=rel_persist,
+            range_aligned=range_aligned, range_ent_burst=range_ent_burst,
+            activity=activity, rel_persist=rel_persist,
             role_signatures=role_signatures, sub_role_sig=sub_role_sig, return_sig_query=True,
         )
         point_logits = torch.einsum("qhd,vd->qhv", modes, entities) / 8**.5
-        n_same_m = 1 + model.ent_decoder.num_same_modes
+        n_same_m = model.ent_decoder.num_same_modes
         n_ind_m = modes.size(1) - n_same_m
         sig_pad = torch.cat((
             point_logits.new_zeros(len(subject), n_same_m, len(entities)),
@@ -631,8 +642,8 @@ class EmbeddingTests(unittest.TestCase):
         )
         # `q_same_single` (`q_same_ind`) stays completely unpolluted by `peer_vec`, `range_vec`, and `phi`!
         torch.testing.assert_close(q_same_ind, q_cross)
-        self.assertEqual(modes_ind.size(1), dec.num_same_modes + 2)
-        self.assertEqual(lw_ind.size(1), dec.num_same_modes + 2)
+        self.assertEqual(modes_ind.size(1), dec.num_same_modes + 1)
+        self.assertEqual(lw_ind.size(1), dec.num_same_modes + 1)
         self.assertEqual(q_sig_ind.shape, (3, 8))
         # Verify hierarchical mixture weights normalize to 1 and every output row is an exact log-probability distribution!
         torch.testing.assert_close(lw_ind.logsumexp(dim=-1), lw_ind.new_zeros(3), atol=1e-12, rtol=0)
@@ -674,8 +685,8 @@ class EmbeddingTests(unittest.TestCase):
         # Inductive family weight `lw[:, -1]` and total Same family weight `logsumexp(lw[:, :-1])` are 100% invariant to `same_log_priors`!
         torch.testing.assert_close(lw_a[:, -1], lw_b[:, -1], atol=1e-12, rtol=0)
         torch.testing.assert_close(lw_a[:, :-1].logsumexp(dim=-1), lw_b[:, :-1].logsumexp(dim=-1), atol=1e-12, rtol=0)
-        self.assertGreater((lw_b[0, 1] - lw_b[0, 2]).item(), (lw_a[0, 1] - lw_a[0, 2]).item())
-        # Verify capacity-gated excess modes `h >= k` auto-suppress cleanly and relation persistence differentiates persistent vs one-shot turnover histories!
+        self.assertGreater((lw_b[0, 0] - lw_b[0, 1]).item(), (lw_a[0, 0] - lw_a[0, 1]).item())
+        # Verify exact unblurred poles keep full radius on active targets `0..k-1`, zero norm on excess poles `h >= k`, and relation persistence differentiates persistent vs one-shot turnover histories!
         comp = self.ns["InductiveRepresentationComposer"](num_rels=4, dim=8, max_history_len=4, num_same_modes=12).double().eval()
         ent_s = self.ns["spherical_project"](torch.randn(10, 8, dtype=torch.double))
         rel_s = self.ns["spherical_project"](torch.randn(4, 8, dtype=torch.double))
@@ -690,10 +701,10 @@ class EmbeddingTests(unittest.TestCase):
             relation_delta=torch.zeros_like(rel_s), return_aligned=True,
         )
         sm_out, rel_pers_out = out_c[5], out_c[13]
-        # Query 0 has k=2 targets -> modes 0..1 absorb >95% of candidate capacity and excess modes h >= 3 are capacity-gated to ~0 norm!
-        self.assertGreater(sm_out[0, 0].norm().item(), 0.5)
-        self.assertGreater(sm_out[0, 1].norm().item(), 0.5)
-        torch.testing.assert_close(sm_out[0, 3:], torch.zeros_like(sm_out[0, 3:]), atol=1e-6, rtol=0)
+        # Query 0 has k=2 targets -> poles 0..1 are exact unblurred candidate directions and excess poles h >= 2 are strictly 0!
+        self.assertGreater(sm_out[0, 0].norm().item(), 1.4)
+        self.assertGreater(sm_out[0, 1].norm().item(), 1.4)
+        torch.testing.assert_close(sm_out[0, 2:], torch.zeros_like(sm_out[0, 2:]), atol=0, rtol=0)
         # Persistent relation 0 vs one-shot turnover relation 1 produce distinct non-zero persistence signatures!
         self.assertGreater(rel_pers_out[0].norm().item(), 0.0)
         self.assertGreater(rel_pers_out[1].norm().item(), 0.0)

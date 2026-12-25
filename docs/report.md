@@ -107,35 +107,39 @@ $$
 
 Thực thể chưa xuất hiện trong cả hai cửa sổ có $\tilde E_i=E_i^0$ ($\delta_i^0=0$) nên giữ nguyên $E_i^*=E_i^0$.
 
-### 4.2. Phổ vai trò trực giao trên mặt cầu, chữ ký bền bỉ quan hệ và ba nguồn thông tin lịch sử
+### 4.2. Phổ vai trò trực giao trên mặt cầu, chữ ký sống sót cấp đích và ba nguồn thông tin lịch sử
 
 Vector $\ell_{i(\tau)}$ mã hóa vị trí của đồ thị trong cửa sổ, với chỉ số 0 ứng với đồ thị gần nhất. Mỗi bộ ba phân biệt $(u,j,o)$ trong cửa sổ có chỉ báo hiện diện nhị phân $p_{ujo}(\tau)\in\{0,1\}$ tại khe $\tau$ ($p_{ujo}(-1)=0$), tập thời điểm xuất hiện $T_{ujo}$, khối lượng nhân thời gian $w_{ujo}=\sum_{\tau\in T_{ujo}}K_j(\tau)$ và biểu diễn độ trễ có trọng số nhân $a_{ujo}=\sum_{\tau\in T_{ujo}}K_j(\tau)\ell_{i(\tau)}$.
 
-Để phân biệt ứng viên đang hoạt động liên tục đến sát thời điểm truy vấn với ứng viên cũ đã đứt quãng hoặc đã bị đối tác khác chiếm dụng, mô hình trích xuất khởi phát $p_{ujo}^+(\tau)=p_{ujo}(\tau)(1-p_{ujo}(\tau-1))$, chấm dứt $p_{ujo}^-(\tau)=p_{ujo}(\tau-1)(1-p_{ujo}(\tau))$ và tích hậu tố duy trì liên tục đến bước gần nhất $p_{ujo}^{\rm surv}(\tau)=\prod_{s=\tau}^{H-1}p_{ujo}(s)$ bằng bốn bảng nhúng độ trễ không trộn nhân $\ell^{\rm slot},\ell^{\rm on},\ell^{\rm off},\ell^{\rm surv}$, đồng thời tính vector chuyển đối tác loại trừ chủ thể $q_{-u,jo}^{\rm sw}$ cùng vector tải đối tác đồng hoạt động $q_{-u,jo}^{\rm load}$ trên các chủ thể khác $u'\ne u$ cùng chia sẻ $(j,o)$:
+Để phân biệt ứng viên đang hoạt động liên tục đến sát thời điểm truy vấn với ứng viên cũ đã đứt quãng hoặc thuộc đích có tần suất luân chuyển cao, mô hình trích xuất khởi phát $p_{ujo}^+(\tau)=p_{ujo}(\tau)(1-p_{ujo}(\tau-1))$, chấm dứt $p_{ujo}^-(\tau)=p_{ujo}(\tau-1)(1-p_{ujo}(\tau))$, tự duy trì bước kề $p_{ujo}^{\rm pers}(\tau)=p_{ujo}(\tau)p_{ujo}(\tau-1)$ ($\tau\ge 1$) và tích hậu tố duy trì liên tục đến bước gần nhất $p_{ujo}^{\rm surv}(\tau)=\prod_{s=\tau}^{H-1}p_{ujo}(s)$, đồng thời tính ba đại lượng loại trừ chủ thể trên các chủ thể khác $u'\ne u$ cùng chia sẻ $(j,o)$ gồm vector chuyển đối tác $q_{-u,jo}^{\rm sw}$, vector tải đồng hoạt động $q_{-u,jo}^{\rm load}$ và **chữ ký sống sót nội tại của đích** $q_{-u,jo}^{\rm ro}$:
 
 $$
 z_{ujo}^{\rm slot}=\sum_\tau p_{ujo}(\tau)\,\ell_{i(\tau)}^{\rm slot},\qquad
 z_{ujo}^{\rm on}=\sum_\tau p_{ujo}^+(\tau)\,\ell_{i(\tau)}^{\rm on},\qquad
-z_{ujo}=z_{ujo}^{\rm slot}+z_{ujo}^{\rm on}-\sum_\tau p_{ujo}^-(\tau)\,\ell_{i(\tau)}^{\rm off},\qquad
-z_{ujo}^{\rm surv}=\sum_\tau p_{ujo}^{\rm surv}(\tau)\,\ell_{i(\tau)}^{\rm surv},
+z_{ujo}^{\rm off}=\sum_\tau p_{ujo}^-(\tau)\,\ell_{i(\tau)}^{\rm off},\qquad
+z_{ujo}=z_{ujo}^{\rm slot}+z_{ujo}^{\rm on}-z_{ujo}^{\rm off},
 $$
 
 $$
-q_{-u,jo}^{\rm sw}=\begin{cases}\dfrac{1}{N_{-u,jo}}\sum_{u'\ne u:\,T_{u'jo}\ne\varnothing}z_{u'jo}^{\rm on},& N_{-u,jo}>0,\\ 0,& N_{-u,jo}=0,\end{cases}\qquad
-q_{-u,jo}^{\rm load}=\begin{cases}\dfrac{1}{N_{-u,jo}}\sum_{u'\ne u:\,T_{u'jo}\ne\varnothing}z_{u'jo}^{\rm slot},& N_{-u,jo}>0,\\ 0,& N_{-u,jo}=0,\end{cases}
+z_{ujo}^{\rm surv}=\sum_\tau p_{ujo}^{\rm surv}(\tau)\,\ell_{i(\tau)}^{\rm surv},\qquad
+z_{ujo}^{\rm ro}=\sum_{\tau=1}^{H-1}p_{ujo}^{\rm pers}(\tau)\,\ell_{i(\tau)}^{\rm pers}-z_{ujo}^{\rm off},
 $$
 
 $$
-c_{ujo}=\operatorname{GELU}\big(L_o(E_o^*)+L_J(R_j(t))+W_\tau a_{ujo}+W_z z_{ujo}+W_{\rm sw}q_{-u,jo}^{\rm sw}+W_{\rm surv}z_{ujo}^{\rm surv}+W_{\rm load}q_{-u,jo}^{\rm load}\big).
+\big(q_{-u,jo}^{\rm sw},\,q_{-u,jo}^{\rm load},\,q_{-u,jo}^{\rm ro}\big)=\begin{cases}\dfrac{1}{N_{-u,jo}}\sum_{u'\ne u:\,T_{u'jo}\ne\varnothing}\big(z_{u'jo}^{\rm on},\,z_{u'jo}^{\rm slot},\,z_{u'jo}^{\rm ro}\big),& N_{-u,jo}>0,\\ (0,0,0),& N_{-u,jo}=0,\end{cases}
 $$
 
-**Chữ ký bền bỉ so với đổi ngôi theo quan hệ $v_r^{\rm pers}\in\mathbb R^d$.** Các quan hệ trong đồ thị tri thức thời gian phân cực rõ rệt giữa quan hệ trạng thái bền bỉ (lặp lại qua nhiều khe liên tiếp) và quan hệ sự kiện tức thời một lần (luôn chuyển sang đích mới). Trên mọi bước chuyển tiếp $\tau-1\to\tau$ trong cửa sổ ($1\le\tau<H$), mô hình nhúng trực tiếp hiệu giữa tự duy trì $p_{ujo}(\tau)p_{ujo}(\tau-1)$ và đổi ngôi $p_{ujo}(\tau)(1-p_{ujo}(\tau-1))$ qua hai bảng nhúng độ trễ $\ell^{\rm pers},\ell^{\rm turn}$ rồi chuẩn hóa trung bình trên tập bộ ba hoạt động của từng vai trò $j$:
+$$
+c_{ujo}=\operatorname{GELU}\big(L_o(E_o^*)+L_J(R_j(t))+W_\tau a_{ujo}+W_z z_{ujo}+W_{\rm sw}q_{-u,jo}^{\rm sw}+W_{\rm surv}z_{ujo}^{\rm surv}+W_{\rm load}q_{-u,jo}^{\rm load}+W_{\rm ro}q_{-u,jo}^{\rm ro}\big).
+$$
+
+**Chữ ký bền bỉ so với đổi ngôi theo quan hệ $v_r^{\rm pers}\in\mathbb R^d$.** Trên mọi bước chuyển tiếp $\tau-1\to\tau$ trong cửa sổ ($1\le\tau<H$), mô hình nhúng trực tiếp hiệu giữa tự duy trì $p_{ujo}(\tau)p_{ujo}(\tau-1)$ và đổi ngôi $p_{ujo}(\tau)(1-p_{ujo}(\tau-1))$ qua hai bảng nhúng độ trễ $\ell^{\rm pers},\ell^{\rm turn}$ rồi chuẩn hóa trung bình trên tập bộ ba hoạt động của từng vai trò $j$:
 
 $$
 v_j^{\rm pers}=\begin{cases}S\!\left(\dfrac{1}{N_j^{\rm tri}}\sum_{(u,o):T_{ujo}\ne\varnothing}\sum_{\tau=1}^{H-1}\Big(p_{ujo}(\tau)p_{ujo}(\tau-1)\,\ell_{i(\tau)}^{\rm pers}-p_{ujo}(\tau)(1-p_{ujo}(\tau-1))\,\ell_{i(\tau)}^{\rm turn}\Big)\right),& H>1\land N_j^{\rm tri}>0,\\ 0,& \text{ngược lại}.\end{cases}
 $$
 
-**Phổ vai trò trực giao trên mặt cầu $\Phi\in\mathcal S_d^{|\mathcal E|\times d}$.** Trên mặt cầu chiều thấp $\mathcal S_d$, bảng định danh điểm $E^*$ phân tán đều các thực thể cùng loại để kênh lặp trực tiếp phân giải chính xác từng cá nhân; đồng thời một thực thể đa vai trò không nên bị pha loãng chữ ký theo hệ số trung bình $1/|\text{roles}(v)|$. Với cơ sở phổ vai trò khởi tạo từ khung trực giao $P_j^0\in\mathcal S_d$ được điều biến bởi trạng thái quan hệ động $P_j(t)=\operatorname{proj}_{\mathcal S_d}(P_j^0+L_{\phi,{\rm role}}(R_j(t)))$, trung bình đối tác $\bar p_{vj}=\operatorname{GELU}\!\left(\frac{1}{M_{vj}}\sum_{u:T_{vju}\ne\varnothing}w_{vju}(L_{\phi,{\rm prt}}(E_u^*)+W_{\phi,\tau}a_{vju}+W_{\phi,{\rm surv}}z_{vju}^{\rm surv})\right)$ cùng cường độ hoạt động bị chặn dương $a_{vj}\in(0,2)$ trên từng nhóm $M_{vj}=\sum_{u:T_{vju}\ne\varnothing}w_{vju}>0$, mô hình tích lũy cộng tính phổ vai trò rồi chiếu trở lại $\mathcal S_d$ để giữ chuẩn $\|\Phi_v\|_2=\sqrt d$ cho mọi ứng viên mà không gây thiên lệch chuẩn nút bậc cao:
+**Phổ vai trò trực giao trên mặt cầu $\Phi\in\mathcal S_d^{|\mathcal E|\times d}$.** Với cơ sở phổ vai trò khởi tạo trực giao $P_j^0\in\mathcal S_d$ được điều biến bởi trạng thái quan hệ động $P_j(t)=\operatorname{proj}_{\mathcal S_d}(P_j^0+L_{\phi,{\rm role}}(R_j(t)))$, trung bình đối tác $\bar p_{vj}=\operatorname{GELU}\!\left(\frac{1}{M_{vj}}\sum_{u:T_{vju}\ne\varnothing}w_{vju}(L_{\phi,{\rm prt}}(E_u^*)+W_{\phi,\tau}a_{vju}+W_{\phi,{\rm surv}}z_{vju}^{\rm surv})\right)$ cùng cường độ hoạt động bị chặn dương $a_{vj}\in(0,2)$ trên từng nhóm $M_{vj}>0$, mô hình tích lũy cộng tính phổ vai trò rồi chiếu trở lại $\mathcal S_d$ để giữ chuẩn $\|\Phi_v\|_2=\sqrt d$ cho mọi ứng viên:
 
 $$
 a_{vj}=2\tanh\big(\log(1+M_{vj})\big)\,\sigma\big(L_{\phi,t}(\bar a_{vj})+w_{\phi,s}^\top\bar z_{vj}^{\rm surv}+w_{\phi,p}^\top\bar p_{vj}\big),\qquad
@@ -144,79 +148,36 @@ $$
 
 Cạnh trùng trong cùng một đồ thị chỉ đặt một chỉ báo hiện diện. Hệ số truyền ngữ cảnh từ quan hệ $j$ sang $r$ là $m_{rj}=L_m(L_s(R_j(t))\odot\sigma(L_t(R_r(t))))$.
 
-**Same và bóc tách đa cực bất biến hoán vị có cổng dung lượng dư ($M=80$).** Với độ tương thích cấu trúc bộ ba $\chi_{ujo}=\frac{1}{\sqrt d}\langle L_{\chi,s}(E_u^*)\odot\tanh(L_{\chi,r}(R_j(t))),\,W_{\chi,o}E_o^*\rangle$, kênh lặp trực tiếp điều biên đẳng hướng từng ứng viên bằng hệ số vô hướng dương $\beta_{sro}=\sigma\big(L_\beta(c_{sro})+w_{\beta,a}^\top a_{sro}+w_{\beta,z}^\top z_{sro}+w_{\beta,{\rm surv}}^\top z_{sro}^{\rm surv}+w_{\beta,{\rm sw}}^\top q_{-s,ro}^{\rm sw}+w_{\beta,{\rm load}}^\top q_{-s,ro}^{\rm load}+\chi_{sro}\big)\in(0,1)$ để bảo toàn góc $0^\circ$ với $E_o^*$ ($\tilde e_{sro}=\beta_{sro}E_o^*$). Bên cạnh cực tiên nghiệm tồn tại chính $H_S$, tối đa $M_{\rm eff}=\min(M,\,\max_{(u,j)}|\{o:T_{ujo}\ne\varnothing\}|)$ hướng bóc tách tuần tự ($h=1,\dots,M_{\rm eff}$) dùng chung một bộ trọng số chấm điểm bất biến hoán vị kết hợp khung dò đơn vị trực giao $\hat u_h=u_h/\|u_h\|_2$ ($\tau_{\rm peel}>4.5$, $\gamma_{\rm rep}>6\sqrt d$). Mỗi bước $h$ được chặn bởi dung lượng chưa bóc tách còn lại $r_{sro}^{(h)}=\max\big(0,\,1-C_{sro}^{(h-1)}\big)$ ($C_{sro}^{(0)}=0$) sao cho mọi cực dư thừa $h>|\{o:T_{sro}\ne\varnothing\}|$ tự động triệt tiêu chuẩn về $0$ mà không gây chất chồng cực trùng lặp hay phình tham số theo $M$:
+**Same và gán trực tiếp cực ứng viên đẳng hướng không pha trộn ($M=84$).** Với độ tương thích cấu trúc bộ ba $\chi_{ujo}=\frac{1}{\sqrt d}\langle L_{\chi,s}(E_u^*)\odot\tanh(L_{\chi,r}(R_j(t))),\,W_{\chi,o}E_o^*\rangle$, kênh lặp trực tiếp điều biên đẳng hướng từng ứng viên bằng hệ số vô hướng dương $\beta_{sro}\in(0,1)$ bảo toàn chính xác góc $0^\circ$ với $E_o^*$ ($\tilde e_{sro}=\beta_{sro}E_o^*$), đồng thời ước lượng tiên nghiệm sống sót cạnh tranh $\alpha_{sro}^{(0)}$ trên nhóm $(s,r)$:
 
 $$
-\eta_{sro}^{(0)}=w_\rho^\top a_{sro}+w_{\rho,z}^\top z_{sro}+w_{\rho,{\rm sw}}^\top q_{-s,ro}^{\rm sw}+w_{\rho,{\rm surv}}^\top z_{sro}^{\rm surv}+w_{\rho,{\rm load}}^\top q_{-s,ro}^{\rm load}+\chi_{sro}+\log w_{sro},\qquad
+\eta_{sro}^{(0)}=w_{\rho,c}^\top c_{sro}+w_\rho^\top a_{sro}+w_{\rho,z}^\top z_{sro}+w_{\rho,{\rm sw}}^\top q_{-s,ro}^{\rm sw}+w_{\rho,{\rm surv}}^\top z_{sro}^{\rm surv}+w_{\rho,{\rm load}}^\top q_{-s,ro}^{\rm load}+w_{\rho,{\rm ro}}^\top q_{-s,ro}^{\rm ro}+\chi_{sro}+\log w_{sro},\qquad
 \alpha_{sro}^{(0)}=\frac{\exp\eta_{sro}^{(0)}}{\sum_{o':T_{sro'}\ne\varnothing}\exp\eta_{sro'}^{(0)}},\qquad
-H_S=\sum_{o:T_{sro}\ne\varnothing}\alpha_{sro}^{(0)}\,\tilde e_{sro},
+H_S=\sum_{o:T_{sro}\ne\varnothing}\alpha_{sro}^{(0)}\,\tilde e_{sro}.
 $$
 
-$$
-\pi_{sro}^{(h)}=\big\langle E_o^*\odot\tanh(L_{\rm mod}(R_r(t))),\,\hat u_h\big\rangle,\qquad
-\eta_{sro}^{(h)}=w_{\eta,c}^\top c_{sro}+w_{\eta,a}^\top a_{sro}+w_{\eta,z}^\top z_{sro}+w_{\eta,{\rm sw}}^\top q_{-s,ro}^{\rm sw}+w_{\eta,{\rm surv}}^\top z_{sro}^{\rm surv}+w_{\eta,{\rm load}}^\top q_{-s,ro}^{\rm load}+\chi_{sro}+\log w_{sro}+\tau_{\rm peel}\pi_{sro}^{(h)}-\gamma_{\rm rep}C_{sro}^{(h-1)},
-$$
+Thay vì xấp xỉ qua vòng lặp dò tuần tự dễ gây chồng lấn làm suy giảm chuẩn cực $\kappa$, với tập đích lịch sử $U_{sr}=\{o_1,\dots,o_{k_q}\}$ của $(s,r)$ được sắp thứ tự giảm dần theo $\eta_{sro}^{(0)}$, tối đa $M$ ứng viên đầu tiên ($1\le h\le\min(M,k_q)$) được đặt trực tiếp làm các cực cầu đơn lẻ không pha trộn $\tilde s_q^{(h)}=\frac{1+\beta_{sro_h}}{2}E_{o_h}^*$ kèm log-tiên nghiệm sống sót chính xác $\bar\ell_q^{(h)}=\log\alpha_{sro_h}^{(0)}$ (các khe $h>k_q$ có $\tilde s_q^{(h)}=0$, $\bar\ell_q^{(h)}=-\infty$). Nhờ đó mọi ứng viên đồng hoạt động đều giữ nguyên $100\%$ phương cầu $0^\circ$ và bán kính đầy đủ khi chấm điểm toàn cục trên bảng $E^*$, hoàn toàn loại bỏ nhiễu tâm khối mờ ở truy vấn đa đích.
 
-$$
-\tilde\alpha_{sro}^{(h)}=\frac{\exp\eta_{sro}^{(h)}}{\sum_{o':T_{sro'}\ne\varnothing}\exp\eta_{sro'}^{(h)}},\qquad
-\alpha_{sro}^{(h)}=\tilde\alpha_{sro}^{(h)}\,\max\big(0,\,1-C_{sro}^{(h-1)}\big),\qquad
-C_{sro}^{(h)}=\min\big(1,\,C_{sro}^{(h-1)}+\alpha_{sro}^{(h)}\big),
-$$
-
-$$
-H_S^{(h)}=\sum_{o:T_{sro}\ne\varnothing}\alpha_{sro}^{(h)}\,\tilde e_{sro},\qquad
-\bar\ell_q^{(0)}=\sum_{o:T_{sro}\ne\varnothing}\alpha_{sro}^{(0)}\log\alpha_{sro}^{(0)},\qquad
-\bar\ell_q^{(h)}=\frac{\sum_{o:T_{sro}\ne\varnothing}\alpha_{sro}^{(h)}\log\alpha_{sro}^{(0)}}{\max\!\big(\varepsilon,\,\sum_{o:T_{sro}\ne\varnothing}\alpha_{sro}^{(h)}\big)}.
-$$
-
-**Cross.** Khác với kênh lặp trực tiếp, chuyển giao giữa hai quan hệ khác nhau $j\ne r$ cần biến đổi theo từng tọa độ trên $E^*$. Với cổng tọa độ $g_{ujo}=\sigma(L_c(c_{ujo})+L_a(a_{ujo}))$, $\hat e_{ujo}=E_o^*\odot g_{ujo}$ và hệ số truyền có dấu $T_{rj}^{\rm align}=\tanh\big(W_m^{\rm align}(\sigma(L_t^{\rm align}(R_r(t)))\odot L_s^{\rm align}(R_j(t)))\big)$, kênh này gồm tổng ngữ cảnh $H_C$ và tổng căn chỉnh tọa độ $H_C^{\rm align}$:
+**Cross.** Khác với kênh lặp trực tiếp, chuyển giao giữa hai quan hệ khác nhau $j\ne r$ biến đổi theo từng tọa độ trên $E^*$ qua cổng $g_{ujo}=\sigma(L_c(c_{ujo})+L_a(a_{ujo}))$, $\hat e_{ujo}=E_o^*\odot g_{ujo}$ và hệ số truyền có dấu $T_{rj}^{\rm align}=\tanh\big(W_m^{\rm align}(\sigma(L_t^{\rm align}(R_r(t)))\odot L_s^{\rm align}(R_j(t)))\big)$:
 
 $$
 H_C=\sum_{j\ne r}m_{rj}\odot\sum_{o:T_{sjo}\ne\varnothing}w_{sjo}\,c_{sjo},\qquad
 H_C^{\rm align}=\sum_{j\ne r}T_{rj}^{\rm align}\odot\sum_{o:T_{sjo}\ne\varnothing}w_{sjo}\,\hat e_{sjo}.
 $$
 
-**Peer và hồi quy nhân đồng cấp đa khu vực không suy giảm.** Trong không gian ngữ cảnh, xét các đường cộng tác cùng vai trò $(s,j,a),(p,j,a),(p,j,b)$ với $p\ne s$ và $b\ne a$, chuẩn hóa theo tổng khối lượng nhân của các đích khác tại đồng cấp $(p,j)$ và tại neo chung $(j,a)$:
+**Peer, luồng chuyển dịch đích Markov và hồi quy nhân đồng cấp đa khu vực.** Trong không gian ngữ cảnh, kênh cộng tác cùng vai trò $(s,j,a),(p,j,a),(p,j,b)$ ($p\ne s,b\ne a$) tạo tổng chuẩn hóa $H_P$. Để suy diễn quy nạp cho truy vấn đích mới (`new_tail`) và cặp mới (`unseen_pair`), mô hình kết hợp ba thành phần loại trừ chủ thể trong số học chính xác kép (`float64`): (i) hồi quy nhân đồng cấp dọc $(s,j,a)\leftarrow(p,j,a)\rightarrow(p,r,o)$ ($p\ne s$) phân hoạch thành ước lượng vai trò $\tilde p_q$ trên $\Phi$ và $M_p=8$ khu vực cực trực giao trên $E^*$ với trọng số đích ưu tiên khởi phát sát bước hiện tại; (ii) **luồng chuyển dịch đích cùng quan hệ** $(s,r,a_{\rm old})\leftarrow(p,r,a_{\rm old})\rightsquigarrow(p,r,o_{\rm new})$ ($p\ne s$, với $o_{\rm new}$ có khởi phát mới trong cửa sổ) cộng gộp trực tiếp vào $M_p$ khu vực cực $(\tilde p_{q,k}^E,m_{q,k}^{\rm sec})$; và (iii) cặp vector miền đích loại trừ chủ thể trên cả không gian phổ vai trò $\tilde r_q=S(H_R^{\rm align})$ lẫn không gian điểm nhạy khởi phát $\tilde r_q^E=S(H_{R,E}^{\rm burst})$:
 
 $$
-M_{pj,-a}^{\rm tgt}=\sum_{b\ne a}w_{pjb},\qquad
-\bar c_{pj,-a}=\begin{cases}\frac{1}{M_{pj,-a}^{\rm tgt}}\sum_{b\ne a}w_{pjb}\,c_{pjb},& N_{pj,-a}^{\rm tgt}>0,\\ 0,& N_{pj,-a}^{\rm tgt}=0,\end{cases}
-$$
-
-$$
-M_{-s,ja}^{\rm anc}=\sum_{p\ne s}w_{pja},\qquad
-\bar q_{-s,ja}=\begin{cases}\frac{1}{M_{-s,ja}^{\rm anc}}\sum_{p\ne s}\big(w_{pja}\,\sigma(W_Bc_{pja})\big)\odot\bar c_{pj,-a},& N_{-s,ja}^{\rm anc}>0,\\ 0,& N_{-s,ja}^{\rm anc}=0,\end{cases}\qquad
-H_P=\sum_j m_{rj}\odot\sum_{a:T_{sja}\ne\varnothing}\big(w_{sja}\,\sigma(W_Ac_{sja})\big)\odot\bar q_{-s,ja}.
-$$
-
-Để suy diễn quy nạp cho truy vấn đích mới (`new_tail`) và cặp mới (`unseen_pair`) mà không làm hàng chục ứng viên đồng cấp triệt tiêu nhau thành một tâm khối mờ hay bị suy giảm chuẩn nhiều tầng, mô hình thực hiện **hồi quy nhân đồng cấp khử chính chủ thể trong số học chính xác kép (`float64`)** dọc theo đường đi $(s,j,a)\leftarrow(p,j,a)\rightarrow(p,r,o)$ ($p\ne s$), đồng thời phân hoạch đích đồng cấp trên $E^*$ thành $M_p=8$ khu vực cực trực giao $\hat v_1,\dots,\hat v_{M_p}\in\mathbb S^{d-1}$. Với trọng số đặc hiệu bậc neo nghịch đảo $\hat w_{uja}=d_{ja}^{-1}(0.5+\sigma(L_{\rm anc}(c_{uja})))$, ánh xạ nhân dương chuẩn hóa $\psi(u)\in\mathbb R_+^{K_p}$ và cổng phân khu vực $g_{pro,k}^{\rm sec}=\operatorname{softmax}_k\big(\tau_{\rm sec}\langle E_o^*/\sqrt d,\,\hat v_k\rangle\big)$, mỗi truy vấn thu được vector vai trò chuẩn hóa $\tilde p_q\in\mathbb R^d$ cùng $M_p$ cực khu vực đồng cấp $\tilde p_{q,k}^E\in\mathbb R^d$ và khối lượng khu vực $m_{q,k}^{\rm sec}\ge 0$:
-
-$$
-\bar\phi_{pr}=\frac{\sum_{o:T_{pro}\ne\varnothing}\tilde w_{pro}\,\Phi_o}{\sum_{o:T_{pro}\ne\varnothing}\tilde w_{pro}},\qquad
-\bar e_{pr,k}=\frac{\sum_{o:T_{pro}\ne\varnothing}\tilde w_{pro}\,g_{pro,k}^{\rm sec}\,E_o^*}{\sum_{o:T_{pro}\ne\varnothing}\tilde w_{pro}},\qquad
-\bar\mu_{pr,k}=\frac{\sum_{o:T_{pro}\ne\varnothing}\tilde w_{pro}\,g_{pro,k}^{\rm sec}}{\sum_{o:T_{pro}\ne\varnothing}\tilde w_{pro}},
-$$
-
-$$
-\Omega_q(X)=\sum_j\gamma_{rj}^{\rm peer}\sum_{a:T_{sja}\ne\varnothing}\hat w_{sja}\sum_{p\ne s:\,T_{pja}\ne\varnothing,\,T_{pr}\ne\varnothing}\hat w_{pja}\,\langle\psi(s),\psi(p)\rangle\,X_{pr},
-$$
-
-$$
-\tilde p_q=\begin{cases}S\!\left(\dfrac{\Omega_q(\bar\phi)}{\Omega_q(1)}\right),& \Omega_q(1)>\varepsilon,\\ 0,& \text{ngược lại},\end{cases}\qquad
-m_{q,k}^{\rm sec}=\Omega_q(\bar\mu_{\cdot,k}),\qquad
-\tilde p_{q,k}^E=\begin{cases}S\!\left(\dfrac{\Omega_q(\bar e_{\cdot,k})}{m_{q,k}^{\rm sec}}\right),& m_{q,k}^{\rm sec}>\varepsilon,\\ 0,& \text{ngược lại},\end{cases}
-$$
-
-$$
-H_R^{\rm align}=\begin{cases}\dfrac{\sum_{p\ne s}\sum_{o:T_{pro}\ne\varnothing}w_{pro}\,\sigma(L_{\rm rng}(c_{pro}))\,\Phi_o}{\sum_{p\ne s}\sum_{o:T_{pro}\ne\varnothing}w_{pro}},& \exists p\ne s:\,T_{pr}\ne\varnothing,\\ 0,& \text{ngược lại}.\end{cases}
+H_R^{\rm align}=\begin{cases}\dfrac{\sum_{p\ne s}\sum_{o:T_{pro}\ne\varnothing}w_{pro}\,\sigma(L_{\rm rng}(c_{pro}))\,\Phi_o}{\sum_{p\ne s}\sum_{o:T_{pro}\ne\varnothing}w_{pro}},& \exists p\ne s:\,T_{pr}\ne\varnothing,\\ 0,& \text{ngược lại},\end{cases}\qquad
+H_{R,E}^{\rm burst}=\begin{cases}\dfrac{\sum_{p\ne s}\sum_{o:T_{pro}\ne\varnothing}\tilde w_{pro}^{\rm rng}\,E_o^*}{\sum_{p\ne s}\sum_{o:T_{pro}\ne\varnothing}\tilde w_{pro}^{\rm rng}},& \exists p\ne s:\,T_{pr}\ne\varnothing,\\ 0,& \text{ngược lại}.\end{cases}
 $$
 
 ### 4.3. Điều kiện hóa theo truy vấn
 
-Đặt $p_q=W_sE_s^*\odot\tanh(W_rR_r(t))$. Với $k\in\{S,C,P\}$, mô hình co từng tổng ngữ cảnh $H_k$ một lần qua $S(H_k)$ rồi tính $u_k=U_kS(H_k)$. Vì $H_S$ và $H_S^{(h)}$ đã là tổ hợp lồi trực tiếp của các vector thuộc quả cầu bán kính $\sqrt d$, chương trình giữ nguyên biên độ nguyên bản $\tilde s_q=H_S$, $\tilde s_q^{(h)}=H_S^{(h)}$, đồng thời truyền chữ ký bền bỉ $v_r^{\rm pers}$, $M_p$ cực đồng cấp $(\tilde p_{q,k}^E,m_{q,k}^{\rm sec})$ và trung bình có trọng số $\tilde p_q^E$ sang bộ giải mã:
+Đặt $p_q=W_sE_s^*\odot\tanh(W_rR_r(t))$. Với $k\in\{S,C,P\}$, mô hình co từng tổng ngữ cảnh $H_k$ một lần qua $S(H_k)$ rồi tính $u_k=U_kS(H_k)$:
 
 $$
-h_q=\sum_k u_k\odot\sigma((V_kp_q)\odot u_k),\qquad \tilde s_q=H_S,\qquad \tilde s_q^{(h)}=H_S^{(h)},\qquad \tilde c_q=S(H_C^{\rm align}),\qquad \tilde r_q=S(H_R^{\rm align}).
+h_q=\sum_k u_k\odot\sigma((V_kp_q)\odot u_k),\qquad \tilde s_q=H_S,\qquad \tilde c_q=S(H_C^{\rm align}),\qquad \tilde r_q=S(H_R^{\rm align}),\qquad \tilde r_q^E=S(H_{R,E}^{\rm burst}).
 $$
 
 ## 5. Biểu diễn thời gian, giải mã và hàm mục tiêu
@@ -234,7 +195,7 @@ $$
 R_q^{\rm obj}=\operatorname{Retr}_{R_r(t)}\big(\sigma(L_Q(p_q))\odot b_q\big).
 $$
 
-SphericalQueryDecoder giải mã truy vấn bằng tương tác song tuyến phân rã hạng $m=4d$ trên hai không gian cầu đồng bộ — không gian định danh điểm $E^*$ và không gian phổ vai trò $\Phi$ — mà không dùng tích chập một chiều trên chỉ số tọa độ hay chuẩn hóa theo lô. Ký hiệu ánh xạ dương trơn $\phi_+(x)=\log(1+\exp x)$ và phép chiếu trực giao lên phần bù của $\tilde s_q$ là $\mathcal P_{\tilde s_q}^\perp(x)=x-\frac{\langle x,\tilde s_q\rangle}{\|\tilde s_q\|^2}\tilde s_q$ khi $\|\tilde s_q\|^2>\varepsilon$ (giữ nguyên $x$ khi $\|\tilde s_q\|^2\le\varepsilon$). Đặt $\tilde c_q^\perp=\mathcal P_{\tilde s_q}^\perp(\tilde c_q)$, $\tilde p_q^{E,\perp}=\mathcal P_{\tilde s_q}^\perp(\tilde p_q^E)$ và $\tilde p_{q,k}^{E,\perp}=\mathcal P_{\tilde s_q}^\perp(\tilde p_{q,k}^E)$. Hướng cấu trúc nền dùng chung và ngữ cảnh truy vấn có tích hợp chữ ký bền bỉ $v_r^{\rm pers}$ là
+SphericalQueryDecoder giải mã truy vấn bằng tương tác song tuyến phân rã hạng $m=4d$ trên hai không gian cầu đồng bộ — không gian định danh điểm $E^*$ và không gian phổ vai trò $\Phi$ — mà không dùng tích chập một chiều trên chỉ số tọa độ hay chuẩn hóa theo lô. Ký hiệu ánh xạ dương trơn $\phi_+(x)=\log(1+\exp x)$ và phép chiếu trực giao lên phần bù của $\tilde s_q$ là $\mathcal P_{\tilde s_q}^\perp(x)=x-\frac{\langle x,\tilde s_q\rangle}{\|\tilde s_q\|^2}\tilde s_q$ khi $\|\tilde s_q\|^2>\varepsilon$ (giữ nguyên $x$ khi $\|\tilde s_q\|^2\le\varepsilon$). Đặt $\tilde c_q^\perp=\mathcal P_{\tilde s_q}^\perp(\tilde c_q)$, $\tilde r_q^{E,\perp}=\mathcal P_{\tilde s_q}^\perp(\tilde r_q^E)$, $\tilde p_q^{E,\perp}=\mathcal P_{\tilde s_q}^\perp(\tilde p_q^E)$ và $\tilde p_{q,k}^{E,\perp}=\mathcal P_{\tilde s_q}^\perp(\tilde p_{q,k}^E)$. Hướng cấu trúc nền dùng chung và ngữ cảnh truy vấn có tích hợp chữ ký bền bỉ $v_r^{\rm pers}$ là
 
 $$
 u_q=\operatorname{GELU}(U_sE_s^*+U_hh_q+b_u),\qquad
@@ -251,11 +212,11 @@ $$
 z_q^{\rm base}=\phi_+(L_\kappa(c_q))\odot\operatorname{LN}(g_q)+\gamma_q\odot\tilde c_q^\perp.
 $$
 
-Họ quy nạp (`m = ind`) kế thừa trực tiếp nền cấu trúc $z_q^{\rm base}$ (nhờ đó luôn nhận tín hiệu học từ toàn bộ các sự kiện huấn luyện mà không bị đói đạo hàm), cộng độ lệch định danh điểm kèm lực đẩy chống lặp trơn $-\phi_+(L_{\rm anti}(c_q)+W_{\rm anti}v_r^{\rm pers})\odot\tilde s_q$ để hạ năng lượng các đích cũ trên các quan hệ sự kiện tức thời một lần, đồng thời kết hợp hỗn hợp con đa khu vực đồng cấp trên $(M_p+1)$ hướng điểm với phổ vai trò $z_q^{\rm sig}$ trên $\Phi$:
+Họ quy nạp (`m = ind`) kế thừa trực tiếp nền cấu trúc $z_q^{\rm base}$, cộng độ lệch định danh điểm, vector miền đích nhạy khởi phát $\tilde r_q^{E,\perp}$ cùng lực đẩy chống lặp trơn $-\phi_+(L_{\rm anti}(c_q)+W_{\rm anti}v_r^{\rm pers})\odot\tilde s_q$, đồng thời kết hợp hỗn hợp con đa khu vực đồng cấp và luồng chuyển dịch đích trên $(M_p+1)$ hướng điểm với phổ vai trò $z_q^{\rm sig}$ trên $\Phi$:
 
 $$
 g_q^{\rm ind}=W_o^{\rm ind}\,\operatorname{Drop}(u_q^{\rm ind}\odot v_q^{\rm ind})+W_d^{\rm ind}(E_s^*\odot R_q^{\rm obj}),\qquad
-z_q^{\rm core}=z_q^{\rm base}+\phi_+\big(L_\kappa^{\rm ind}(c_q)\big)\odot\operatorname{LN}(g_q^{\rm ind})-\phi_+\big(L_{\rm anti}(c_q)+W_{\rm anti}v_r^{\rm pers}\big)\odot\tilde s_q,
+z_q^{\rm core}=z_q^{\rm base}+\phi_+\big(L_\kappa^{\rm ind}(c_q)\big)\odot\operatorname{LN}(g_q^{\rm ind})+\phi_+\big(L_{r,e}(c_q)+W_{r,e}\tilde r_q^{E,\perp}\big)\odot\tilde r_q^{E,\perp}-\phi_+\big(L_{\rm anti}(c_q)+W_{\rm anti}v_r^{\rm pers}\big)\odot\tilde s_q,
 $$
 
 $$
@@ -271,19 +232,19 @@ $$
 p_{q,{\rm ind}}(v)=\begin{cases}(1-\lambda_q^{\rm peer})\,\operatorname{softmax}_v\!\Big(\dfrac{\langle z_q^{\rm ind,0},E_v^*\rangle+\langle z_q^{\rm sig},\Phi_v\rangle}{\sqrt d}\Big)+\lambda_q^{\rm peer}\sum_{k=1}^{M_p}\frac{m_{q,k}^{\rm sec}}{\sum_j m_{q,j}^{\rm sec}}\,\operatorname{softmax}_v\!\Big(\dfrac{\langle z_q^{{\rm ind},k},E_v^*\rangle+\langle z_q^{\rm sig},\Phi_v\rangle}{\sqrt d}\Big),& \sum_k m_{q,k}^{\rm sec}>\varepsilon,\\[8pt] \operatorname{softmax}_v\!\Big(\dfrac{\langle z_q^{\rm ind,0},E_v^*\rangle+\langle z_q^{\rm sig},\Phi_v\rangle}{\sqrt d}\Big),& \text{ngược lại}.\end{cases}
 $$
 
-**Hỗn hợp đa cực chia sẻ tham số chuẩn hóa hàm phân hoạch theo từng cực và phân tầng động.** Toàn bộ $M$ cực bóc tách chia sẻ cùng một ánh xạ nồng độ bất biến hoán vị $z_q^{(h)}=z_q^{\rm base}+\phi_+(L_{\alpha,{\rm sh}}(c_q)+W_\beta\tilde s_q^{(h)})\odot\tilde s_q^{(h)}$ ($h=1,\dots,M$) bên cạnh $z_q^{(0)}=z_q^{\rm base}+\phi_+(L_\alpha(c_q)+W_\alpha\tilde s_q)\odot\tilde s_q$. Tầng trộn họ $2$ chiều $\pi_q^{\rm fam}=(\pi_{q,{\rm same}},\pi_{q,{\rm ind}})$ chỉ phụ thuộc bao hình chuẩn cực đại cùng chữ ký bền bỉ $v_r^{\rm pers}$ nên hoàn toàn bất biến với số cực $M$ và bội số đích $k$; trong khi tầng nội bộ $\tilde\pi_{q,m}$ cộng tự nhiên $2\log(\|\tilde s_q^{(m)}\|_2/\sqrt d)$ để tắt toàn bộ các cực rỗng $\|\tilde s_q^{(m)}\|_2=0$ và cho phép chỉ tính toán trên tiền tố cực hoạt động ($16$ cực cho đa số truy vấn, mở rộng đến $M=80$ cho các truy vấn phân nhánh lớn):
+**Hỗn hợp von Mises–Fisher cực ứng viên trực tiếp không pha trộn phân bậc theo bội số đích.** Với truy vấn có từ hai đích lịch sử trở lên ($k_q\ge 2$, $\tilde k_q=\min(M,k_q)$), mô hình loại bỏ hoàn toàn tâm khối trung bình dễ làm nhòe đỉnh và chỉ trộn trực tiếp trên $\tilde k_q$ cực ứng viên đơn lẻ không pha trộn $z_q^{(h)}=z_q^{\rm base}+\phi_+(L_{\alpha,{\rm sh}}(c_q)+W_{\beta,{\rm sh}}\tilde s_q^{(h)})\odot\tilde s_q^{(h)}$ ($h=1,\dots,\tilde k_q$) được gom nhóm khít theo ba bậc bội số $\tilde k_q\in\{[2,4],[5,16],[17,M]\}$:
 
 $$
-\xi_{q,m}^0=w_{\pi,s}^\top\tilde s_q^{(m)}+w_{\pi,n}\frac{\|\tilde s_q^{(m)}\|_2}{\sqrt d},\qquad
-\pi_q^{\rm fam}=\operatorname{softmax}\!\Big(\big(L_\pi(c_q)+W_{\pi,a}a_q+W_{\pi,p}v_r^{\rm pers}\big)_0+\max_{0\le m\le M}\xi_{q,m}^0,\;\big(L_\pi(c_q)+W_{\pi,a}a_q+W_{\pi,p}v_r^{\rm pers}\big)_1+w_{\pi,{\rm sig}}^\top z_q^{\rm sig}+w_{\pi,{\rm ent}}^\top z_q^{\rm ind,0}\Big),
+\xi_{q,h}^0=w_{\pi,s}^\top\tilde s_q^{(h)}+w_{\pi,n}\frac{\|\tilde s_q^{(h)}\|_2}{\sqrt d},\qquad
+\pi_q^{\rm fam}=\operatorname{softmax}\!\Big(\big(L_\pi(c_q)+W_{\pi,a}a_q+W_{\pi,p}v_r^{\rm pers}\big)_0+\max_{1\le h\le\tilde k_q}\xi_{q,h}^0,\;\big(L_\pi(c_q)+W_{\pi,a}a_q+W_{\pi,p}v_r^{\rm pers}\big)_1+w_{\pi,{\rm sig}}^\top z_q^{\rm sig}+w_{\pi,{\rm ent}}^\top z_q^{\rm ind,0}\Big),
 $$
 
 $$
-\tilde\pi_{q,m}=\frac{\exp\!\Big(\xi_{q,m}^0+2\log\frac{\max(\varepsilon,\|\tilde s_q^{(m)}\|_2)}{\sqrt d}+\alpha_{\rm pr}\bar\ell_q^{(m)}\Big)}{\sum_{j=0}^M\exp\!\Big(\xi_{q,j}^0+2\log\frac{\max(\varepsilon,\|\tilde s_q^{(j)}\|_2)}{\sqrt d}+\alpha_{\rm pr}\bar\ell_q^{(j)}\Big)},\qquad
-f_q(v)=\log\!\left(\pi_{q,{\rm same}}\sum_{m=0}^M\tilde\pi_{q,m}\,\operatorname{softmax}_v\!\Big(\frac{\langle z_q^{(m)},E_v^*\rangle}{\sqrt d}\Big)+\pi_{q,{\rm ind}}\,p_{q,{\rm ind}}(v)\right).
+\tilde\pi_{q,h}=\frac{\exp\big(\xi_{q,h}^0+\alpha_{\rm pr}\bar\ell_q^{(h)}\big)}{\sum_{j=1}^{\tilde k_q}\exp\big(\xi_{q,j}^0+\alpha_{\rm pr}\bar\ell_q^{(j)}\big)},\qquad
+f_q(v)=\log\!\left(\pi_{q,{\rm same}}\sum_{h=1}^{\tilde k_q}\tilde\pi_{q,h}\,\operatorname{softmax}_v\!\Big(\frac{\langle z_q^{(h)},E_v^*\rangle}{\sqrt d}\Big)+\pi_{q,{\rm ind}}\,p_{q,{\rm ind}}(v)\right).
 $$
 
-Vì mỗi thành phần đã là phân phối xác suất hợp lệ trên $\mathcal E$ và tổng trọng số trộn bằng $1$, $f_q(v)$ chính xác là log-xác suất chuẩn hóa toàn miền. Khi cặp $(s,r)$ có tối đa một đích lịch sử trực tiếp ($\|\tilde s_q^{(2)}\|_2=0$), họ lặp thu gọn về một hướng đơn đỉnh $z_q^{\rm single}$ hợp nhất với $p_{q,{\rm ind}}$.
+Khi cặp $(s,r)$ có tối đa một đích lịch sử trực tiếp ($k_q\le 1$), họ lặp thu gọn chính xác về hướng đơn đỉnh $z_q^{\rm single}=z_q^{\rm base}+\phi_+(L_{\alpha,{\rm sh}}(c_q)+W_{\beta,{\rm sh}}\tilde s_q)\odot\tilde s_q$ hợp nhất với $p_{q,{\rm ind}}$.
 
 Với hàng đích $i$, gọi $A_t(s_i,r_i)$ là tập đáp án đúng tại thời điểm $t$ và $D_i=\mathcal E\setminus(A_t(s_i,r_i)\setminus\{o_i\})$. PredictionNLL lấy trung bình trên $N_t$ hàng của đồ thị đích.
 
@@ -302,7 +263,7 @@ Mô hình nhóm truy vấn theo $(s,r)$, tổng hợp biểu diễn truy vấn c
 
 ## 7. Thiết kế thực nghiệm
 
-Cấu hình mặc định sử dụng YAGO, $d=32$, $L=2$, $K=16$, $M=80$ hướng bóc tách lặp phân tầng động ($M_p=8$ khu vực cực đồng cấp) và dropout 0,2. Mỗi lô ứng với một đồ thị theo thời gian. AdamW cập nhật tham số với tốc độ học ban đầu $10^{-3}$. Khi có tập xác thực, MRR thực thể đã lọc quyết định việc lưu mô hình và điều chỉnh tốc độ học.
+Cấu hình mặc định sử dụng YAGO, $d=32$, $L=2$, $K=16$, $M=84$ cực ứng viên trực tiếp phân bậc động ($M_p=8$ khu vực cực đồng cấp và luồng chuyển dịch đích) và dropout 0,2. Mỗi lô ứng với một đồ thị theo thời gian. AdamW cập nhật tham số với tốc độ học ban đầu $10^{-3}$. Khi có tập xác thực, MRR thực thể đã lọc quyết định việc lưu mô hình và điều chỉnh tốc độ học.
 
 Đồ thị mất mát biểu diễn trung bình theo các bước thời gian. Trong huấn luyện, tham số thay đổi sau mỗi bước và dropout hoạt động. Trên tập xác thực, mô hình dùng một bộ tham số cố định trong mỗi lượt đánh giá.
 
