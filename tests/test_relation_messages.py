@@ -349,7 +349,9 @@ class EmbeddingTests(unittest.TestCase):
         decoder = self.ns["SphericalQueryDecoder"](8).double().eval()
         loss = -decoder(
             h, r, history, ent, temporal=temporal, same=same, same_modes=same_modes,
-            same_log_priors=same_log_priors, cross=cross, peer=peer_aligned, peer_ent=peer_ent_aligned,
+            same_log_priors=same_log_priors, cross=cross,
+            cross_modes=self.comp.last_cross_modes, cross_log_priors=self.comp.last_cross_log_priors,
+            peer=peer_aligned, peer_ent=peer_ent_aligned,
             peer_ent_modes=peer_ent_modes, peer_ent_mass=peer_ent_mass,
             range_aligned=range_aligned, range_ent_burst=range_ent_burst,
             activity=activity, rel_persist=rel_persist,
@@ -533,6 +535,8 @@ class EmbeddingTests(unittest.TestCase):
         same_modes = decode.call_args.kwargs["same_modes"]
         same_log_priors = decode.call_args.kwargs["same_log_priors"]
         cross = decode.call_args.kwargs["cross"]
+        cross_modes = decode.call_args.kwargs.get("cross_modes")
+        cross_log_priors = decode.call_args.kwargs.get("cross_log_priors")
         peer = decode.call_args.kwargs["peer"]
         peer_ent = decode.call_args.kwargs["peer_ent"]
         peer_ent_modes = decode.call_args.kwargs["peer_ent_modes"]
@@ -550,7 +554,9 @@ class EmbeddingTests(unittest.TestCase):
         self.assertFalse(same_modes[1].any())
         modes, log_w, _, q_ind_sig = model.ent_decoder.compose_modes(
             subject, relation, history, temporal=temporal, same=same, same_modes=same_modes,
-            same_log_priors=same_log_priors, cross=cross, peer=peer, peer_ent=peer_ent,
+            same_log_priors=same_log_priors, cross=cross,
+            cross_modes=cross_modes, cross_log_priors=cross_log_priors,
+            peer=peer, peer_ent=peer_ent,
             peer_ent_modes=peer_ent_modes, peer_ent_mass=peer_ent_mass,
             range_aligned=range_aligned, range_ent_burst=range_ent_burst,
             activity=activity, rel_persist=rel_persist,
@@ -709,3 +715,23 @@ class EmbeddingTests(unittest.TestCase):
         self.assertGreater(rel_pers_out[0].norm().item(), 0.0)
         self.assertGreater(rel_pers_out[1].norm().item(), 0.0)
         self.assertFalse(torch.allclose(rel_pers_out[0], rel_pers_out[1]))
+
+        # Verify unblurred cross-relation poles preserve 0-degree alignment with cross-only objects and strictly exclude Same(s, r)!
+        g_cross = snapshot([(0, 0, 1), (0, 2, 1), (0, 2, 4), (0, 3, 7)])
+        log_k1 = rel_s.new_zeros((4, 1))
+        _ = comp(
+            ent_s, rel_s, log_k1, [g_cross], torch.tensor([[0, 0]], dtype=torch.long),
+            relation_delta=torch.zeros_like(rel_s), return_aligned=True,
+        )
+        cm_out = comp.last_cross_modes
+        clp_out = comp.last_cross_log_priors
+        # Target 1 is in Same(0, 0), so only non-repeat cross targets {4, 7} may appear as active cross poles (exact 2 poles)!
+        act_cm = cm_out[0].norm(dim=-1) > 1e-6
+        self.assertEqual(int(act_cm.sum().item()), 2)
+        self.assertTrue(torch.isinf(clp_out[0, 2:]).all())
+        for h_idx in range(2):
+            cos_1 = F.cosine_similarity(cm_out[0, h_idx].unsqueeze(0), ent_s[1].unsqueeze(0)).item()
+            cos_4 = F.cosine_similarity(cm_out[0, h_idx].unsqueeze(0), ent_s[4].unsqueeze(0)).item()
+            cos_7 = F.cosine_similarity(cm_out[0, h_idx].unsqueeze(0), ent_s[7].unsqueeze(0)).item()
+            self.assertLess(cos_1, 0.999999)
+            self.assertAlmostEqual(max(cos_4, cos_7), 1.0, places=12)

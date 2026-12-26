@@ -24,8 +24,20 @@ def _build_window_refs(graphs):
     return tuple((weakref.ref(g.edge_attr), weakref.ref(g.edge_index)) for g in graphs)
 
 
+def _to_device_nested(obj, device):
+    if obj is None:
+        return None
+    if torch.is_tensor(obj):
+        return obj if str(obj.device) == str(device) else obj.to(device=device, non_blocking=True)
+    if isinstance(obj, tuple):
+        return tuple(_to_device_nested(v, device) for v in obj)
+    if isinstance(obj, list):
+        return [_to_device_nested(v, device) for v in obj]
+    return obj
+
+
 class SnapshotEventCache:
-    """Device-aware LRU cache for snapshot events, window event tables, and static graph incidences."""
+    """Host-memory (CPU RAM) LRU cache for window structures and static graph incidences (`0 GB` persistent GPU VRAM!)."""
 
     def __init__(self, max_snapshots: int = 4096, max_windows: int = 1024):
         self.max_snapshots = max(1, int(max_snapshots))
@@ -50,17 +62,17 @@ class SnapshotEventCache:
     def get_snapshot_events(self, snapshot, device) -> torch.Tensor:
         attrs = snapshot.edge_attr
         signature = _snapshot_signature(snapshot)
-        key = (signature, str(device))
+        key = signature
         if signature is not None and not torch.is_inference_mode_enabled():
             hit = self._snapshot_events.get(key)
             if hit is not None and hit[0]() is attrs and hit[1]() is snapshot.edge_index:
                 self._snapshot_events.move_to_end(key)
-                return hit[2]
+                return _to_device_nested(hit[2], device)
 
         with torch.inference_mode(False):
             rel = attrs.reshape(-1)
             ev = torch.stack((snapshot.edge_index[0], rel, snapshot.edge_index[1])).to(
-                device=device, dtype=torch.long
+                device=torch.device("cpu"), dtype=torch.long
             )
             if torch.is_inference(ev):
                 ev = ev.clone()
@@ -69,21 +81,21 @@ class SnapshotEventCache:
             self._snapshot_events[key] = (weakref.ref(attrs), weakref.ref(snapshot.edge_index), ev)
             while len(self._snapshot_events) > self.max_snapshots:
                 self._snapshot_events.popitem(last=False)
-        return ev
+        return _to_device_nested(ev, device)
 
     def get_role_incidence(self, snapshot, num_roles: int, device) -> torch.Tensor:
-        """Cached unique directed role memberships `src * R + r` and `dst * R + r^{-1}` per snapshot."""
+        """Cached unique directed role memberships `src * R + r` and `dst * R + r^{-1}` per snapshot in CPU RAM."""
         attrs = snapshot.edge_attr
         signature = _snapshot_signature(snapshot)
-        key = (signature, int(num_roles), str(device))
+        key = (signature, int(num_roles))
         if signature is not None and not torch.is_inference_mode_enabled():
             hit = self._snapshot_incidences.get(key)
             if hit is not None and hit[0]() is attrs and hit[1]() is snapshot.edge_index:
                 self._snapshot_incidences.move_to_end(key)
-                return hit[2]
+                return _to_device_nested(hit[2], device)
 
         with torch.inference_mode(False):
-            ev = self.get_snapshot_events(snapshot, device)
+            ev = self.get_snapshot_events(snapshot, torch.device("cpu"))
             src, role, dst = ev[0], ev[1], ev[2]
             inverse = (role + num_roles // 2) % num_roles
             inc = torch.unique(torch.cat((src * num_roles + role, dst * num_roles + inverse)))
@@ -94,170 +106,160 @@ class SnapshotEventCache:
             self._snapshot_incidences[key] = (weakref.ref(attrs), weakref.ref(snapshot.edge_index), inc)
             while len(self._snapshot_incidences) > self.max_snapshots:
                 self._snapshot_incidences.popitem(last=False)
-        return inc
+        return _to_device_nested(inc, device)
 
     def collect_window_events(self, history_graphs, device):
-        """Flatten all edges in `history_graphs` into `(src, rel, dst, tau)` with `tau in 0..T-1`."""
+        """Flatten all edges in `history_graphs` into `(src, rel, dst, tau)` cached in CPU RAM (`0` persistent VRAM)."""
         graphs = list(history_graphs)
         signatures = tuple(_snapshot_signature(g) for g in graphs)
         cacheable = None not in signatures and not torch.is_inference_mode_enabled()
-        key = (signatures, str(device))
+        cpu_dev = torch.device("cpu")
+        key = signatures
         if cacheable:
             hit = self._window_events.get(key)
             if hit is not None and _valid_window_refs(hit[0]):
                 self._window_events.move_to_end(key)
-                return hit[1]
+                return _to_device_nested(hit[1], device)
 
         parts, taus = [], []
         for tau, g in enumerate(graphs):
             if g.edge_attr.numel() == 0:
                 continue
-            ev = self.get_snapshot_events(g, device)
+            ev = self.get_snapshot_events(g, cpu_dev)
             parts.append(ev)
-            taus.append(torch.full((ev.size(1),), tau, dtype=torch.long, device=ev.device))
+            taus.append(torch.full((ev.size(1),), tau, dtype=torch.long, device=cpu_dev))
 
-        value = None
+        value_cpu = None
         if parts:
             src, rel, dst = torch.cat(parts, dim=1)
-            value = (src, rel, dst, torch.cat(taus))
+            value_cpu = (src, rel, dst, torch.cat(taus))
 
         if cacheable:
-            self._window_events[key] = (_build_window_refs(graphs), value)
+            self._window_events[key] = (_build_window_refs(graphs), value_cpu)
             while len(self._window_events) > self.max_windows:
                 self._window_events.popitem(last=False)
-        return value
+        return _to_device_nested(value_cpu, device)
 
     def get_ratk_window_indices(self, history_graphs, raw_num_rels: int, num_roles: int, device):
-        """Cached static directed event indexation `(index, active, unique, heads, tails)` for RATK."""
+        """Cached static directed event indexation `(index, active, unique, heads, tails)` in CPU RAM."""
         graphs = list(history_graphs)
         h = len(graphs)
         signatures = tuple(_snapshot_signature(g) for g in graphs)
         cacheable = None not in signatures and not torch.is_inference_mode_enabled()
-        key = (signatures, int(raw_num_rels), int(num_roles), str(device))
+        cpu_dev = torch.device("cpu")
+        key = (signatures, int(raw_num_rels), int(num_roles))
         if cacheable:
             hit = self._window_ratk.get(key)
             if hit is not None and _valid_window_refs(hit[0]):
                 self._window_ratk.move_to_end(key)
-                return hit[1]
+                return _to_device_nested(hit[1], device)
 
         with torch.inference_mode(False):
-            events = self.collect_window_events(graphs, device)
+            events = self.collect_window_events(graphs, cpu_dev)
             if events is None:
-                empty_long = torch.empty(0, dtype=torch.long, device=device)
-                active = torch.zeros(num_roles, h, dtype=torch.bool, device=device)
-                val = (empty_long, active, empty_long, empty_long, empty_long)
+                empty_long = torch.empty(0, dtype=torch.long, device=cpu_dev)
+                active = torch.zeros(num_roles, h, dtype=torch.bool, device=cpu_dev)
+                val_cpu = (empty_long, active, empty_long, empty_long, empty_long)
             else:
                 src, rel, dst, slot = events
                 forward = rel < raw_num_rels
                 src, dst, rel, slot = src[forward], dst[forward], rel[forward], slot[forward]
                 role = torch.cat((rel, rel + raw_num_rels))
                 index = role * h + slot.repeat(2)
-                active = torch.zeros(num_roles * h, dtype=torch.bool, device=device).index_fill(0, index, True).view(num_roles, h)
+                active = torch.zeros(num_roles * h, dtype=torch.bool, device=cpu_dev).index_fill(0, index, True).view(num_roles, h)
                 keys = torch.cat((src, dst)) * num_roles + role
                 other = torch.cat((dst, src)) * num_roles + role
                 unique, back = torch.unique(torch.cat((keys, other)), return_inverse=True)
                 heads, tails = back.chunk(2)
-                val = (index, active, unique, heads.contiguous(), tails.contiguous())
+                val_cpu = (index, active, unique, heads.contiguous(), tails.contiguous())
 
         if cacheable:
-            self._window_ratk[key] = (_build_window_refs(graphs), val)
+            self._window_ratk[key] = (_build_window_refs(graphs), val_cpu)
             while len(self._window_ratk) > self.max_windows:
                 self._window_ratk.popitem(last=False)
-        return val
+        return _to_device_nested(val_cpu, device)
 
     def get_fusion_window_indices(self, history_graphs, num_roles: int, device):
-        """Cached unique `(events_roles, tau, keys, inverse, entity, role)` across window snapshots."""
+        """Cached unique `(events_roles, tau, keys, inverse, entity, role)` in CPU RAM."""
         graphs = list(history_graphs)
         signatures = tuple(_snapshot_signature(g) for g in graphs)
         cacheable = None not in signatures and not torch.is_inference_mode_enabled()
-        key = (signatures, int(num_roles), str(device))
+        cpu_dev = torch.device("cpu")
+        key = (signatures, int(num_roles))
         if cacheable:
             hit = self._window_fusion.get(key)
             if hit is not None and _valid_window_refs(hit[0]):
                 self._window_fusion.move_to_end(key)
-                return hit[1]
+                return _to_device_nested(hit[1], device)
 
         with torch.inference_mode(False):
-            memberships = [self.get_role_incidence(g, num_roles, device) for g in graphs]
-            events = torch.cat(memberships) if memberships else torch.empty(0, dtype=torch.long, device=device)
+            memberships = [self.get_role_incidence(g, num_roles, cpu_dev) for g in graphs]
+            events = torch.cat(memberships) if memberships else torch.empty(0, dtype=torch.long, device=cpu_dev)
             if not events.numel():
-                val = None
+                val_cpu = None
             else:
                 tau = torch.cat([torch.full_like(ids, t) for t, ids in enumerate(memberships)])
                 keys, inverse = torch.unique(events, return_inverse=True)
-                val = (events % num_roles, tau, keys, inverse, keys // num_roles, keys % num_roles)
+                val_cpu = (events % num_roles, tau, keys, inverse, keys // num_roles, keys % num_roles)
 
         if cacheable:
-            self._window_fusion[key] = (_build_window_refs(graphs), val)
+            self._window_fusion[key] = (_build_window_refs(graphs), val_cpu)
             while len(self._window_fusion) > self.max_windows:
                 self._window_fusion.popitem(last=False)
-        return val
+        return _to_device_nested(val_cpu, device)
 
     def get_window_triple_structure(self, history_graphs, num_nodes: int, num_rels: int, device):
-        """Cached static triple structure `(keys, groups, sr, obj_ids, role_ids, key_roles, active_bool, present_bool, onset_bool, drop_bool, surv_bool, objects, ro, other_ro_cnt)`."""
+        """Cached static triple structure in CPU RAM (`0` persistent GPU VRAM!)."""
         graphs = list(history_graphs)
         horizon = len(graphs)
         signatures = tuple(_snapshot_signature(g) for g in graphs)
         cacheable = None not in signatures and not torch.is_inference_mode_enabled()
-        key = (signatures, int(num_nodes), int(num_rels), str(device))
+        cpu_dev = torch.device("cpu")
+        key = (signatures, int(num_nodes), int(num_rels))
         if cacheable:
             hit = self._window_triples.get(key)
             if hit is not None and _valid_window_refs(hit[0]):
                 self._window_triples.move_to_end(key)
-                return hit[1]
+                return _to_device_nested(hit[1], device)
 
-        events = self.collect_window_events(graphs, device)
+        events = self.collect_window_events(graphs, cpu_dev)
         if events is None:
-            val = None
+            val_cpu = None
         else:
-            val = build_triple_structure_from_events(events, horizon, num_nodes, num_rels)
+            val_cpu = build_triple_structure_from_events(events, horizon, num_nodes, num_rels)
 
         if cacheable:
-            self._window_triples[key] = (_build_window_refs(graphs), val)
+            self._window_triples[key] = (_build_window_refs(graphs), val_cpu)
             while len(self._window_triples) > self.max_windows:
                 self._window_triples.popitem(last=False)
-        return val
+        return _to_device_nested(val_cpu, device)
 
     def get_peer_anchor_graph(
         self, groups: torch.Tensor, sr: torch.Tensor, ro: torch.Tensor,
-        n_objects: int, num_rels: int,
+        n_objects: int, num_rels: int, window_signatures=None,
     ):
-        """Cached static leave-self-out anchor-coworker incidence `(win_subs, e1_idx, e2_idx, gu_inv, gu_g1, gu_s1, gu_u2)`."""
+        """Cached static leave-self-out anchor-coworker incidence stored in CPU RAM (`0` persistent GPU VRAM!)."""
+        dev = groups.device
         cacheable = (
-            not torch.is_inference_mode_enabled()
-            and not torch.is_inference(groups)
-            and not torch.is_inference(sr)
-            and not torch.is_inference(ro)
+            window_signatures is not None
+            and None not in window_signatures
+            and not torch.is_inference_mode_enabled()
         )
-        key = (
-            (
-                id(groups), groups._version,
-                id(sr), sr._version,
-                id(ro), ro._version,
-                int(n_objects), int(num_rels), str(groups.device),
-            )
-            if cacheable
-            else None
-        )
+        key = (window_signatures, int(n_objects), int(num_rels)) if cacheable else None
         if cacheable:
             hit = self._peer_anchor_graphs.get(key)
-            if (
-                hit is not None
-                and hit[0]() is groups
-                and hit[1]() is sr
-                and hit[2]() is ro
-            ):
+            if hit is not None:
                 self._peer_anchor_graphs.move_to_end(key)
-                return hit[3]
+                return _to_device_nested(hit, dev)
 
-        val = build_peer_anchor_graph(groups, sr, ro, n_objects, num_rels)
+        val_cpu = build_peer_anchor_graph(
+            groups.detach().cpu(), sr.detach().cpu(), ro.detach().cpu(), n_objects, num_rels
+        )
         if cacheable:
-            self._peer_anchor_graphs[key] = (
-                weakref.ref(groups), weakref.ref(sr), weakref.ref(ro), val
-            )
+            self._peer_anchor_graphs[key] = val_cpu
             while len(self._peer_anchor_graphs) > self.max_windows:
                 self._peer_anchor_graphs.popitem(last=False)
-        return val
+        return _to_device_nested(val_cpu, dev)
 
 
 def build_triple_structure_from_events(events, horizon: int, num_nodes: int, num_rels: int):
@@ -367,13 +369,19 @@ def build_peer_anchor_graph(
 
 
 def peer_anchor_graph(
-    groups: torch.Tensor, sr: torch.Tensor, ro: torch.Tensor, n_objects: int, num_rels: int
+    groups: torch.Tensor, sr: torch.Tensor, ro: torch.Tensor, n_objects: int, num_rels: int,
+    window_signatures=None,
 ):
-    return _DEFAULT_EVENT_CACHE.get_peer_anchor_graph(groups, sr, ro, n_objects, num_rels)
+    return _DEFAULT_EVENT_CACHE.get_peer_anchor_graph(
+        groups, sr, ro, n_objects, num_rels, window_signatures=window_signatures
+    )
 
 
 def clear_event_cache() -> None:
     _DEFAULT_EVENT_CACHE.clear()
+    for _ref, cidx in _TKG_CAUSAL_INDEX_CACHE.values():
+        cidx._prefix_query_cache.clear()
+        cidx._role_mem_cache.clear()
 
 
 def group_counts(ids: torch.Tensor, size: int) -> torch.Tensor:
@@ -411,6 +419,9 @@ class CausalStreamIndex:
             self.num_nodes = n
             self.num_rels = r
             self.num_snapshots = int(tkg.num_snapshots)
+            self._prefix_query_cache: OrderedDict = OrderedDict()
+            self._role_mem_cache: OrderedDict = OrderedDict()
+            self.max_prefix_cache: int = 1024
             quads = tkg.quadruples
 
             if not len(quads):
@@ -527,17 +538,38 @@ class CausalStreamIndex:
         win_first_snap: int,
         *,
         max_same_poles: int = 84,
-        max_cross_per_sub: int = 48,
+        max_cross_per_sub: int = 64,
         hop1_cap: int = 12,
         hop2_cap: int = 16,
     ):
         """Retrieve strictly causal (`<= max_hist_snap`) out-of-window (`< win_first_snap`) Same & Cross facts,
         2-hop relational paths `(s, r1, z) -> (z, r2, o)`, and cumulative entity-role profiles on `pairs_dev.device`.
+        Cached in host CPU RAM across epochs (`0 GB` persistent GPU VRAM!).
         """
         with torch.inference_mode(False):
             dev = pairs_dev.device
-            pairs_cpu = pairs_dev.detach().to(device="cpu", dtype=torch.int64)
+            pairs_cpu = pairs_dev.detach().to(device="cpu", dtype=torch.int64).contiguous()
             q_len = len(pairs_cpu)
+            cacheable = not torch.is_inference_mode_enabled()
+            sig_first = (int(pairs_cpu[0, 0].item()), int(pairs_cpu[0, 1].item())) if q_len else (-1, -1)
+            sig_last = (int(pairs_cpu[-1, 0].item()), int(pairs_cpu[-1, 1].item())) if q_len else (-1, -1)
+            cache_key = (
+                int(max_hist_snap),
+                int(win_first_snap),
+                int(max_same_poles),
+                int(max_cross_per_sub),
+                int(hop1_cap),
+                int(hop2_cap),
+                int(q_len),
+                sig_first,
+                sig_last,
+            )
+            if cacheable:
+                hit = self._prefix_query_cache.get(cache_key)
+                if hit is not None and torch.equal(hit[0], pairs_cpu):
+                    self._prefix_query_cache.move_to_end(cache_key)
+                    return _to_device_nested(hit[1], dev)
+
             r = self.num_rels
 
             # 1) Out-of-window Same triples `(s_q, r_q, o)` whose latest occurrence `<= max_hist_snap` is `< win_first_snap`:
@@ -566,20 +598,20 @@ class CausalStreamIndex:
                     kp_s = self._top_k_per_group(
                         sq_all, q_len, sl_all.to(torch.int64) * 100000 + sc_all.to(torch.int64), max_same_poles
                     )
-                    same_out = (
-                        sq_all[kp_s].to(dev),
-                        so_all[kp_s].to(dev),
-                        sc_all[kp_s].to(device=dev, dtype=torch.float32),
-                        (max_hist_snap + 1 - sl_all[kp_s]).clamp_min(1).to(device=dev, dtype=torch.float32),
+                    same_cpu = (
+                        sq_all[kp_s],
+                        so_all[kp_s],
+                        sc_all[kp_s].to(dtype=torch.float32),
+                        (max_hist_snap + 1 - sl_all[kp_s]).clamp_min(1).to(dtype=torch.float32),
                     )
                 else:
-                    same_out = None
+                    same_cpu = None
             else:
-                same_out = None
+                same_cpu = None
 
             # 2) Subject-centric historical interactions (`<= max_hist_snap`) for Cross (`< win_first_snap`) & 2-Hop:
-            cross_out = None
-            hop2_out = None
+            cross_cpu = None
+            hop2_cpu = None
             if q_len and len(self.tr_s):
                 u_subs, q_sub_inv = torch.unique(pairs_cpu[:, 0], return_inverse=True)
                 st_s, dg_s = self.sub_starts[u_subs], self.sub_deg[u_subs]
@@ -602,14 +634,14 @@ class CausalStreamIndex:
                             kp_c = self._top_k_per_group(
                                 cu_all, len(u_subs), cl_all.to(torch.int64) * 100000 + cc_all.to(torch.int64), max_cross_per_sub
                             )
-                            cross_out = (
+                            cross_cpu = (
                                 len(u_subs),
-                                q_sub_inv.to(dev),
-                                cu_all[kp_c].to(dev),
-                                self.tr_r[ctr_all[kp_c]].to(dev),
-                                self.tr_o[ctr_all[kp_c]].to(dev),
-                                cc_all[kp_c].to(device=dev, dtype=torch.float32),
-                                (max_hist_snap + 1 - cl_all[kp_c]).clamp_min(1).to(device=dev, dtype=torch.float32),
+                                q_sub_inv,
+                                cu_all[kp_c],
+                                self.tr_r[ctr_all[kp_c]],
+                                self.tr_o[ctr_all[kp_c]],
+                                cc_all[kp_c].to(dtype=torch.float32),
+                                (max_hist_snap + 1 - cl_all[kp_c]).clamp_min(1).to(dtype=torch.float32),
                             )
 
                     h1_u = u_rep[val_sb]
@@ -631,7 +663,7 @@ class CausalStreamIndex:
                         act_z = torch.where(dg_z > 0)[0]
                         if len(act_z):
                             st_za, dg_za = st_z[act_z], dg_z[act_z]
-                            loc_z = torch.repeat_interleave(torch.arange(len(act_z)), dg_za)
+                            loc_z = torch.repeat_interleave(torch.arange(act_z.numel()), dg_za)
                             z_rep = act_z[loc_z]
                             off_za = torch.arange(len(z_rep)) - (dg_za.cumsum(0) - dg_za)[loc_z]
                             tr_z_cand = st_za[loc_z] + off_za
@@ -644,38 +676,52 @@ class CausalStreamIndex:
                                 kp_2 = self._top_k_per_group(
                                     h2_z, len(u_z), h2_l.to(torch.int64) * 100000 + h2_c.to(torch.int64), hop2_cap
                                 )
-                                hop2_out = (
+                                hop2_cpu = (
                                     len(u_subs),
-                                    q_sub_inv.to(dev),
-                                    e1_u.to(dev),
-                                    e1_r.to(dev),
-                                    e1_z_inv.to(dev),
-                                    e1_s_id.to(dev),
-                                    (max_hist_snap + 1 - e1_l).clamp_min(1).to(device=dev, dtype=torch.float32),
+                                    q_sub_inv,
+                                    e1_u,
+                                    e1_r,
+                                    e1_z_inv,
+                                    e1_s_id,
+                                    (max_hist_snap + 1 - e1_l).clamp_min(1).to(dtype=torch.float32),
                                     len(u_z),
-                                    h2_z[kp_2].to(dev),
-                                    self.tr_r[h2_tr[kp_2]].to(dev),
-                                    self.tr_o[h2_tr[kp_2]].to(dev),
-                                    (max_hist_snap + 1 - h2_l[kp_2]).clamp_min(1).to(device=dev, dtype=torch.float32),
+                                    h2_z[kp_2],
+                                    self.tr_r[h2_tr[kp_2]],
+                                    self.tr_o[h2_tr[kp_2]],
+                                    (max_hist_snap + 1 - h2_l[kp_2]).clamp_min(1).to(dtype=torch.float32),
                                 )
 
             # 3) Strictly OUT-OF-WINDOW (`last_sr < win_first_snap`) entity-role memberships across ALL entities:
-            role_mem_out = None
-            if win_first_snap > 0 and len(self.u_sr):
-                val_sr, cnt_sr, last_sr = self._bsearch_inclusive(
-                    self.sr_occ_starts, self.sr_occ_counts, self.sr_first_snap, self.sr_occ_snap, max_hist_snap
-                )
-                out_sr = val_sr & (last_sr < win_first_snap)
-                if bool(out_sr.any()):
-                    act_sr_keys = self.u_sr[out_sr]
-                    role_mem_out = (
-                        (act_sr_keys // r).to(dev),
-                        (act_sr_keys % r).to(dev),
-                        cnt_sr[out_sr].to(device=dev, dtype=torch.float32),
-                        (max_hist_snap + 1 - last_sr[out_sr]).clamp_min(1).to(device=dev, dtype=torch.float32),
+            rm_key = (int(max_hist_snap), int(win_first_snap))
+            if cacheable and rm_key in self._role_mem_cache:
+                self._role_mem_cache.move_to_end(rm_key)
+                role_mem_cpu = self._role_mem_cache[rm_key]
+            else:
+                role_mem_cpu = None
+                if win_first_snap > 0 and len(self.u_sr):
+                    val_sr, cnt_sr, last_sr = self._bsearch_inclusive(
+                        self.sr_occ_starts, self.sr_occ_counts, self.sr_first_snap, self.sr_occ_snap, max_hist_snap
                     )
+                    out_sr = val_sr & (last_sr < win_first_snap)
+                    if bool(out_sr.any()):
+                        act_sr_keys = self.u_sr[out_sr]
+                        role_mem_cpu = (
+                            act_sr_keys // r,
+                            act_sr_keys % r,
+                            cnt_sr[out_sr].to(dtype=torch.float32),
+                            (max_hist_snap + 1 - last_sr[out_sr]).clamp_min(1).to(dtype=torch.float32),
+                        )
+                if cacheable:
+                    self._role_mem_cache[rm_key] = role_mem_cpu
+                    while len(self._role_mem_cache) > self.max_prefix_cache:
+                        self._role_mem_cache.popitem(last=False)
 
-            return same_out, cross_out, hop2_out, role_mem_out
+            result_cpu = (same_cpu, cross_cpu, hop2_cpu, role_mem_cpu)
+            if cacheable:
+                self._prefix_query_cache[cache_key] = (pairs_cpu, result_cpu)
+                while len(self._prefix_query_cache) > self.max_prefix_cache:
+                    self._prefix_query_cache.popitem(last=False)
+            return _to_device_nested(result_cpu, dev)
 
 
 _TKG_CAUSAL_INDEX_CACHE: OrderedDict = OrderedDict()
@@ -807,7 +853,7 @@ def causal_prefix_context(
     pair_queries: torch.Tensor,
     *,
     max_same_poles: int = 84,
-    max_cross_per_sub: int = 48,
+    max_cross_per_sub: int = 64,
     hop1_cap: int = 12,
     hop2_cap: int = 16,
 ):
