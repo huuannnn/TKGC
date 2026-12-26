@@ -569,10 +569,20 @@ class EmbeddingTests(unittest.TestCase):
         ent_lifted = model.ent_decoder.lift_point(entities)
         phi_lifted = model.ent_decoder.lift_role(role_signatures)
         rank_d = model.ent_decoder.rank_dim
-        point_logits = torch.einsum("qhd,vd->qhv", modes, ent_lifted) / rank_d**.5
         n_same_m = model.ent_decoder.num_same_modes
         n_cross_m = model.ent_decoder.num_cross_modes if (model.ent_decoder.use_cross_modes and cross_modes is not None) else 0
         n_peer_m = modes.size(1) - n_same_m - n_cross_m
+        is_multi_ref = model.ent_decoder._multi_mode_mask(same_modes, 1.0 / (8**.5))
+        same_lifted_logits = torch.einsum("qhd,vd->qhv", modes[:, :n_same_m], ent_lifted) / rank_d**.5
+        same_compact_logits = torch.einsum("qhd,vd->qhv", modes[:, :n_same_m, :8], entities) / 8**.5
+        same_logits = torch.where(is_multi_ref[:, None, None], same_compact_logits, same_lifted_logits)
+        peer_logits = torch.einsum("qhd,vd->qhv", modes[:, n_same_m : n_same_m + n_peer_m], ent_lifted) / rank_d**.5
+        cross_logits = (
+            torch.einsum("qhd,vd->qhv", modes[:, n_same_m + n_peer_m :, :8], entities) / 8**.5
+            if n_cross_m > 0
+            else same_logits.new_zeros(len(subject), 0, len(entities))
+        )
+        point_logits = torch.cat((same_logits, peer_logits, cross_logits), dim=1)
         ind_bias_2d = (q_ind_sig @ phi_lifted.T) / rank_d**.5
         if range_log_prior is not None and range_log_prior[0].numel() > 0:
             _, ctx_ref = model.ent_decoder._non_same_base(
@@ -672,8 +682,8 @@ class EmbeddingTests(unittest.TestCase):
         ent_lift = dec.lift_point(ent)
         torch.testing.assert_close(ent_lift.norm(dim=-1), ent.new_full((len(ent),), dec.rank_dim ** 0.5))
         torch.testing.assert_close(dec.lift_point(torch.zeros_like(ent[:1])), ent.new_zeros(1, dec.rank_dim), atol=0, rtol=0)
-        cos_lift_pole0 = F.cosine_similarity(modes_ind[0, 0].unsqueeze(0), ent_lift[5].unsqueeze(0)).item()
-        cos_lift_pole1 = F.cosine_similarity(modes_ind[0, 1].unsqueeze(0), ent_lift[6].unsqueeze(0)).item()
+        cos_lift_pole0 = F.cosine_similarity(modes_ind[0, 0, :8].unsqueeze(0), ent[5].unsqueeze(0)).item()
+        cos_lift_pole1 = F.cosine_similarity(modes_ind[0, 1, :8].unsqueeze(0), ent[6].unsqueeze(0)).item()
         self.assertAlmostEqual(cos_lift_pole0, 1.0, places=12)
         self.assertAlmostEqual(cos_lift_pole1, 1.0, places=12)
         # Verify hierarchical mixture weights normalize to 1 and every output row is an exact log-probability distribution!
