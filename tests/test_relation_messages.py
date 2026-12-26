@@ -566,10 +566,14 @@ class EmbeddingTests(unittest.TestCase):
             activity=activity, rel_persist=rel_persist,
             role_signatures=role_signatures, sub_role_sig=sub_role_sig, return_sig_query=True,
         )
-        point_logits = torch.einsum("qhd,vd->qhv", modes, entities) / 8**.5
+        ent_lifted = model.ent_decoder.lift_point(entities)
+        phi_lifted = model.ent_decoder.lift_role(role_signatures)
+        rank_d = model.ent_decoder.rank_dim
+        point_logits = torch.einsum("qhd,vd->qhv", modes, ent_lifted) / rank_d**.5
         n_same_m = model.ent_decoder.num_same_modes
-        n_ind_m = modes.size(1) - n_same_m
-        ind_bias_2d = (q_ind_sig @ role_signatures.T) / 8**.5
+        n_cross_m = model.ent_decoder.num_cross_modes if (model.ent_decoder.use_cross_modes and cross_modes is not None) else 0
+        n_peer_m = modes.size(1) - n_same_m - n_cross_m
+        ind_bias_2d = (q_ind_sig @ phi_lifted.T) / rank_d**.5
         if range_log_prior is not None and range_log_prior[0].numel() > 0:
             _, ctx_ref = model.ent_decoder._non_same_base(
                 subject, relation, history, temporal=temporal, same=same,
@@ -579,7 +583,8 @@ class EmbeddingTests(unittest.TestCase):
             ind_bias_2d = ind_bias_2d + rng_sc_ref * range_log_prior[0][range_log_prior[1]]
         sig_pad = torch.cat((
             point_logits.new_zeros(len(subject), n_same_m, len(entities)),
-            ind_bias_2d.unsqueeze(1).expand(len(subject), n_ind_m, len(entities)),
+            ind_bias_2d.unsqueeze(1).expand(len(subject), n_peer_m, len(entities)),
+            point_logits.new_zeros(len(subject), n_cross_m, len(entities)),
         ), dim=1)
         mode_log_probs = F.log_softmax(point_logits + sig_pad, dim=-1)
         reference = torch.logsumexp(mode_log_probs + log_w.unsqueeze(-1), dim=1)[[0, 0, 0, 1]]
@@ -662,7 +667,15 @@ class EmbeddingTests(unittest.TestCase):
         torch.testing.assert_close(q_same_ind, q_cross)
         self.assertEqual(modes_ind.size(1), dec.num_same_modes + 1)
         self.assertEqual(lw_ind.size(1), dec.num_same_modes + 1)
-        self.assertEqual(q_sig_ind.shape, (3, 8))
+        self.assertEqual(q_sig_ind.shape, (3, dec.rank_dim))
+        # Verify lifted kernel features live on S_D (`||Psi(x)||_2 == sqrt(D)`), map `0 -> 0`, and preserve exact 0-deg vMF alignment!
+        ent_lift = dec.lift_point(ent)
+        torch.testing.assert_close(ent_lift.norm(dim=-1), ent.new_full((len(ent),), dec.rank_dim ** 0.5))
+        torch.testing.assert_close(dec.lift_point(torch.zeros_like(ent[:1])), ent.new_zeros(1, dec.rank_dim), atol=0, rtol=0)
+        cos_lift_pole0 = F.cosine_similarity(modes_ind[0, 0].unsqueeze(0), ent_lift[5].unsqueeze(0)).item()
+        cos_lift_pole1 = F.cosine_similarity(modes_ind[0, 1].unsqueeze(0), ent_lift[6].unsqueeze(0)).item()
+        self.assertAlmostEqual(cos_lift_pole0, 1.0, places=12)
+        self.assertAlmostEqual(cos_lift_pole1, 1.0, places=12)
         # Verify hierarchical mixture weights normalize to 1 and every output row is an exact log-probability distribution!
         torch.testing.assert_close(lw_ind.logsumexp(dim=-1), lw_ind.new_zeros(3), atol=1e-12, rtol=0)
         # Dual-space batch independence and exact single-mode collapse when Same has <= 1 distinct target!

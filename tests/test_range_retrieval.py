@@ -335,7 +335,9 @@ class SnapshotReuseTests(unittest.TestCase):
                      dec.anti_repeat_persist, dec.ind_peer_persist,
                      dec.range_ent_value_scale, dec.peer_ent_value_scale, dec.peer_value_scale, dec.range_value_scale,
                      dec.mode_act_weight, dec.mode_persist_weight,
-                     dec.mode_val_weight,
+                     dec.mode_val_weight, dec.mode_energy_proj, dec.mode_energy_out,
+                     dec.ent_kern_quad_a, dec.ent_kern_quad_b, dec.ent_kern_cap,
+                     dec.role_kern_quad_a, dec.role_kern_quad_b, dec.role_kern_cap,
                      dec.ind_val_weight, dec.ind_ent_val_weight,
                      dec.cross_gate_act, dec.cross_gate_val,
                      dec.cross_head_val, dec.ind_cross_persist}
@@ -890,17 +892,16 @@ class ModelContractTests(unittest.TestCase):
             self.assertIsNotNone(rlp_a)
             p0 = int(q2p[0].item())
             p1 = int(q2p[1].item())
-            # Re-fetch evolved ent_state & temporal on tkg_a to verify 0-deg 2-hop pole and d-dim out-of-window activity!
+            # Re-fetch evolved ent_state on tkg_a to verify 0-deg out-of-window Cross pole `(3, 0, 4)` for query `(3, 1, ?)`
+            # and causal `range_log_prior` positive support on `(1, 6)` without touching unseen target `8`!
             model([tkg_a.get_snapshot(2)], probe_q, [30], 40,
                   [tkg_a.get_snapshot(1), tkg_a.get_snapshot(2)], [20, 30], _capture_qualitative=True)
             e_tbl_a = model.last_auxiliary['_qual_ent_state']
-            temp_a = model.last_auxiliary['_qual_temporal']
-            self.assertGreater(float(temp_a[p0].norm().item()), 0.0)
             cm_q1 = model.inductive_composer.last_cross_modes[p1]
             act_q1 = cm_q1.norm(dim=-1) > 1e-6
             self.assertTrue(bool(act_q1.any()))
-            cos_6 = torch.nn.functional.cosine_similarity(cm_q1[act_q1], e_tbl_a[6:7]).amax().item()
-            self.assertAlmostEqual(cos_6, 1.0, places=5)
+            cos_4 = torch.nn.functional.cosine_similarity(cm_q1[act_q1], e_tbl_a[4:5]).amax().item()
+            self.assertAlmostEqual(cos_4, 1.0, places=5)
             # Causal range log-prior gives positive support to target 6 on relation 1 (from t=10) and exact 0.0 to unseen target 8!
             rng_tbl, rng_inv = model.inductive_composer.last_range_log_prior
             self.assertGreater(float(rng_tbl[rng_inv[p1], 6].item()), 0.0)
