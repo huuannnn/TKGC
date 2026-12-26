@@ -576,7 +576,13 @@ class EmbeddingTests(unittest.TestCase):
         same_lifted_logits = torch.einsum("qhd,vd->qhv", modes[:, :n_same_m], ent_lifted) / rank_d**.5
         same_compact_logits = torch.einsum("qhd,vd->qhv", modes[:, :n_same_m, :8], entities) / 8**.5
         same_logits = torch.where(is_multi_ref[:, None, None], same_compact_logits, same_lifted_logits)
-        peer_logits = torch.einsum("qhd,vd->qhv", modes[:, n_same_m : n_same_m + n_peer_m], ent_lifted) / rank_d**.5
+        ind_base_logits = torch.einsum("qhd,vd->qhv", modes[:, n_same_m : n_same_m + 1], ent_lifted) / rank_d**.5
+        peer_sec_logits = (
+            torch.einsum("qhd,vd->qhv", modes[:, n_same_m + 1 : n_same_m + n_peer_m, :8], entities) / 8**.5
+            if n_peer_m > 1
+            else ind_base_logits.new_zeros(len(subject), 0, len(entities))
+        )
+        peer_logits = torch.cat((ind_base_logits, peer_sec_logits), dim=1)
         cross_logits = (
             torch.einsum("qhd,vd->qhv", modes[:, n_same_m + n_peer_m :, :8], entities) / 8**.5
             if n_cross_m > 0
