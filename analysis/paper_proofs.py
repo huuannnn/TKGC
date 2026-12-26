@@ -236,7 +236,7 @@ def evaluate_trained_checkpoint_proofs(
       - Part 4 (5-Regime Stratification): Exact `repeat_in_window`, `repeat_out_window`, `cross_relation`, `new_tail`,
         `unseen_pair` (`seen_subject` & `cold_subject`) + `Macro-MRR`.
       - Part 5 (Multi-Pole vMF vs. Single-Centroid Counterfactual by `k_q`): Paired query-by-query comparison between
-        Full Unblurred Multi-Pole vMF (`M=84, M_c=24, M_p=8`) and Single-Centroid Pooling (`use_multi_pole_vmf=False`) across `k_q` tiers!
+        Full Unblurred Multi-Pole vMF (`M=84, M_c=8, M_p=8`) and Single-Centroid Pooling (`use_multi_pole_vmf=False`) across `k_q` tiers!
       - Part 6 (Probabilistic Calibration & Proper Scoring): Filtered NLL, Top-1 ECE, Brier score, and regime-wise predictive entropy.
       - Part 7 (Dual Case Studies): 1 multi-target competing survival query (`k_q >= 3`) + 1 cross/inductive query (`cross_relation`/`new_tail`/`unseen_pair`).
     """

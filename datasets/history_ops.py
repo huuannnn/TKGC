@@ -587,7 +587,7 @@ class CausalStreamIndex:
         win_first_snap: int,
         *,
         max_same_poles: int = 84,
-        max_cross_per_sub: int = 64,
+        max_cross_per_sub: int = 32,
         hop1_cap: int = 12,
         hop2_cap: int = 16,
     ):
@@ -918,7 +918,7 @@ def causal_prefix_context(
     pair_queries: torch.Tensor,
     *,
     max_same_poles: int = 84,
-    max_cross_per_sub: int = 64,
+    max_cross_per_sub: int = 32,
     hop1_cap: int = 12,
     hop2_cap: int = 16,
 ):
