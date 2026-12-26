@@ -336,8 +336,6 @@ class SnapshotReuseTests(unittest.TestCase):
                      dec.range_ent_value_scale, dec.peer_ent_value_scale, dec.peer_value_scale, dec.range_value_scale,
                      dec.mode_act_weight, dec.mode_persist_weight,
                      dec.mode_val_weight, dec.mode_energy_proj, dec.mode_energy_out,
-                     dec.ent_kern_quad_a, dec.ent_kern_quad_b,
-                     dec.role_kern_quad_a, dec.role_kern_quad_b,
                      dec.ind_val_weight, dec.ind_ent_val_weight,
                      dec.cross_gate_act, dec.cross_gate_val,
                      dec.cross_head_val, dec.ind_cross_persist}
