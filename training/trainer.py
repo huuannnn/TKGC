@@ -175,7 +175,7 @@ class Trainer:
         else:
             raw_target_quads = src_quads.to(device=self.device, dtype=torch.long)
             # An inference-only device copy cannot be saved for a later backward.
-            if not torch.is_inference(raw_target_quads) and len(self._quads_device_cache) < 2048:
+            if not torch.is_inference(raw_target_quads) and len(self._quads_device_cache) < 8192:
                 self._quads_device_cache[q_id] = (
                     src_quads,
                     src_quads._version,
@@ -378,7 +378,7 @@ class Trainer:
             p_t = torch.empty(0, device=target_quads.device, dtype=torch.long)
             o_t = p_t
 
-        if len(self._val_pair_mask_cache) < 512:
+        if len(self._val_pair_mask_cache) < 4096:
             self._val_pair_mask_cache[key] = (weakref.ref(target_quads), p_t, o_t)
         return p_t, o_t
 

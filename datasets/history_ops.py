@@ -55,9 +55,9 @@ class SnapshotEventCache:
 
     def __init__(
         self,
-        max_snapshots: int = 4096,
-        max_windows: int = 1024,
-        max_device_bytes: int = 96 * 1024 * 1024,
+        max_snapshots: int = 8192,
+        max_windows: int = 4096,
+        max_device_bytes: int = 1024 * 1024 * 1024,
     ):
         self.max_snapshots = max(1, int(max_snapshots))
         self.max_windows = max(1, int(max_windows))
@@ -71,6 +71,9 @@ class SnapshotEventCache:
         self._peer_anchor_graphs: OrderedDict = OrderedDict()
         self._device_l1: OrderedDict = OrderedDict()
         self._device_bytes: int = 0
+        self._pinned_host: OrderedDict = OrderedDict()
+        self._pinned_bytes: int = 0
+        self.max_pinned_bytes: int = 1024 * 1024 * 1024
 
     def clear(self) -> None:
         self._snapshot_events.clear()
@@ -82,6 +85,25 @@ class SnapshotEventCache:
         self._peer_anchor_graphs.clear()
         self._device_l1.clear()
         self._device_bytes = 0
+        self._pinned_host.clear()
+        self._pinned_bytes = 0
+
+    @staticmethod
+    def _pin_nested(obj):
+        if obj is None:
+            return None
+        if torch.is_tensor(obj):
+            if obj.device.type == "cpu" and not obj.is_pinned():
+                try:
+                    return obj.pin_memory()
+                except RuntimeError:
+                    return obj
+            return obj
+        if isinstance(obj, tuple):
+            return tuple(SnapshotEventCache._pin_nested(v) for v in obj)
+        if isinstance(obj, list):
+            return [SnapshotEventCache._pin_nested(v) for v in obj]
+        return obj
 
     def _materialize_on_device(self, tag: str, cache_key, val_cpu, device, cacheable: bool):
         if val_cpu is None:
@@ -97,8 +119,22 @@ class SnapshotEventCache:
             self._device_l1.move_to_end(dkey)
             return hit[0]
         nbytes = _tensor_nbytes(val_cpu)
-        val_dev = _to_device_nested(val_cpu, dev)
-        if 0 < nbytes <= (self.max_device_bytes // 2):
+        pkey = (tag, cache_key)
+        phit = self._pinned_host.get(pkey)
+        if phit is not None:
+            self._pinned_host.move_to_end(pkey)
+            src_cpu = phit[0]
+        elif dev.type == "cuda" and 0 < nbytes <= (self.max_pinned_bytes // 4):
+            src_cpu = self._pin_nested(val_cpu)
+            while self._pinned_host and (self._pinned_bytes + nbytes > self.max_pinned_bytes):
+                _, (_, old_pb) = self._pinned_host.popitem(last=False)
+                self._pinned_bytes = max(0, self._pinned_bytes - old_pb)
+            self._pinned_host[pkey] = (src_cpu, nbytes)
+            self._pinned_bytes = self._pinned_bytes + nbytes
+        else:
+            src_cpu = val_cpu
+        val_dev = _to_device_nested(src_cpu, dev)
+        if 0 < nbytes <= (self.max_device_bytes // 4):
             while self._device_l1 and (self._device_bytes + nbytes > self.max_device_bytes):
                 _, (_, old_b) = self._device_l1.popitem(last=False)
                 self._device_bytes = max(0, self._device_bytes - old_b)
@@ -430,6 +466,7 @@ def clear_event_cache() -> None:
     _DEFAULT_EVENT_CACHE.clear()
     for _ref, cidx in _TKG_CAUSAL_INDEX_CACHE.values():
         cidx._prefix_query_cache.clear()
+        cidx._prefix_ptr_cache.clear()
         cidx._role_mem_cache.clear()
         cidx._role_range_cache.clear()
 
@@ -470,9 +507,10 @@ class CausalStreamIndex:
             self.num_rels = r
             self.num_snapshots = int(tkg.num_snapshots)
             self._prefix_query_cache: OrderedDict = OrderedDict()
+            self._prefix_ptr_cache: OrderedDict = OrderedDict()
             self._role_mem_cache: OrderedDict = OrderedDict()
             self._role_range_cache: OrderedDict = OrderedDict()
-            self.max_prefix_cache: int = 1024
+            self.max_prefix_cache: int = 4096
             quads = tkg.quadruples
 
             if not len(quads):
@@ -622,9 +660,29 @@ class CausalStreamIndex:
         """
         with torch.inference_mode(False):
             dev = pairs_dev.device
+            q_len = int(len(pairs_dev))
+            cacheable = not torch.is_inference_mode_enabled() and not torch.is_inference(pairs_dev)
+            ptr_key = None
+            if cacheable:
+                ptr_key = (
+                    int(max_hist_snap),
+                    int(win_first_snap),
+                    int(max_same_poles),
+                    int(max_cross_per_sub),
+                    int(hop1_cap),
+                    int(hop2_cap),
+                    id(pairs_dev),
+                    pairs_dev._version,
+                    q_len,
+                )
+                ptr_hit = self._prefix_ptr_cache.get(ptr_key)
+                if ptr_hit is not None and ptr_hit[0]() is pairs_dev:
+                    self._prefix_ptr_cache.move_to_end(ptr_key)
+                    return _DEFAULT_EVENT_CACHE._materialize_on_device(
+                        "prefix_ctx", (id(self), ptr_hit[1]), ptr_hit[2], dev, True
+                    )
+
             pairs_cpu = pairs_dev.detach().to(device="cpu", dtype=torch.int64).contiguous()
-            q_len = len(pairs_cpu)
-            cacheable = not torch.is_inference_mode_enabled()
             sig_first = (int(pairs_cpu[0, 0].item()), int(pairs_cpu[0, 1].item())) if q_len else (-1, -1)
             sig_last = (int(pairs_cpu[-1, 0].item()), int(pairs_cpu[-1, 1].item())) if q_len else (-1, -1)
             cache_key = (
@@ -634,7 +692,7 @@ class CausalStreamIndex:
                 int(max_cross_per_sub),
                 int(hop1_cap),
                 int(hop2_cap),
-                int(q_len),
+                q_len,
                 sig_first,
                 sig_last,
             )
@@ -642,6 +700,10 @@ class CausalStreamIndex:
                 hit = self._prefix_query_cache.get(cache_key)
                 if hit is not None and torch.equal(hit[0], pairs_cpu):
                     self._prefix_query_cache.move_to_end(cache_key)
+                    if ptr_key is not None:
+                        self._prefix_ptr_cache[ptr_key] = (weakref.ref(pairs_dev), cache_key, hit[1])
+                        while len(self._prefix_ptr_cache) > self.max_prefix_cache:
+                            self._prefix_ptr_cache.popitem(last=False)
                     return _DEFAULT_EVENT_CACHE._materialize_on_device(
                         "prefix_ctx", (id(self), cache_key), hit[1], dev, True
                     )
@@ -850,6 +912,10 @@ class CausalStreamIndex:
                 self._prefix_query_cache[cache_key] = (pairs_cpu, result_cpu)
                 while len(self._prefix_query_cache) > self.max_prefix_cache:
                     self._prefix_query_cache.popitem(last=False)
+                if ptr_key is not None:
+                    self._prefix_ptr_cache[ptr_key] = (weakref.ref(pairs_dev), cache_key, result_cpu)
+                    while len(self._prefix_ptr_cache) > self.max_prefix_cache:
+                        self._prefix_ptr_cache.popitem(last=False)
             return _DEFAULT_EVENT_CACHE._materialize_on_device(
                 "prefix_ctx", (id(self), cache_key), result_cpu, dev, cacheable
             )

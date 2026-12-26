@@ -14,7 +14,7 @@ class TrueAnswerMasker:
     """Sparse masking of other true answers sharing the same query within a snapshot."""
 
     _MASK_CACHE: OrderedDict = OrderedDict()
-    _MAX_CACHE_SIZE: int = 1024
+    _MAX_CACHE_SIZE: int = 4096
 
     @classmethod
     def clear_cache(cls) -> None:
