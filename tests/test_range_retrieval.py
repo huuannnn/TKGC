@@ -331,7 +331,7 @@ class SnapshotReuseTests(unittest.TestCase):
                      dec.sig_u_sig, dec.sig_u_hist, dec.sig_v_temp,
                      dec.ctx_rel, dec.ctx_temp, dec.ctx_persist, dec.same_value_scale, dec.same_head_val,
                      dec.anti_repeat_persist,
-                     dec.peer_value_scale, dec.range_value_scale,
+                     dec.peer_value_scale, dec.peer_ent_value_scale, dec.range_value_scale,
                      dec.mode_act_weight, dec.mode_persist_weight,
                      dec.mode_val_weight, dec.mode_energy_proj, dec.mode_energy_out,
                      dec.ind_val_weight, dec.ind_ent_val_weight,
