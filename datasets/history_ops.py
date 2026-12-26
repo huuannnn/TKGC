@@ -24,6 +24,16 @@ def _build_window_refs(graphs):
     return tuple((weakref.ref(g.edge_attr), weakref.ref(g.edge_index)) for g in graphs)
 
 
+def _tensor_nbytes(obj) -> int:
+    if obj is None:
+        return 0
+    if torch.is_tensor(obj):
+        return int(obj.numel() * obj.element_size())
+    if isinstance(obj, (tuple, list)):
+        return sum(_tensor_nbytes(v) for v in obj)
+    return 0
+
+
 def _to_device_nested(obj, device):
     if obj is None:
         return None
@@ -37,11 +47,21 @@ def _to_device_nested(obj, device):
 
 
 class SnapshotEventCache:
-    """Host-memory (CPU RAM) LRU cache for window structures and static graph incidences (`0 GB` persistent GPU VRAM!)."""
+    """Two-tier LRU cache for window structures and static graph incidences:
+    - Tier 2 (Host CPU RAM): holds full window/snapshot structures across epochs (`0 GB` GPU VRAM).
+    - Tier 1 (Bounded CUDA L1, capped at `max_device_bytes = 96 MiB`): eliminates repetitive per-snapshot
+      PCIe host->device transfers on compact/medium graphs while strictly bounding persistent GPU VRAM!
+    """
 
-    def __init__(self, max_snapshots: int = 4096, max_windows: int = 1024):
+    def __init__(
+        self,
+        max_snapshots: int = 4096,
+        max_windows: int = 1024,
+        max_device_bytes: int = 96 * 1024 * 1024,
+    ):
         self.max_snapshots = max(1, int(max_snapshots))
         self.max_windows = max(1, int(max_windows))
+        self.max_device_bytes = max(0, int(max_device_bytes))
         self._snapshot_events: OrderedDict = OrderedDict()
         self._snapshot_incidences: OrderedDict = OrderedDict()
         self._window_events: OrderedDict = OrderedDict()
@@ -49,6 +69,8 @@ class SnapshotEventCache:
         self._window_fusion: OrderedDict = OrderedDict()
         self._window_triples: OrderedDict = OrderedDict()
         self._peer_anchor_graphs: OrderedDict = OrderedDict()
+        self._device_l1: OrderedDict = OrderedDict()
+        self._device_bytes: int = 0
 
     def clear(self) -> None:
         self._snapshot_events.clear()
@@ -58,16 +80,42 @@ class SnapshotEventCache:
         self._window_fusion.clear()
         self._window_triples.clear()
         self._peer_anchor_graphs.clear()
+        self._device_l1.clear()
+        self._device_bytes = 0
+
+    def _materialize_on_device(self, tag: str, cache_key, val_cpu, device, cacheable: bool):
+        if val_cpu is None:
+            return None
+        dev = torch.device(device)
+        if dev.type == "cpu":
+            return val_cpu
+        if not cacheable or self.max_device_bytes <= 0:
+            return _to_device_nested(val_cpu, dev)
+        dkey = (tag, cache_key, str(dev))
+        hit = self._device_l1.get(dkey)
+        if hit is not None:
+            self._device_l1.move_to_end(dkey)
+            return hit[0]
+        nbytes = _tensor_nbytes(val_cpu)
+        val_dev = _to_device_nested(val_cpu, dev)
+        if 0 < nbytes <= (self.max_device_bytes // 2):
+            while self._device_l1 and (self._device_bytes + nbytes > self.max_device_bytes):
+                _, (_, old_b) = self._device_l1.popitem(last=False)
+                self._device_bytes = max(0, self._device_bytes - old_b)
+            self._device_l1[dkey] = (val_dev, nbytes)
+            self._device_bytes = self._device_bytes + nbytes
+        return val_dev
 
     def get_snapshot_events(self, snapshot, device) -> torch.Tensor:
         attrs = snapshot.edge_attr
         signature = _snapshot_signature(snapshot)
+        cacheable = signature is not None and not torch.is_inference_mode_enabled()
         key = signature
-        if signature is not None and not torch.is_inference_mode_enabled():
+        if cacheable:
             hit = self._snapshot_events.get(key)
             if hit is not None and hit[0]() is attrs and hit[1]() is snapshot.edge_index:
                 self._snapshot_events.move_to_end(key)
-                return _to_device_nested(hit[2], device)
+                return self._materialize_on_device("snap_ev", key, hit[2], device, True)
 
         with torch.inference_mode(False):
             rel = attrs.reshape(-1)
@@ -77,22 +125,23 @@ class SnapshotEventCache:
             if torch.is_inference(ev):
                 ev = ev.clone()
 
-        if signature is not None and not torch.is_inference_mode_enabled():
+        if cacheable:
             self._snapshot_events[key] = (weakref.ref(attrs), weakref.ref(snapshot.edge_index), ev)
             while len(self._snapshot_events) > self.max_snapshots:
                 self._snapshot_events.popitem(last=False)
-        return _to_device_nested(ev, device)
+        return self._materialize_on_device("snap_ev", key, ev, device, cacheable)
 
     def get_role_incidence(self, snapshot, num_roles: int, device) -> torch.Tensor:
-        """Cached unique directed role memberships `src * R + r` and `dst * R + r^{-1}` per snapshot in CPU RAM."""
+        """Cached unique directed role memberships `src * R + r` and `dst * R + r^{-1}` per snapshot."""
         attrs = snapshot.edge_attr
         signature = _snapshot_signature(snapshot)
+        cacheable = signature is not None and not torch.is_inference_mode_enabled()
         key = (signature, int(num_roles))
-        if signature is not None and not torch.is_inference_mode_enabled():
+        if cacheable:
             hit = self._snapshot_incidences.get(key)
             if hit is not None and hit[0]() is attrs and hit[1]() is snapshot.edge_index:
                 self._snapshot_incidences.move_to_end(key)
-                return _to_device_nested(hit[2], device)
+                return self._materialize_on_device("role_inc", key, hit[2], device, True)
 
         with torch.inference_mode(False):
             ev = self.get_snapshot_events(snapshot, torch.device("cpu"))
@@ -102,14 +151,14 @@ class SnapshotEventCache:
             if torch.is_inference(inc):
                 inc = inc.clone()
 
-        if signature is not None and not torch.is_inference_mode_enabled():
+        if cacheable:
             self._snapshot_incidences[key] = (weakref.ref(attrs), weakref.ref(snapshot.edge_index), inc)
             while len(self._snapshot_incidences) > self.max_snapshots:
                 self._snapshot_incidences.popitem(last=False)
-        return _to_device_nested(inc, device)
+        return self._materialize_on_device("role_inc", key, inc, device, cacheable)
 
     def collect_window_events(self, history_graphs, device):
-        """Flatten all edges in `history_graphs` into `(src, rel, dst, tau)` cached in CPU RAM (`0` persistent VRAM)."""
+        """Flatten all edges in `history_graphs` into `(src, rel, dst, tau)`."""
         graphs = list(history_graphs)
         signatures = tuple(_snapshot_signature(g) for g in graphs)
         cacheable = None not in signatures and not torch.is_inference_mode_enabled()
@@ -119,7 +168,7 @@ class SnapshotEventCache:
             hit = self._window_events.get(key)
             if hit is not None and _valid_window_refs(hit[0]):
                 self._window_events.move_to_end(key)
-                return _to_device_nested(hit[1], device)
+                return self._materialize_on_device("win_ev", key, hit[1], device, True)
 
         parts, taus = [], []
         for tau, g in enumerate(graphs):
@@ -138,10 +187,10 @@ class SnapshotEventCache:
             self._window_events[key] = (_build_window_refs(graphs), value_cpu)
             while len(self._window_events) > self.max_windows:
                 self._window_events.popitem(last=False)
-        return _to_device_nested(value_cpu, device)
+        return self._materialize_on_device("win_ev", key, value_cpu, device, cacheable)
 
     def get_ratk_window_indices(self, history_graphs, raw_num_rels: int, num_roles: int, device):
-        """Cached static directed event indexation `(index, active, unique, heads, tails)` in CPU RAM."""
+        """Cached static directed event indexation `(index, active, unique, heads, tails)`."""
         graphs = list(history_graphs)
         h = len(graphs)
         signatures = tuple(_snapshot_signature(g) for g in graphs)
@@ -152,7 +201,7 @@ class SnapshotEventCache:
             hit = self._window_ratk.get(key)
             if hit is not None and _valid_window_refs(hit[0]):
                 self._window_ratk.move_to_end(key)
-                return _to_device_nested(hit[1], device)
+                return self._materialize_on_device("win_ratk", key, hit[1], device, True)
 
         with torch.inference_mode(False):
             events = self.collect_window_events(graphs, cpu_dev)
@@ -177,10 +226,10 @@ class SnapshotEventCache:
             self._window_ratk[key] = (_build_window_refs(graphs), val_cpu)
             while len(self._window_ratk) > self.max_windows:
                 self._window_ratk.popitem(last=False)
-        return _to_device_nested(val_cpu, device)
+        return self._materialize_on_device("win_ratk", key, val_cpu, device, cacheable)
 
     def get_fusion_window_indices(self, history_graphs, num_roles: int, device):
-        """Cached unique `(events_roles, tau, keys, inverse, entity, role)` in CPU RAM."""
+        """Cached unique `(events_roles, tau, keys, inverse, entity, role)`."""
         graphs = list(history_graphs)
         signatures = tuple(_snapshot_signature(g) for g in graphs)
         cacheable = None not in signatures and not torch.is_inference_mode_enabled()
@@ -190,7 +239,7 @@ class SnapshotEventCache:
             hit = self._window_fusion.get(key)
             if hit is not None and _valid_window_refs(hit[0]):
                 self._window_fusion.move_to_end(key)
-                return _to_device_nested(hit[1], device)
+                return self._materialize_on_device("win_fus", key, hit[1], device, True)
 
         with torch.inference_mode(False):
             memberships = [self.get_role_incidence(g, num_roles, cpu_dev) for g in graphs]
@@ -206,10 +255,10 @@ class SnapshotEventCache:
             self._window_fusion[key] = (_build_window_refs(graphs), val_cpu)
             while len(self._window_fusion) > self.max_windows:
                 self._window_fusion.popitem(last=False)
-        return _to_device_nested(val_cpu, device)
+        return self._materialize_on_device("win_fus", key, val_cpu, device, cacheable)
 
     def get_window_triple_structure(self, history_graphs, num_nodes: int, num_rels: int, device):
-        """Cached static triple structure in CPU RAM (`0` persistent GPU VRAM!)."""
+        """Cached static triple structure with bounded L1 device cache."""
         graphs = list(history_graphs)
         horizon = len(graphs)
         signatures = tuple(_snapshot_signature(g) for g in graphs)
@@ -220,7 +269,7 @@ class SnapshotEventCache:
             hit = self._window_triples.get(key)
             if hit is not None and _valid_window_refs(hit[0]):
                 self._window_triples.move_to_end(key)
-                return _to_device_nested(hit[1], device)
+                return self._materialize_on_device("win_triples", key, hit[1], device, True)
 
         events = self.collect_window_events(graphs, cpu_dev)
         if events is None:
@@ -232,13 +281,13 @@ class SnapshotEventCache:
             self._window_triples[key] = (_build_window_refs(graphs), val_cpu)
             while len(self._window_triples) > self.max_windows:
                 self._window_triples.popitem(last=False)
-        return _to_device_nested(val_cpu, device)
+        return self._materialize_on_device("win_triples", key, val_cpu, device, cacheable)
 
     def get_peer_anchor_graph(
         self, groups: torch.Tensor, sr: torch.Tensor, ro: torch.Tensor,
         n_objects: int, num_rels: int, window_signatures=None,
     ):
-        """Cached static leave-self-out anchor-coworker incidence stored in CPU RAM (`0` persistent GPU VRAM!)."""
+        """Cached static leave-self-out anchor-coworker incidence with bounded L1 device cache."""
         dev = groups.device
         cacheable = (
             window_signatures is not None
@@ -250,7 +299,7 @@ class SnapshotEventCache:
             hit = self._peer_anchor_graphs.get(key)
             if hit is not None:
                 self._peer_anchor_graphs.move_to_end(key)
-                return _to_device_nested(hit, dev)
+                return self._materialize_on_device("peer_anc", key, hit, dev, True)
 
         val_cpu = build_peer_anchor_graph(
             groups.detach().cpu(), sr.detach().cpu(), ro.detach().cpu(), n_objects, num_rels
@@ -259,7 +308,7 @@ class SnapshotEventCache:
             self._peer_anchor_graphs[key] = val_cpu
             while len(self._peer_anchor_graphs) > self.max_windows:
                 self._peer_anchor_graphs.popitem(last=False)
-        return _to_device_nested(val_cpu, dev)
+        return self._materialize_on_device("peer_anc", key, val_cpu, dev, cacheable)
 
 
 def build_triple_structure_from_events(events, horizon: int, num_nodes: int, num_rels: int):
@@ -568,7 +617,9 @@ class CausalStreamIndex:
                 hit = self._prefix_query_cache.get(cache_key)
                 if hit is not None and torch.equal(hit[0], pairs_cpu):
                     self._prefix_query_cache.move_to_end(cache_key)
-                    return _to_device_nested(hit[1], dev)
+                    return _DEFAULT_EVENT_CACHE._materialize_on_device(
+                        "prefix_ctx", (id(self), cache_key), hit[1], dev, True
+                    )
 
             r = self.num_rels
 
@@ -721,7 +772,9 @@ class CausalStreamIndex:
                 self._prefix_query_cache[cache_key] = (pairs_cpu, result_cpu)
                 while len(self._prefix_query_cache) > self.max_prefix_cache:
                     self._prefix_query_cache.popitem(last=False)
-            return _to_device_nested(result_cpu, dev)
+            return _DEFAULT_EVENT_CACHE._materialize_on_device(
+                "prefix_ctx", (id(self), cache_key), result_cpu, dev, cacheable
+            )
 
 
 _TKG_CAUSAL_INDEX_CACHE: OrderedDict = OrderedDict()
@@ -830,21 +883,33 @@ def causal_prefix_role_memberships(snapshots, device):
             _TKG_CAUSAL_INDEX_CACHE.popitem(last=False)
 
     with torch.inference_mode(False):
-        if not len(cidx.u_sr):
-            return None
-        val_sr, cnt_sr, last_sr = cidx._bsearch_inclusive(
-            cidx.sr_occ_starts, cidx.sr_occ_counts, cidx.sr_first_snap, cidx.sr_occ_snap, int(max_hist_snap)
-        )
-        out_sr = val_sr & (last_sr < int(win_first_snap))
-        if not bool(out_sr.any()):
-            return None
-        act_keys = cidx.u_sr[out_sr]
-        r = cidx.num_rels
-        return (
-            (act_keys // r).to(device),
-            (act_keys % r).to(device),
-            cnt_sr[out_sr].to(device=device, dtype=torch.float32),
-            (int(max_hist_snap) + 1 - last_sr[out_sr]).clamp_min(1).to(device=device, dtype=torch.float32),
+        cacheable = not torch.is_inference_mode_enabled()
+        rm_key = (int(max_hist_snap), int(win_first_snap))
+        if cacheable and rm_key in cidx._role_mem_cache:
+            cidx._role_mem_cache.move_to_end(rm_key)
+            role_mem_cpu = cidx._role_mem_cache[rm_key]
+        else:
+            role_mem_cpu = None
+            if len(cidx.u_sr):
+                val_sr, cnt_sr, last_sr = cidx._bsearch_inclusive(
+                    cidx.sr_occ_starts, cidx.sr_occ_counts, cidx.sr_first_snap, cidx.sr_occ_snap, int(max_hist_snap)
+                )
+                out_sr = val_sr & (last_sr < int(win_first_snap))
+                if bool(out_sr.any()):
+                    act_keys = cidx.u_sr[out_sr]
+                    r = cidx.num_rels
+                    role_mem_cpu = (
+                        act_keys // r,
+                        act_keys % r,
+                        cnt_sr[out_sr].to(dtype=torch.float32),
+                        (int(max_hist_snap) + 1 - last_sr[out_sr]).clamp_min(1).to(dtype=torch.float32),
+                    )
+            if cacheable:
+                cidx._role_mem_cache[rm_key] = role_mem_cpu
+                while len(cidx._role_mem_cache) > cidx.max_prefix_cache:
+                    cidx._role_mem_cache.popitem(last=False)
+        return _DEFAULT_EVENT_CACHE._materialize_on_device(
+            "prefix_rm", (id(cidx), rm_key), role_mem_cpu, device, cacheable
         )
 
 

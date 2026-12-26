@@ -881,6 +881,74 @@ class ModelContractTests(unittest.TestCase):
             torch.testing.assert_close(raw_p, compute_raw_ranks(sc_a[q2p], probe_q[:, 2]), rtol=0, atol=0)
             torch.testing.assert_close(flt_p, compute_filtered_ranks(sc_a[q2p], probe_q[:, 2], flt), rtol=0, atol=0)
 
+    def test_paper_proof_suite_and_all_four_ablation_groups_execute_cleanly(self):
+        from analysis.ablation import build_ablation_suite, _deep_update
+        from analysis.paper_proofs import (
+            build_dimension_sweep_specs,
+            build_horizon_grid_specs,
+            evaluate_trained_checkpoint_proofs,
+            format_checkpoint_proof_markdown,
+            plot_checkpoint_proof_figures,
+        )
+        ns = notebook_model()
+        specs = build_ablation_suite('paper')
+        self.assertEqual(len(specs), 14)
+        self.assertEqual(len(build_horizon_grid_specs()), 8)
+        self.assertEqual(len(build_dimension_sweep_specs()), 4)
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'toy'
+            path.mkdir()
+            (path / 'stat.txt').write_text('9 2 5\n')
+            (path / 'train.txt').write_text(
+                '0 0 2 10\n1 0 2 20\n1 0 3 20\n1 0 4 20\n0 1 7 20\n'
+                '0 0 2 40\n0 0 3 40\n0 0 4 40\n0 0 8 40\n')
+            (path / 'valid.txt').write_text('3 1 4 70\n')
+            (path / 'test.txt').write_text('0 0 3 90\n0 0 7 90\n3 0 5 90\n')
+            toy_cfg = dict(dataset='toy', data_root=root, history_len=2, max_global_len=3, add_inverse=True)
+
+            base_m_cfg = dict(ns['model_config'], embedding_dim=8, channels=4, num_same_modes=6, num_cross_modes=4, num_peer_modes=4)
+            train_ds, _val_ds, test_ds = TKGDataset.build_splits_and_update_config(dict(toy_cfg))
+            sample_batch = train_ds.collate_fn([train_ds[0]])
+
+            # Verify all 14 variants (Reference + 13 ablations across Groups A, B, C, D) run forward & backward cleanly!
+            for spec in specs:
+                m_cfg = _deep_update(base_m_cfg, spec.model_overrides)
+                d_cfg = _deep_update(dict(toy_cfg), spec.dataset_overrides)
+                with self.subTest(variant=spec.variant_id), torch.random.fork_rng():
+                    torch.manual_seed(19)
+                    mdl = ns['Model'].from_config(m_cfg, d_cfg, train_ds.num_nodes, train_ds.num_rels)
+                    logger = SimpleNamespace(get_log_dir=lambda: root, log=lambda *args: None)
+                    tr = Trainer(mdl, logger, m_cfg, dict(ns['train_config'], device='cpu'), d_cfg)
+                    ent_sc, rel_sc, tq = tr._forward_batch(sample_batch, return_pair_only=True)
+                    loss, _ = tr.loss_composer(ent_score=ent_sc, rel_score=rel_sc, target_quads=tq, auxiliary=tr._last_auxiliary)
+                    self.assertTrue(torch.isfinite(loss).item())
+                    loss.backward()
+
+            # Verify single-pass checkpoint proof bundle + Markdown ledger + PDF/PNG figure generation:
+            logger = SimpleNamespace(get_log_dir=lambda: root, log=lambda *args: None)
+            ref_mdl = ns['Model'].from_config(base_m_cfg, dict(toy_cfg), train_ds.num_nodes, train_ds.num_rels).eval()
+            ref_tr = Trainer(ref_mdl, logger, base_m_cfg, dict(ns['train_config'], device='cpu'), dict(toy_cfg))
+            ent_ans, _ = build_filter_answers_from_quads(
+                test_ds.train_quads, test_ds.valid_quads, test_ds.test_quads,
+                raw_num_rels=test_ds.raw_num_rels, add_inverse=True,
+            )
+            out_dir = Path(root) / 'proof_out'
+            bundle = evaluate_trained_checkpoint_proofs(
+                ref_tr, test_ds.get_loader(batch_size=1), test_ds, ent_answers=ent_ans, out_dir=out_dir,
+            )
+            md_txt = format_checkpoint_proof_markdown(bundle)
+            self.assertIn('Proof 1 & 6', md_txt)
+            self.assertIn('Proof 3B', md_txt)
+            self.assertIn('Proof 5', md_txt)
+            import matplotlib.pyplot as plt_local
+            figs = plot_checkpoint_proof_figures(bundle, out_dir=out_dir, show=False)
+            for f in figs.values():
+                plt_local.close(f)
+            self.assertTrue((out_dir / 'fig_P3_asymmetric_horizon_discontinuity.pdf').exists())
+            self.assertTrue((out_dir / 'fig_P5_multipole_vs_centroid_proof.pdf').exists())
+            self.assertTrue((out_dir / 'checkpoint_proof_summary.json').exists())
+
 
 if __name__ == '__main__':
     unittest.main()
