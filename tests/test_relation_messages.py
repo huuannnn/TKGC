@@ -349,11 +349,13 @@ class EmbeddingTests(unittest.TestCase):
         decoder = self.ns["SphericalQueryDecoder"](8).double().eval()
         loss = -decoder(
             h, r, history, ent, temporal=temporal, same=same, same_modes=same_modes,
-            same_log_priors=same_log_priors, cross=cross,
+            same_log_priors=same_log_priors,
+            cross=cross,
             cross_modes=self.comp.last_cross_modes, cross_log_priors=self.comp.last_cross_log_priors,
             peer=peer_aligned, peer_ent=peer_ent_aligned,
             peer_ent_modes=peer_ent_modes, peer_ent_mass=peer_ent_mass,
             range_aligned=range_aligned, range_ent_burst=range_ent_burst,
+            range_log_prior=self.comp.last_range_log_prior,
             activity=activity, rel_persist=rel_persist,
             role_signatures=role_signatures, sub_role_sig=sub_role_sig,
         )[:, 4].mean()
@@ -420,7 +422,7 @@ class EmbeddingTests(unittest.TestCase):
         torch.testing.assert_close(cm["peer_aligned"][0], expected_peer_sig)
 
         p_probes = F.normalize(m.peer_sector_probe, dim=-1)
-        p_sharp = 5.5 + F.softplus(m.peer_sector_sharpness)
+        p_sharp = F.softplus(m.peer_sector_sharpness)
         inv_sd = 8.0 ** -0.5
         g_7 = F.softmax(p_sharp * ((self.ent[7:8] * inv_sd) @ p_probes.T), dim=-1).squeeze(0)
         g_8 = F.softmax(p_sharp * ((self.ent[8:9] * inv_sd) @ p_probes.T), dim=-1).squeeze(0)
@@ -543,6 +545,7 @@ class EmbeddingTests(unittest.TestCase):
         peer_ent_mass = decode.call_args.kwargs["peer_ent_mass"]
         range_aligned = decode.call_args.kwargs["range_aligned"]
         range_ent_burst = decode.call_args.kwargs["range_ent_burst"]
+        range_log_prior = decode.call_args.kwargs.get("range_log_prior")
         activity = decode.call_args.kwargs["activity"]
         rel_persist = decode.call_args.kwargs["rel_persist"]
         role_signatures = decode.call_args.kwargs["role_signatures"]
@@ -554,20 +557,29 @@ class EmbeddingTests(unittest.TestCase):
         self.assertFalse(same_modes[1].any())
         modes, log_w, _, q_ind_sig = model.ent_decoder.compose_modes(
             subject, relation, history, temporal=temporal, same=same, same_modes=same_modes,
-            same_log_priors=same_log_priors, cross=cross,
-            cross_modes=cross_modes, cross_log_priors=cross_log_priors,
+            same_log_priors=same_log_priors,
+            cross=cross, cross_modes=cross_modes, cross_log_priors=cross_log_priors,
             peer=peer, peer_ent=peer_ent,
             peer_ent_modes=peer_ent_modes, peer_ent_mass=peer_ent_mass,
             range_aligned=range_aligned, range_ent_burst=range_ent_burst,
+            range_log_prior=range_log_prior,
             activity=activity, rel_persist=rel_persist,
             role_signatures=role_signatures, sub_role_sig=sub_role_sig, return_sig_query=True,
         )
         point_logits = torch.einsum("qhd,vd->qhv", modes, entities) / 8**.5
         n_same_m = model.ent_decoder.num_same_modes
         n_ind_m = modes.size(1) - n_same_m
+        ind_bias_2d = (q_ind_sig @ role_signatures.T) / 8**.5
+        if range_log_prior is not None and range_log_prior[0].numel() > 0:
+            _, ctx_ref = model.ent_decoder._non_same_base(
+                subject, relation, history, temporal=temporal, same=same,
+                cross=cross, activity=activity, rel_persist=rel_persist,
+            )
+            rng_sc_ref = model.ent_decoder._range_prior_scale(ctx_ref)
+            ind_bias_2d = ind_bias_2d + rng_sc_ref * range_log_prior[0][range_log_prior[1]]
         sig_pad = torch.cat((
             point_logits.new_zeros(len(subject), n_same_m, len(entities)),
-            ((q_ind_sig @ role_signatures.T) / 8**.5).unsqueeze(1).expand(len(subject), n_ind_m, len(entities)),
+            ind_bias_2d.unsqueeze(1).expand(len(subject), n_ind_m, len(entities)),
         ), dim=1)
         mode_log_probs = F.log_softmax(point_logits + sig_pad, dim=-1)
         reference = torch.logsumexp(mode_log_probs + log_w.unsqueeze(-1), dim=1)[[0, 0, 0, 1]]

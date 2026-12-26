@@ -431,6 +431,7 @@ def clear_event_cache() -> None:
     for _ref, cidx in _TKG_CAUSAL_INDEX_CACHE.values():
         cidx._prefix_query_cache.clear()
         cidx._role_mem_cache.clear()
+        cidx._role_range_cache.clear()
 
 
 def group_counts(ids: torch.Tensor, size: int) -> torch.Tensor:
@@ -470,6 +471,7 @@ class CausalStreamIndex:
             self.num_snapshots = int(tkg.num_snapshots)
             self._prefix_query_cache: OrderedDict = OrderedDict()
             self._role_mem_cache: OrderedDict = OrderedDict()
+            self._role_range_cache: OrderedDict = OrderedDict()
             self.max_prefix_cache: int = 1024
             quads = tkg.quadruples
 
@@ -490,6 +492,13 @@ class CausalStreamIndex:
                 self.sr_occ_snap = empty32
                 self.sr_occ_starts = empty64
                 self.sr_occ_counts = empty32
+                self.u_ro = empty64
+                self.ro_first_snap = empty32
+                self.ro_occ_snap = empty32
+                self.ro_occ_starts = empty64
+                self.ro_occ_counts = empty32
+                self.ro_r_starts = torch.zeros(r, dtype=torch.int64)
+                self.ro_r_deg = torch.zeros(r, dtype=torch.int64)
                 self.sub_starts = torch.zeros(n, dtype=torch.int64)
                 self.sub_deg = torch.zeros(n, dtype=torch.int64)
                 return
@@ -539,6 +548,21 @@ class CausalStreamIndex:
             self.sub_starts = sub_counts.cumsum(0) - sub_counts
             self.sub_deg = sub_counts
 
+            # Strictly causal `(r, o)` target-range CSR over `(r_id * n + o_id) * n_snaps + snap_id`:
+            tr_ro = u_triples % (r * n)
+            ro_occ_key = tr_ro[rep_tr] * max(n_snaps, 1) + occ_snap.to(torch.int64)
+            u_ro_occ = torch.unique(ro_occ_key)
+            ro_occ_grp = u_ro_occ // max(n_snaps, 1)
+            self.ro_occ_snap = (u_ro_occ % max(n_snaps, 1)).to(torch.int32)
+            self.u_ro, ro_occ_c = torch.unique_consecutive(ro_occ_grp, return_counts=True)
+            self.ro_occ_starts = (ro_occ_c.cumsum(0) - ro_occ_c).to(torch.int64)
+            self.ro_occ_counts = ro_occ_c.to(torch.int32)
+            self.ro_first_snap = self.ro_occ_snap[self.ro_occ_starts]
+            ro_r_ids = self.u_ro // n
+            ro_r_cnts = group_counts(ro_r_ids, r)
+            self.ro_r_starts = ro_r_cnts.cumsum(0) - ro_r_cnts
+            self.ro_r_deg = ro_r_cnts
+
     @staticmethod
     def _bsearch_inclusive(
         starts: torch.Tensor, cnts_i32: torch.Tensor, first_snap: torch.Tensor,
@@ -587,12 +611,13 @@ class CausalStreamIndex:
         win_first_snap: int,
         *,
         max_same_poles: int = 84,
-        max_cross_per_sub: int = 32,
-        hop1_cap: int = 12,
-        hop2_cap: int = 16,
+        max_cross_per_sub: int = 128,
+        hop1_cap: int = 24,
+        hop2_cap: int = 24,
     ):
         """Retrieve strictly causal (`<= max_hist_snap`) out-of-window (`< win_first_snap`) Same & Cross facts,
-        2-hop relational paths `(s, r1, z) -> (z, r2, o)`, and cumulative entity-role profiles on `pairs_dev.device`.
+        2-hop relational paths `(s, r1, z) -> (z, r2, o)`, cumulative entity-role profiles, and out-of-window
+        relation-range target profiles `(r_q, o)` on `pairs_dev.device`.
         Cached in host CPU RAM across epochs (`0 GB` persistent GPU VRAM!).
         """
         with torch.inference_mode(False):
@@ -767,7 +792,60 @@ class CausalStreamIndex:
                     while len(self._role_mem_cache) > self.max_prefix_cache:
                         self._role_mem_cache.popitem(last=False)
 
-            result_cpu = (same_cpu, cross_cpu, hop2_cpu, role_mem_cpu)
+            # 4) Strictly OUT-OF-WINDOW (`< win_first_snap`) `(r, o)` role-range object occurrences across ALL relations:
+            # Filtered to `u_q_rels = unique(pairs_cpu[:, 1])` so device transfer stays compact (`O(|R_q| * avg_range)`):
+            rr_snap_key = (int(max_hist_snap), int(win_first_snap))
+            if cacheable and rr_snap_key in self._role_range_cache:
+                self._role_range_cache.move_to_end(rr_snap_key)
+                rr_full = self._role_range_cache[rr_snap_key]
+            else:
+                rr_full = None
+                if win_first_snap > 0 and len(self.u_ro):
+                    # Count occurrences strictly BEFORE `win_first_snap` (`<= win_first_snap - 1`) so adding in-window
+                    # distinct subject-free occurrences never double-counts!
+                    val_ro, cnt_ro, last_ro = self._bsearch_inclusive(
+                        self.ro_occ_starts, self.ro_occ_counts, self.ro_first_snap,
+                        self.ro_occ_snap, win_first_snap - 1,
+                    )
+                    act_ro = val_ro & (cnt_ro > 0)
+                    if bool(act_ro.any()):
+                        act_ro_keys = self.u_ro[act_ro]
+                        ro_r_act = act_ro_keys // self.num_nodes
+                        ro_o_act = act_ro_keys % self.num_nodes
+                        ro_c_act = cnt_ro[act_ro].to(dtype=torch.float32)
+                        ro_g_act = (max_hist_snap + 1 - last_ro[act_ro]).clamp_min(1).to(dtype=torch.float32)
+                        rr_cnt_by_r = group_counts(ro_r_act, r)
+                        rr_st_by_r = rr_cnt_by_r.cumsum(0) - rr_cnt_by_r
+                        rr_full = (rr_st_by_r, rr_cnt_by_r, ro_o_act, ro_c_act, ro_g_act)
+                if cacheable:
+                    self._role_range_cache[rr_snap_key] = rr_full
+                    while len(self._role_range_cache) > self.max_prefix_cache:
+                        self._role_range_cache.popitem(last=False)
+
+            role_range_cpu = None
+            if rr_full is not None and q_len:
+                rr_st_by_r, rr_cnt_by_r, ro_o_act, ro_c_act, ro_g_act = rr_full
+                u_qrels, q_rel_inv = torch.unique(pairs_cpu[:, 1], return_inverse=True)
+                st_qr = rr_st_by_r[u_qrels]
+                dg_qr = rr_cnt_by_r[u_qrels]
+                has_qr = torch.where(dg_qr > 0)[0]
+                if len(has_qr):
+                    st_h = st_qr[has_qr]
+                    dg_h = dg_qr[has_qr]
+                    loc_qr = torch.repeat_interleave(torch.arange(len(has_qr)), dg_h)
+                    qr_idx = has_qr[loc_qr]
+                    off_qr = torch.arange(len(qr_idx)) - (dg_h.cumsum(0) - dg_h)[loc_qr]
+                    ro_sel = st_h[loc_qr] + off_qr
+                    role_range_cpu = (
+                        len(u_qrels),
+                        q_rel_inv,
+                        qr_idx,
+                        ro_o_act[ro_sel],
+                        ro_c_act[ro_sel],
+                        ro_g_act[ro_sel],
+                    )
+
+            result_cpu = (same_cpu, cross_cpu, hop2_cpu, role_mem_cpu, role_range_cpu)
             if cacheable:
                 self._prefix_query_cache[cache_key] = (pairs_cpu, result_cpu)
                 while len(self._prefix_query_cache) > self.max_prefix_cache:
@@ -788,8 +866,8 @@ def build_in_window_hop2(
     pair_queries: torch.Tensor,
     num_rels: int,
     *,
-    hop1_cap: int = 12,
-    hop2_cap: int = 16,
+    hop1_cap: int = 24,
+    hop2_cap: int = 24,
 ):
     """Fallback causal 2-hop extraction `(s, r1, z) -> (z, r2, o)` directly from an in-window `triple_struct`
     when `snapshots` are standalone graphs without a `_tkg_ref` timeline."""
@@ -918,9 +996,9 @@ def causal_prefix_context(
     pair_queries: torch.Tensor,
     *,
     max_same_poles: int = 84,
-    max_cross_per_sub: int = 32,
-    hop1_cap: int = 12,
-    hop2_cap: int = 16,
+    max_cross_per_sub: int = 128,
+    hop1_cap: int = 24,
+    hop2_cap: int = 24,
 ):
     """Return strictly causal prefix context for `snapshots` when backed by a `TemporalKnowledgeGraph`, else `None`."""
     if not snapshots:
