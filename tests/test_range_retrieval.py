@@ -322,23 +322,22 @@ class SnapshotReuseTests(unittest.TestCase):
                      c.sig_role_act_surv, c.sig_role_act_part,
                      c.peer_sender, c.peer_receiver, c.peer_align_msg, c.peer_kernel_ent,
                      c.peer_target_onset, c.peer_target_time, c.hop2_compat, c.hop2_time2_proj,
-                     c.range_onset_proj, c.range_time_proj,
                      model.fusion.entity_gate, model.fusion.motion_gate,
                      c.cross.value, c.cross.gate, c.peer.value, c.peer.gate, roles.sender_role, roles.receiver_role, roles.receiver_inverse,
                      roles.motion, roles.signal, roles.output, *model.ratk.temporal_proj,
                      model.ratk.phase_cos, model.ratk.phase_sin, model.ratk.content_gate,
                      model.ratk.base_lag, model.ratk.dynamic_lag,
                      dec.u_hist, dec.v_temp, dec.diag_ctx, dec.hist_res, dec.temp_res,
-                     dec.ind_u_sig, dec.ind_u_hist, dec.ind_v_temp, dec.ind_diag,
                      dec.sig_u_sig, dec.sig_u_hist, dec.sig_v_temp,
                      dec.ctx_rel, dec.ctx_temp, dec.ctx_persist, dec.same_value_scale, dec.same_head_val,
-                     dec.anti_repeat_persist, dec.ind_peer_persist,
-                     dec.range_ent_value_scale, dec.peer_ent_value_scale, dec.peer_value_scale, dec.range_value_scale,
+                     dec.anti_repeat_persist,
+                     dec.peer_value_scale, dec.range_value_scale,
                      dec.mode_act_weight, dec.mode_persist_weight,
                      dec.mode_val_weight, dec.mode_energy_proj, dec.mode_energy_out,
                      dec.ind_val_weight, dec.ind_ent_val_weight,
-                     dec.cross_gate_act, dec.cross_gate_val,
                      dec.cross_head_val, dec.ind_cross_persist}
+        if hasattr(dec, 'cross_gate_act'):
+            bias_free.update({dec.cross_gate_act, dec.cross_gate_val})
         for name, layer in model.named_modules():
             if layer in bias_free:
                 self.assertIsNone(layer.bias, name)

@@ -338,9 +338,8 @@ class EmbeddingTests(unittest.TestCase):
         step = ratk.read_object_memory(aux["object_memory"], self.pairs, rel, dyn, True)
         (
             h, r, history, temporal,
-            same, same_modes, cross, peer_aligned, peer_ent_aligned,
-            range_aligned, activity, role_signatures, same_log_priors,
-            rel_persist, peer_ent_modes, peer_ent_mass, range_ent_burst,
+            same, same_modes, cross, peer_aligned,
+            range_aligned, activity, role_signatures, same_log_priors, rel_persist,
         ) = self.comp(
             ent, dyn, kernel, [early, late], self.pairs,
             relation_delta=aux["relation_delta"], object_step=step, return_aligned=True,
@@ -352,9 +351,8 @@ class EmbeddingTests(unittest.TestCase):
             same_log_priors=same_log_priors,
             cross=cross,
             cross_modes=self.comp.last_cross_modes, cross_log_priors=self.comp.last_cross_log_priors,
-            peer=peer_aligned, peer_ent=peer_ent_aligned,
-            peer_ent_modes=peer_ent_modes, peer_ent_mass=peer_ent_mass,
-            range_aligned=range_aligned, range_ent_burst=range_ent_burst,
+            peer=peer_aligned,
+            range_aligned=range_aligned,
             range_log_prior=self.comp.last_range_log_prior,
             activity=activity, rel_persist=rel_persist,
             role_signatures=role_signatures, sub_role_sig=sub_role_sig,
@@ -420,22 +418,6 @@ class EmbeddingTests(unittest.TestCase):
         read_expected_sig = (w_215 * k_02 * phi_m[7] + w_315 * k_03 * phi_m[8]) / (w_215 * k_02 + w_315 * k_03)
         expected_peer_sig = m._radial_squash(read_expected_sig.unsqueeze(0)).squeeze(0)
         torch.testing.assert_close(cm["peer_aligned"][0], expected_peer_sig)
-
-        p_probes = F.normalize(m.peer_sector_probe, dim=-1)
-        p_sharp = F.softplus(m.peer_sector_sharpness)
-        inv_sd = 8.0 ** -0.5
-        g_7 = F.softmax(p_sharp * ((self.ent[7:8] * inv_sd) @ p_probes.T), dim=-1).squeeze(0)
-        g_8 = F.softmax(p_sharp * ((self.ent[8:9] * inv_sd) @ p_probes.T), dim=-1).squeeze(0)
-        sec_num = compat_01 * w_015 * (
-            w_215 * k_02 * g_7.unsqueeze(-1) * self.ent[7].unsqueeze(0)
-            + w_315 * k_03 * g_8.unsqueeze(-1) * self.ent[8].unsqueeze(0)
-        )
-        sec_den = compat_01 * w_015 * (w_215 * k_02 * g_7 + w_315 * k_03 * g_8)
-        expected_modes = m._radial_squash(sec_num / sec_den.unsqueeze(-1))
-        expected_peer_ent = (sec_den.unsqueeze(-1) * expected_modes).sum(0) / sec_den.sum()
-        torch.testing.assert_close(cm["peer_ent_mass"][0], sec_den)
-        torch.testing.assert_close(cm["peer_ent_modes"][0], expected_modes)
-        torch.testing.assert_close(cm["peer_ent_aligned"][0], expected_peer_ent)
 
     def test_isotropic_same_and_partner_switch_preserve_direction_and_unseen_identity(self):
         # 1. Isotropic Same mode preserves 0-degree alignment with candidate on S_d
@@ -540,11 +522,7 @@ class EmbeddingTests(unittest.TestCase):
         cross_modes = decode.call_args.kwargs.get("cross_modes")
         cross_log_priors = decode.call_args.kwargs.get("cross_log_priors")
         peer = decode.call_args.kwargs["peer"]
-        peer_ent = decode.call_args.kwargs["peer_ent"]
-        peer_ent_modes = decode.call_args.kwargs["peer_ent_modes"]
-        peer_ent_mass = decode.call_args.kwargs["peer_ent_mass"]
         range_aligned = decode.call_args.kwargs["range_aligned"]
-        range_ent_burst = decode.call_args.kwargs["range_ent_burst"]
         range_log_prior = decode.call_args.kwargs.get("range_log_prior")
         activity = decode.call_args.kwargs["activity"]
         rel_persist = decode.call_args.kwargs["rel_persist"]
@@ -559,37 +537,17 @@ class EmbeddingTests(unittest.TestCase):
             subject, relation, history, temporal=temporal, same=same, same_modes=same_modes,
             same_log_priors=same_log_priors,
             cross=cross, cross_modes=cross_modes, cross_log_priors=cross_log_priors,
-            peer=peer, peer_ent=peer_ent,
-            peer_ent_modes=peer_ent_modes, peer_ent_mass=peer_ent_mass,
-            range_aligned=range_aligned, range_ent_burst=range_ent_burst,
+            peer=peer,
+            range_aligned=range_aligned,
             range_log_prior=range_log_prior,
             activity=activity, rel_persist=rel_persist,
             role_signatures=role_signatures, sub_role_sig=sub_role_sig, return_sig_query=True,
         )
-        ent_lifted = model.ent_decoder.lift_point(entities)
-        phi_lifted = model.ent_decoder.lift_role(role_signatures)
-        lift_d = model.ent_decoder.lift_dim
         n_same_m = model.ent_decoder.num_same_modes
         n_cross_m = model.ent_decoder.num_cross_modes if (model.ent_decoder.use_cross_modes and cross_modes is not None) else 0
         n_peer_m = modes.size(1) - n_same_m - n_cross_m
-        is_multi_ref = model.ent_decoder._multi_mode_mask(same_modes, 1.0 / (8**.5))
-        same_lifted_logits = torch.einsum("qhd,vd->qhv", modes[:, :n_same_m], ent_lifted) / lift_d**.5
-        same_compact_logits = torch.einsum("qhd,vd->qhv", modes[:, :n_same_m, :8], entities) / 8**.5
-        same_logits = torch.where(is_multi_ref[:, None, None], same_compact_logits, same_lifted_logits)
-        ind_base_logits = torch.einsum("qhd,vd->qhv", modes[:, n_same_m : n_same_m + 1], ent_lifted) / lift_d**.5
-        peer_sec_logits = (
-            torch.einsum("qhd,vd->qhv", modes[:, n_same_m + 1 : n_same_m + n_peer_m, :8], entities) / 8**.5
-            if n_peer_m > 1
-            else ind_base_logits.new_zeros(len(subject), 0, len(entities))
-        )
-        peer_logits = torch.cat((ind_base_logits, peer_sec_logits), dim=1)
-        cross_logits = (
-            torch.einsum("qhd,vd->qhv", modes[:, n_same_m + n_peer_m :, :8], entities) / 8**.5
-            if n_cross_m > 0
-            else same_logits.new_zeros(len(subject), 0, len(entities))
-        )
-        point_logits = torch.cat((same_logits, peer_logits, cross_logits), dim=1)
-        ind_bias_2d = (q_ind_sig @ phi_lifted.T) / lift_d**.5
+        point_logits = torch.einsum("qhd,vd->qhv", modes, entities) / 8**.5
+        ind_bias_2d = (q_ind_sig @ role_signatures.T) / 8**.5
         if range_log_prior is not None and range_log_prior[0].numel() > 0:
             _, ctx_ref = model.ent_decoder._non_same_base(
                 subject, relation, history, temporal=temporal, same=same,
@@ -683,13 +641,9 @@ class EmbeddingTests(unittest.TestCase):
         torch.testing.assert_close(q_same_ind, q_cross)
         self.assertEqual(modes_ind.size(1), dec.num_same_modes + 1)
         self.assertEqual(lw_ind.size(1), dec.num_same_modes + 1)
-        self.assertEqual(q_sig_ind.shape, (3, dec.lift_dim))
-        # Verify lifted kernel features live on S_D (`||Psi(x)||_2 == sqrt(D)`), map `0 -> 0`, and preserve exact 0-deg vMF alignment!
-        ent_lift = dec.lift_point(ent)
-        torch.testing.assert_close(ent_lift.norm(dim=-1), ent.new_full((len(ent),), dec.lift_dim ** 0.5))
-        torch.testing.assert_close(dec.lift_point(torch.zeros_like(ent[:1])), ent.new_zeros(1, dec.lift_dim), atol=0, rtol=0)
-        cos_lift_pole0 = F.cosine_similarity(modes_ind[0, 0, :8].unsqueeze(0), ent[5].unsqueeze(0)).item()
-        cos_lift_pole1 = F.cosine_similarity(modes_ind[0, 1, :8].unsqueeze(0), ent[6].unsqueeze(0)).item()
+        self.assertEqual(q_sig_ind.shape, (3, 8))
+        cos_lift_pole0 = F.cosine_similarity(modes_ind[0, 0].unsqueeze(0), ent[5].unsqueeze(0)).item()
+        cos_lift_pole1 = F.cosine_similarity(modes_ind[0, 1].unsqueeze(0), ent[6].unsqueeze(0)).item()
         self.assertAlmostEqual(cos_lift_pole0, 1.0, places=12)
         self.assertAlmostEqual(cos_lift_pole1, 1.0, places=12)
         # Verify hierarchical mixture weights normalize to 1 and every output row is an exact log-probability distribution!
@@ -747,7 +701,7 @@ class EmbeddingTests(unittest.TestCase):
             ent_s, rel_s, log_k, [g1, g2, g3], pq,
             relation_delta=torch.zeros_like(rel_s), return_aligned=True,
         )
-        sm_out, rel_pers_out = out_c[5], out_c[13]
+        sm_out, rel_pers_out = out_c[5], out_c[12]
         # Query 0 has k=2 targets -> poles 0..1 are exact unblurred candidate directions and excess poles h >= 2 are strictly 0!
         self.assertGreater(sm_out[0, 0].norm().item(), 1.4)
         self.assertGreater(sm_out[0, 1].norm().item(), 1.4)
