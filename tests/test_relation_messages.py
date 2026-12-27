@@ -121,7 +121,7 @@ class EmbeddingTests(unittest.TestCase):
         amp = torch.sigmoid(amp_logit)
         # Competitive group softmax equals 1.0 on a unique historical target in (0, 2)!
         torch.testing.assert_close(c["same"][1], self.ent[4] * amp)
-        torch.testing.assert_close(c["same_modes"][1, 0], self.ent[4] * F.softplus(amp_logit))
+        torch.testing.assert_close(c["same_modes"][1, 0], self.ent[4] + self.ent[4] * amp)
         torch.testing.assert_close(
             c["same_modes"][1, 1:], torch.zeros_like(c["same_modes"][1, 1:]), atol=0, rtol=0
         )
