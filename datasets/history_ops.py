@@ -609,6 +609,38 @@ class CausalStreamIndex:
             self.tr_first_snap[tr_ids], self.occ_snap, max_snap,
         )
 
+    def _build_out_of_window_role_mem(self, max_hist_snap: int, win_first_snap: int):
+        if win_first_snap <= 0 or not len(self.u_sr):
+            return None
+        val_sr, cnt_sr, last_sr = self._bsearch_inclusive(
+            self.sr_occ_starts, self.sr_occ_counts, self.sr_first_snap, self.sr_occ_snap, max_hist_snap
+        )
+        out_sr = val_sr & (last_sr < win_first_snap)
+        act_idx = torch.where(out_sr)[0]
+        if not len(act_idx):
+            return None
+        r = self.num_rels
+        n_nodes_i64 = int(self.num_nodes)
+        act_sr_keys = self.u_sr[act_idx]
+        st = self.sr_starts[act_idx]
+        dg = self.sr_deg[act_idx]
+        loc = torch.repeat_interleave(torch.arange(len(act_idx)), dg)
+        tr_cand = st[loc] + (torch.arange(len(loc)) - (dg.cumsum(0) - dg)[loc])
+        val_t, _cnt_t, last_t = self._triple_stats_through(tr_cand, max_hist_snap)
+        valid_loc = loc[val_t]
+        packed = last_t[val_t].to(torch.int64) * n_nodes_i64 + self.tr_o[tr_cand[val_t]]
+        best_pack = torch.zeros(len(act_idx), dtype=torch.int64).scatter_reduce(
+            0, valid_loc, packed, reduce="amax", include_self=False
+        )
+        latest_obj = best_pack % n_nodes_i64
+        return (
+            act_sr_keys // r,
+            act_sr_keys % r,
+            cnt_sr[act_idx].to(dtype=torch.float32),
+            (max_hist_snap + 1 - last_sr[act_idx]).clamp_min(1).to(dtype=torch.float32),
+            latest_obj,
+        )
+
     @staticmethod
     def _top_k_per_group(group_ids: torch.Tensor, num_groups: int, rank_score: torch.Tensor, k: int) -> torch.Tensor:
         order_s = torch.argsort(rank_score, descending=True)
@@ -857,20 +889,7 @@ class CausalStreamIndex:
                 self._role_mem_cache.move_to_end(rm_key)
                 role_mem_cpu = self._role_mem_cache[rm_key]
             else:
-                role_mem_cpu = None
-                if win_first_snap > 0 and len(self.u_sr):
-                    val_sr, cnt_sr, last_sr = self._bsearch_inclusive(
-                        self.sr_occ_starts, self.sr_occ_counts, self.sr_first_snap, self.sr_occ_snap, max_hist_snap
-                    )
-                    out_sr = val_sr & (last_sr < win_first_snap)
-                    if bool(out_sr.any()):
-                        act_sr_keys = self.u_sr[out_sr]
-                        role_mem_cpu = (
-                            act_sr_keys // r,
-                            act_sr_keys % r,
-                            cnt_sr[out_sr].to(dtype=torch.float32),
-                            (max_hist_snap + 1 - last_sr[out_sr]).clamp_min(1).to(dtype=torch.float32),
-                        )
+                role_mem_cpu = self._build_out_of_window_role_mem(max_hist_snap, win_first_snap)
                 if cacheable:
                     self._role_mem_cache[rm_key] = role_mem_cpu
                     while len(self._role_mem_cache) > self.max_prefix_cache:
@@ -1002,21 +1021,7 @@ def causal_prefix_role_memberships(snapshots, device):
             cidx._role_mem_cache.move_to_end(rm_key)
             role_mem_cpu = cidx._role_mem_cache[rm_key]
         else:
-            role_mem_cpu = None
-            if len(cidx.u_sr):
-                val_sr, cnt_sr, last_sr = cidx._bsearch_inclusive(
-                    cidx.sr_occ_starts, cidx.sr_occ_counts, cidx.sr_first_snap, cidx.sr_occ_snap, int(max_hist_snap)
-                )
-                out_sr = val_sr & (last_sr < int(win_first_snap))
-                if bool(out_sr.any()):
-                    act_keys = cidx.u_sr[out_sr]
-                    r = cidx.num_rels
-                    role_mem_cpu = (
-                        act_keys // r,
-                        act_keys % r,
-                        cnt_sr[out_sr].to(dtype=torch.float32),
-                        (int(max_hist_snap) + 1 - last_sr[out_sr]).clamp_min(1).to(dtype=torch.float32),
-                    )
+            role_mem_cpu = cidx._build_out_of_window_role_mem(int(max_hist_snap), int(win_first_snap))
             if cacheable:
                 cidx._role_mem_cache[rm_key] = role_mem_cpu
                 while len(cidx._role_mem_cache) > cidx.max_prefix_cache:

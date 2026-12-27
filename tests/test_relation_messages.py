@@ -831,3 +831,56 @@ class EmbeddingTests(unittest.TestCase):
         self.assertIsNotNone(cross_out)
         co = set(cross_out[4].tolist())
         self.assertGreaterEqual(len(co), 4)
+
+    def test_out_of_window_role_drift_and_clean_family_saturation_gate(self):
+        from datasets import Quadruple, TemporalKnowledgeGraph
+        # Entity 6 only acts at t=0 (out of window K=1 at target t=2), while entity 7 is strictly cold:
+        quads = [
+            Quadruple(6, 0, 4, 0),
+            Quadruple(0, 0, 1, 1),
+            Quadruple(0, 0, 2, 2),
+        ]
+        tkg = TemporalKnowledgeGraph(quadruples=quads, num_nodes=8, num_rels=2, add_inverse=True)
+        snaps = [tkg.get_snapshot(0), tkg.get_snapshot(1)]
+        model = self.ns["Model"](8, 4, 8, L=1, max_global_len=1).double().eval()
+        q = torch.tensor([[0, 0, 2, 2]], dtype=torch.long)
+        model([snaps[1]], q, [1], 2, [snaps[1]], [1], _capture_qualitative=True)
+        aux = model.last_auxiliary
+        table_with_cp = aux["_qual_ent_state"]
+        before = aux["_qual_evolved_ent_state"]
+        # Out-of-window entity 6 receives RATK role drift on S_d without increasing L or K, while cold entity 7 stays untouched!
+        self.assertFalse(torch.allclose(before[6], table_with_cp[6]))
+        torch.testing.assert_close(before[7], table_with_cp[7], atol=0, rtol=0)
+        torch.testing.assert_close(table_with_cp.norm(dim=1), before.norm(dim=1))
+
+        # Verify `Same` vs `Inductive` family weight is invariant to `target_receptivity` scaling, and `k=1` saturation collapses to exact `e_max`:
+        dec = model.ent_decoder
+        ent = table_with_cp
+        sub = ent[[0, 0]]
+        rel = self.ns["spherical_project"](torch.randn(2, 8, dtype=torch.double))
+        hist = torch.randn(2, 8, dtype=torch.double)
+        temp = torch.randn(2, 8, dtype=torch.double)
+        phi = self.ns["spherical_project"](torch.randn(8, 8, dtype=torch.double))
+        psi_a = torch.randn(8, 8, dtype=torch.double)
+        psi_b = 5.0 * psi_a
+        same = ent[[1, 1]]
+        same_modes = torch.zeros(2, dec.num_same_modes, 8, dtype=torch.double)
+        same_modes[0, 0] = ent[1]
+        same_modes[1, 0] = ent[1]
+        same_modes[1, 1] = ent[2]
+        _, lw_a, _ = dec.compose_modes(
+            sub, rel, hist, temporal=temp, same=same, same_modes=same_modes,
+            role_signatures=phi, sub_role_sig=phi[[0, 0]], target_receptivity=psi_a,
+        )
+        _, lw_b, _ = dec.compose_modes(
+            sub, rel, hist, temporal=temp, same=same, same_modes=same_modes,
+            role_signatures=phi, sub_role_sig=phi[[0, 0]], target_receptivity=psi_b,
+        )
+        torch.testing.assert_close(lw_a, lw_b, atol=1e-12, rtol=0)
+        # Dyadic receptivity query differentiates distinct subjects `(0 vs 1)` on the SAME relation!
+        q_rec_diff, _ = dec._inductive_rec_query(
+            ent[[0, 1]], rel[[0, 0]], hist[[0, 0]], temp[[0, 0]],
+            sub_role_sig=phi[[0, 1]], has_rec_space=True,
+        )
+        self.assertFalse(torch.allclose(q_rec_diff[0], q_rec_diff[1]))
+

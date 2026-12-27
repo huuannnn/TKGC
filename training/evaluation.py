@@ -301,6 +301,7 @@ class RankingEvaluator:
         *,
         pair_scores: Optional[torch.Tensor] = None,
         q_to_pair: Optional[torch.Tensor] = None,
+        keep_on_device: bool = False,
     ) -> dict[str, torch.Tensor]:
         ent_targets = target_quads[:, 2]
         rel_targets = target_quads[:, 1]
@@ -328,7 +329,8 @@ class RankingEvaluator:
                 else ent_raw
             )
 
-        ranks = {"ent_raw": ent_raw.detach().cpu(), "ent_filter": ent_flt.detach().cpu()}
+        out_fn = (lambda x: x.detach()) if keep_on_device else (lambda x: x.detach().cpu())
+        ranks = {"ent_raw": out_fn(ent_raw), "ent_filter": out_fn(ent_flt)}
         if rel_score is None:
             return ranks
         rel_raw = compute_raw_ranks(rel_score, rel_targets)
@@ -338,7 +340,7 @@ class RankingEvaluator:
             else rel_raw
         )
 
-        ranks.update(rel_raw=rel_raw.detach().cpu(), rel_filter=rel_flt.detach().cpu())
+        ranks.update(rel_raw=out_fn(rel_raw), rel_filter=out_fn(rel_flt))
         return ranks
 
     def collect_ranks(
@@ -376,6 +378,7 @@ class RankingEvaluator:
                     rel_answers=rel_answers,
                     pair_scores=pair_sc,
                     q_to_pair=q2p,
+                    keep_on_device=True,
                 )
                 if not buffers["ent_raw"] and "rel_raw" in ranks:
                     buffers.update(rel_raw=[], rel_filter=[])
@@ -384,7 +387,7 @@ class RankingEvaluator:
                 for key in buffers:
                     buffers[key].append(ranks[key])
 
-        return {key: torch.cat(values) if values else torch.empty(0) for key, values in buffers.items()}
+        return {key: torch.cat(values).cpu() if values else torch.empty(0) for key, values in buffers.items()}
 
     def summarize_ranks(self, ranks: dict[str, torch.Tensor]) -> dict[str, dict[str, dict[str, float]]]:
         tasks = {"entity": "ent"}
