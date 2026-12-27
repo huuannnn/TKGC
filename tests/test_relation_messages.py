@@ -715,3 +715,44 @@ class EmbeddingTests(unittest.TestCase):
             cos_7 = F.cosine_similarity(cm_out[0, h_idx].unsqueeze(0), ent_s[7].unsqueeze(0)).item()
             self.assertLess(cos_1, 0.999999)
             self.assertAlmostEqual(max(cos_4, cos_7), 1.0, places=12)
+
+    def test_out_of_window_same_activity_and_near_context_triggers(self):
+        comp = self.ns["InductiveRepresentationComposer"](num_rels=4, dim=8, max_history_len=2, num_same_modes=4).double().eval()
+        # Make targets 3 and 4 start with identical embeddings so only in-window triggers differentiate them:
+        raw_e = torch.randn(8, 8, dtype=torch.double)
+        raw_e = torch.cat((raw_e[:4], raw_e[3:4], raw_e[5:]), dim=0)
+        ent = self.ns["spherical_project"](raw_e)
+        rel = self.ns["spherical_project"](torch.randn(4, 8, dtype=torch.double))
+        # In-window: subject 0 interacts with 3 on cross relation 2 `(0, 2, 3)` AND subject 5 uses 3 on query relation 0 `(5, 0, 3)`;
+        # candidate 4 is completely dormant inside the window. Query `(0, 0)` has NO in-window `(0, 0, *)` facts!
+        win_g1 = snapshot([(5, 0, 3)])
+        win_g2 = snapshot([(0, 2, 3)])
+        events = history_ops.collect_window_events([win_g1, win_g2], ent.device)
+        pairs = torch.tensor([[0, 0], [6, 1]], dtype=torch.long)
+        # Out-of-window `same_stream` for query 0: candidates 3 and 4 have identical count=3 and gap=5!
+        same_stream = (
+            torch.tensor([0, 0], dtype=torch.long),
+            torch.tensor([3, 4], dtype=torch.long),
+            torch.tensor([3, 3], dtype=torch.long),
+            torch.tensor([5, 5], dtype=torch.long),
+        )
+        k_markov = ent.new_tensor([[1e-6, 1.0 - 1e-6]]).expand(4, 2)
+        k_flat = ent.new_tensor([[0.5, 0.5]]).expand(4, 2)
+        c_m, act_m = comp._contexts(ent, rel, k_markov, events, pairs, causal_prefix=(same_stream, None, None, None))
+        c_f, act_f = comp._contexts(ent, rel, k_flat, events, pairs, causal_prefix=(same_stream, None, None, None))
+        # 1. `repeat_out_window` query 0 receives strictly non-zero `activity`, whereas `new_tail` query 1 stays exact 0:
+        self.assertGreater(act_m[0].norm().item(), 0.0)
+        torch.testing.assert_close(act_m[1], torch.zeros_like(act_m[1]), atol=0, rtol=0)
+        # 2. Out-of-window priors are not crushed by `K_r(t-K) = 1e-6` (free from `kernel[:, 0]` cliff):
+        self.assertFalse(torch.allclose(c_m["same_modes_log_prior"][0, 0], c_m["same_modes_log_prior"][0, 1]))
+        # 3. Even if no cross/load difference existed, `same_stream` survival is independent of `kernel[:, 0]`:
+        empty_ev = history_ops.collect_window_events([snapshot([(7, 3, 2)]), snapshot([(7, 3, 2)])], ent.device)
+        cm0, act0 = comp._contexts(ent, rel, k_markov, empty_ev, pairs, causal_prefix=(same_stream, None, None, None))
+        cf0, actf0 = comp._contexts(ent, rel, k_flat, empty_ev, pairs, causal_prefix=(same_stream, None, None, None))
+        torch.testing.assert_close(cm0["same_modes"], cf0["same_modes"])
+        torch.testing.assert_close(act0, actf0)
+        # Without in-window triggers, identical embeddings & `(sc_out, sgap_out)` tie exactly; with triggers, symmetry breaks!
+        torch.testing.assert_close(cm0["same_modes_log_prior"][0, 0], cm0["same_modes_log_prior"][0, 1])
+        self.assertNotAlmostEqual(
+            c_m["same_modes_log_prior"][0, 0].item(), c_m["same_modes_log_prior"][0, 1].item(), places=6
+        )
