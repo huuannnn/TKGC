@@ -353,6 +353,7 @@ class EmbeddingTests(unittest.TestCase):
             range_aligned=range_aligned, range_ent_burst=range_ent_burst,
             activity=activity, rel_persist=rel_persist, sr_persist=self.comp.last_sr_persist,
             role_signatures=role_signatures, sub_role_sig=sub_role_sig,
+            target_receptivity=self.comp.last_target_receptivity,
         )[:, 4].mean()
         gradients = torch.autograd.grad(loss, (ent, rel, kernel, *self.comp.parameters(), *decoder.parameters()))
         for grad in gradients:
@@ -534,7 +535,8 @@ class EmbeddingTests(unittest.TestCase):
         self.assertFalse(same[1].any())
         self.assertTrue(same_modes[0].norm() > 0)
         self.assertFalse(same_modes[1].any())
-        modes, log_w, _, q_ind_sig = model.ent_decoder.compose_modes(
+        target_receptivity = decode.call_args.kwargs.get("target_receptivity")
+        modes, log_w, _, q_ind_sig, q_ind_rec = model.ent_decoder.compose_modes(
             subject, relation, history, temporal=temporal, same=same, same_modes=same_modes,
             same_log_priors=same_log_priors, cross=cross,
             cross_modes=cross_modes, cross_log_priors=cross_log_priors,
@@ -544,14 +546,18 @@ class EmbeddingTests(unittest.TestCase):
             range_aligned=range_aligned, range_ent_burst=range_ent_burst,
             activity=activity, rel_persist=rel_persist,
             sr_persist=decode.call_args.kwargs.get("sr_persist"),
-            role_signatures=role_signatures, sub_role_sig=sub_role_sig, return_sig_query=True,
+            role_signatures=role_signatures, sub_role_sig=sub_role_sig,
+            target_receptivity=target_receptivity, return_rec_query=True,
         )
         point_logits = torch.einsum("qhd,vd->qhv", modes, entities) / 8**.5
         n_same_m = model.ent_decoder.num_same_modes
         n_ind_m = modes.size(1) - n_same_m
+        aux_ind_logits = (q_ind_sig @ role_signatures.T) / 8**.5
+        if target_receptivity is not None:
+            aux_ind_logits = aux_ind_logits + (q_ind_rec @ target_receptivity.T) / 8**.5
         sig_pad = torch.cat((
             point_logits.new_zeros(len(subject), n_same_m, len(entities)),
-            ((q_ind_sig @ role_signatures.T) / 8**.5).unsqueeze(1).expand(len(subject), n_ind_m, len(entities)),
+            aux_ind_logits.unsqueeze(1).expand(len(subject), n_ind_m, len(entities)),
         ), dim=1)
         mode_log_probs = F.log_softmax(point_logits + sig_pad, dim=-1)
         reference = torch.logsumexp(mode_log_probs + log_w.unsqueeze(-1), dim=1)[[0, 0, 0, 1]]
