@@ -641,9 +641,9 @@ class CausalStreamIndex:
         win_first_snap: int,
         *,
         max_same_poles: int = 84,
-        max_cross_per_sub: int = 64,
-        hop1_cap: int = 16,
-        hop2_cap: int = 16,
+        max_cross_per_sub: int = 96,
+        hop1_cap: int = 20,
+        hop2_cap: int = 20,
     ):
         """Retrieve strictly causal (`<= max_hist_snap`) out-of-window (`< win_first_snap`) Same & Cross facts,
         2-hop relational paths `(s, r1, z) -> (z, r2, o)`, and cumulative entity-role profiles on `pairs_dev.device`.
@@ -753,6 +753,7 @@ class CausalStreamIndex:
                     tr_s_cand = st_a[loc_u] + off_a
                     val_sb, cnt_sb, last_sb = self._triple_stats_through(tr_s_cand, max_hist_snap)
 
+                    n_nodes_i64 = int(self.num_nodes)
                     if win_first_snap > 0:
                         out_s = val_sb & (last_sb < win_first_snap)
                         cu_all = u_rep[out_s]
@@ -760,17 +761,27 @@ class CausalStreamIndex:
                             ctr_all = tr_s_cand[out_s]
                             cc_all = cnt_sb[out_s]
                             cl_all = last_sb[out_s]
+                            co_raw = self.tr_o[ctr_all]
+                            # Deduplicate up to 2 freshest relations per `(subject, partner)` so chatty CAMEO pairs do not crowd out distinct partners:
+                            _, uo_inv = torch.unique(cu_all * n_nodes_i64 + co_raw, return_inverse=True)
+                            kp_uo = self._top_k_per_group_lex(
+                                uo_inv, int(uo_inv.amax().item()) + 1, cl_all, cc_all, 2
+                            )
+                            cu_d = cu_all[kp_uo]
+                            ctr_d = ctr_all[kp_uo]
+                            cc_d = cc_all[kp_uo]
+                            cl_d = cl_all[kp_uo]
                             kp_c = self._top_k_per_group_lex(
-                                cu_all, len(u_subs), cl_all, cc_all, max_cross_per_sub
+                                cu_d, len(u_subs), cl_d, cc_d, max_cross_per_sub
                             )
                             cross_cpu = (
                                 len(u_subs),
                                 q_sub_inv,
-                                cu_all[kp_c],
-                                self.tr_r[ctr_all[kp_c]],
-                                self.tr_o[ctr_all[kp_c]],
-                                cc_all[kp_c].to(dtype=torch.float32),
-                                (max_hist_snap + 1 - cl_all[kp_c]).clamp_min(1).to(dtype=torch.float32),
+                                cu_d[kp_c],
+                                self.tr_r[ctr_d[kp_c]],
+                                self.tr_o[ctr_d[kp_c]],
+                                cc_d[kp_c].to(dtype=torch.float32),
+                                (max_hist_snap + 1 - cl_d[kp_c]).clamp_min(1).to(dtype=torch.float32),
                             )
 
                     h1_u = u_rep[val_sb]
@@ -778,6 +789,15 @@ class CausalStreamIndex:
                         h1_tr = tr_s_cand[val_sb]
                         h1_c = cnt_sb[val_sb]
                         h1_l = last_sb[val_sb]
+                        h1_z_raw = self.tr_o[h1_tr]
+                        _, uz1_inv = torch.unique(h1_u * n_nodes_i64 + h1_z_raw, return_inverse=True)
+                        kp_uz1 = self._top_k_per_group_lex(
+                            uz1_inv, int(uz1_inv.amax().item()) + 1, h1_l, h1_c, 2
+                        )
+                        h1_u = h1_u[kp_uz1]
+                        h1_tr = h1_tr[kp_uz1]
+                        h1_c = h1_c[kp_uz1]
+                        h1_l = h1_l[kp_uz1]
                         kp_1 = self._top_k_per_group_lex(
                             h1_u, len(u_subs), h1_l, h1_c, hop1_cap
                         )
@@ -797,11 +817,21 @@ class CausalStreamIndex:
                             off_za = torch.arange(len(z_rep)) - (dg_za.cumsum(0) - dg_za)[loc_z]
                             tr_z_cand = st_za[loc_z] + off_za
                             val_zb, cnt_zb, last_zb = self._triple_stats_through(tr_z_cand, max_hist_snap)
-                            h2_z = z_rep[val_zb]
-                            if len(h2_z):
+                            h2_z_all = z_rep[val_zb]
+                            if len(h2_z_all):
+                                z_true_deg = group_counts(h2_z_all, len(u_z))
                                 h2_tr = tr_z_cand[val_zb]
                                 h2_c = cnt_zb[val_zb]
                                 h2_l = last_zb[val_zb]
+                                h2_o_raw = self.tr_o[h2_tr]
+                                _, zo2_inv = torch.unique(h2_z_all * n_nodes_i64 + h2_o_raw, return_inverse=True)
+                                kp_zo2 = self._top_k_per_group_lex(
+                                    zo2_inv, int(zo2_inv.amax().item()) + 1, h2_l, h2_c, 2
+                                )
+                                h2_z = h2_z_all[kp_zo2]
+                                h2_tr = h2_tr[kp_zo2]
+                                h2_c = h2_c[kp_zo2]
+                                h2_l = h2_l[kp_zo2]
                                 kp_2 = self._top_k_per_group_lex(
                                     h2_z, len(u_z), h2_l, h2_c, hop2_cap
                                 )
@@ -818,6 +848,7 @@ class CausalStreamIndex:
                                     self.tr_r[h2_tr[kp_2]],
                                     self.tr_o[h2_tr[kp_2]],
                                     (max_hist_snap + 1 - h2_l[kp_2]).clamp_min(1).to(dtype=torch.float32),
+                                    z_true_deg,
                                 )
 
             # 3) Strictly OUT-OF-WINDOW (`last_sr < win_first_snap`) entity-role memberships across ALL entities:
@@ -914,6 +945,7 @@ def build_in_window_hop2(
             return None
         cand2 = torch.where(in_z)[0]
         h2_z = pos_z[cand2]
+        z_true_deg = group_counts(h2_z, len(u_z))
         kp2 = CausalStreamIndex._top_k_per_group_lex(h2_z, len(u_z), -tr_gap[cand2], tr_cnt[cand2], hop2_cap)
         sel2 = cand2[kp2]
         return (
@@ -929,6 +961,7 @@ def build_in_window_hop2(
             tr_rel[sel2],
             obj_ids[sel2],
             tr_gap[sel2],
+            z_true_deg,
         )
 
 
@@ -998,9 +1031,9 @@ def causal_prefix_context(
     pair_queries: torch.Tensor,
     *,
     max_same_poles: int = 84,
-    max_cross_per_sub: int = 64,
-    hop1_cap: int = 16,
-    hop2_cap: int = 16,
+    max_cross_per_sub: int = 96,
+    hop1_cap: int = 20,
+    hop2_cap: int = 20,
 ):
     """Return strictly causal prefix context for `snapshots` when backed by a `TemporalKnowledgeGraph`, else `None`."""
     if not snapshots:

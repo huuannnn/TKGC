@@ -800,3 +800,28 @@ class EmbeddingTests(unittest.TestCase):
             self.assertAlmostEqual(best_allowed, 1.0, places=12)
             for forbidden in (0, 1, 4):
                 self.assertLess(F.cosine_similarity(p_dir, ent[forbidden].unsqueeze(0)).item(), 0.999999)
+        # 3. Cold subject `(9, 1)` has 0 Same/Cross/2-hop edges, yet receives exact unblurred active range-burst pole `ent[8]` from `(4, 1, 8)`:
+        act_p2 = pm[2].norm(dim=-1) > 1e-6
+        self.assertEqual(int(act_p2.sum().item()), 1)
+        self.assertAlmostEqual(F.cosine_similarity(pm[2, 0].unsqueeze(0), ent[8].unsqueeze(0)).item(), 1.0, places=12)
+
+    def test_step2_partner_dedup_in_causal_stream(self):
+        from datasets import Quadruple, TemporalKnowledgeGraph
+        # Subject 0 interacts with partner 1 across 6 relations at t=0, and with distinct partners {2, 3, 4} at t=0:
+        quads = [Quadruple(0, r_id, 1, 0) for r_id in range(6)] + [
+            Quadruple(0, 0, 2, 0),
+            Quadruple(0, 1, 3, 0),
+            Quadruple(0, 2, 4, 0),
+            Quadruple(5, 0, 6, 1),
+            Quadruple(5, 0, 6, 2),
+        ]
+        tkg = TemporalKnowledgeGraph(quadruples=quads, num_nodes=8, num_rels=6, add_inverse=False)
+        idx = history_ops.CausalStreamIndex(tkg)
+        # With `max_cross_per_sub=5`, without `(u, o)` dedup partner 1's 6 relations would fill all 5 slots!
+        # With max-2 per `(u, o)` dedup, partner 1 uses at most 2 slots and distinct partners {2, 3, 4} are preserved:
+        _, cross_out, _, _ = idx.query_causal_prefix(
+            torch.tensor([[0, 5]], dtype=torch.long), max_hist_snap=1, win_first_snap=1, max_cross_per_sub=5
+        )
+        self.assertIsNotNone(cross_out)
+        co = set(cross_out[4].tolist())
+        self.assertGreaterEqual(len(co), 4)
