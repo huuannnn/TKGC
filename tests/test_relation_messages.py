@@ -349,8 +349,9 @@ class EmbeddingTests(unittest.TestCase):
             same_log_priors=same_log_priors, cross=cross,
             cross_modes=self.comp.last_cross_modes, cross_log_priors=self.comp.last_cross_log_priors,
             peer=peer_aligned, peer_ent=peer_ent_aligned,
+            peer_modes=self.comp.last_peer_modes, peer_log_priors=self.comp.last_peer_log_priors,
             range_aligned=range_aligned, range_ent_burst=range_ent_burst,
-            activity=activity, rel_persist=rel_persist,
+            activity=activity, rel_persist=rel_persist, sr_persist=self.comp.last_sr_persist,
             role_signatures=role_signatures, sub_role_sig=sub_role_sig,
         )[:, 4].mean()
         gradients = torch.autograd.grad(loss, (ent, rel, kernel, *self.comp.parameters(), *decoder.parameters()))
@@ -538,8 +539,11 @@ class EmbeddingTests(unittest.TestCase):
             same_log_priors=same_log_priors, cross=cross,
             cross_modes=cross_modes, cross_log_priors=cross_log_priors,
             peer=peer, peer_ent=peer_ent,
+            peer_modes=decode.call_args.kwargs.get("peer_modes"),
+            peer_log_priors=decode.call_args.kwargs.get("peer_log_priors"),
             range_aligned=range_aligned, range_ent_burst=range_ent_burst,
             activity=activity, rel_persist=rel_persist,
+            sr_persist=decode.call_args.kwargs.get("sr_persist"),
             role_signatures=role_signatures, sub_role_sig=sub_role_sig, return_sig_query=True,
         )
         point_logits = torch.einsum("qhd,vd->qhv", modes, entities) / 8**.5
@@ -760,3 +764,39 @@ class EmbeddingTests(unittest.TestCase):
         self.assertNotAlmostEqual(
             c_m["same_modes_log_prior"][0, 0].item(), c_m["same_modes_log_prior"][0, 1].item(), places=6
         )
+
+    def test_step1_disjoint_peer_poles_role_fit_and_sr_persist_routing(self):
+        comp = self.ns["InductiveRepresentationComposer"](
+            num_rels=4, dim=8, max_history_len=3, num_same_modes=6, num_cross_modes=4, num_peer_modes=4
+        ).double().eval()
+        ent = self.ns["spherical_project"](torch.randn(10, 8, dtype=torch.double))
+        rel = self.ns["spherical_project"](torch.randn(4, 8, dtype=torch.double))
+        # Subject 0 on rel 0 repeats target 1 (`persist_tr > 0`); Subject 3 on rel 0 turns over 4 -> 5 -> 6 (`turn_tr > 0`, same rel 0!)
+        # Also Subject 0 has cross `(0, 2, 4)` -> 4 is in Cross(0, 0); and peer 3 shares `(2, 4)` via `(3, 2, 4)` with targets `{5, 6}` on rel 0,
+        # plus 2-hop `(0, 2, 4) -> (4, 1, 8)` -> `{5, 6, 8}` are strictly disjoint Peer/2-Hop poles!
+        g1 = snapshot([(0, 0, 1), (3, 0, 4), (0, 2, 4), (3, 2, 4)])
+        g2 = snapshot([(0, 0, 1), (3, 0, 5), (4, 1, 8)])
+        g3 = snapshot([(0, 0, 1), (3, 0, 6)])
+        log_k = rel.new_full((4, 3), float(-torch.tensor(3.0, dtype=torch.double).log()))
+        pairs = torch.tensor([[0, 0], [3, 0], [9, 1]], dtype=torch.long)
+        out = comp(ent, rel, log_k, [g1, g2, g3], pairs, relation_delta=torch.zeros_like(rel), return_aligned=True)
+        cm = comp.last_cross_modes
+        pm = comp.last_peer_modes
+        sr_p = comp.last_sr_persist
+        # 1. Pair-specific `sr_persist` differentiates persistent `(0, 0)` from exploratory turnover `(3, 0)` on the SAME relation 0, while cold `(9, 1)` is exact 0:
+        self.assertGreater(sr_p[0].norm().item(), 0.0)
+        self.assertGreater(sr_p[1].norm().item(), 0.0)
+        self.assertFalse(torch.allclose(sr_p[0], sr_p[1]))
+        torch.testing.assert_close(sr_p[2], torch.zeros_like(sr_p[2]), atol=0, rtol=0)
+        # 2. For query `(0, 0)`: Same={1}, Cross={4} (1 active cross pole), Peer/2-hop={5, 6, 8} (strictly disjoint from {1, 4}, exact 0-deg alignment!):
+        act_c0 = cm[0].norm(dim=-1) > 1e-6
+        act_p0 = pm[0].norm(dim=-1) > 1e-6
+        self.assertEqual(int(act_c0.sum().item()), 1)
+        self.assertAlmostEqual(F.cosine_similarity(cm[0, 0].unsqueeze(0), ent[4].unsqueeze(0)).item(), 1.0, places=12)
+        self.assertGreaterEqual(int(act_p0.sum().item()), 2)
+        for m_i in range(int(act_p0.sum().item())):
+            p_dir = pm[0, m_i].unsqueeze(0)
+            best_allowed = max(F.cosine_similarity(p_dir, ent[k].unsqueeze(0)).item() for k in (5, 6, 8))
+            self.assertAlmostEqual(best_allowed, 1.0, places=12)
+            for forbidden in (0, 1, 4):
+                self.assertLess(F.cosine_similarity(p_dir, ent[forbidden].unsqueeze(0)).item(), 0.999999)

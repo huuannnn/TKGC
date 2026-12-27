@@ -641,8 +641,8 @@ class CausalStreamIndex:
         win_first_snap: int,
         *,
         max_same_poles: int = 84,
-        max_cross_per_sub: int = 32,
-        hop1_cap: int = 12,
+        max_cross_per_sub: int = 64,
+        hop1_cap: int = 16,
         hop2_cap: int = 16,
     ):
         """Retrieve strictly causal (`<= max_hist_snap`) out-of-window (`< win_first_snap`) Same & Cross facts,
@@ -998,8 +998,8 @@ def causal_prefix_context(
     pair_queries: torch.Tensor,
     *,
     max_same_poles: int = 84,
-    max_cross_per_sub: int = 32,
-    hop1_cap: int = 12,
+    max_cross_per_sub: int = 64,
+    hop1_cap: int = 16,
     hop2_cap: int = 16,
 ):
     """Return strictly causal prefix context for `snapshots` when backed by a `TemporalKnowledgeGraph`, else `None`."""
