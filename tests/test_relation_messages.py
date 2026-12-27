@@ -832,11 +832,12 @@ class EmbeddingTests(unittest.TestCase):
         co = set(cross_out[4].tolist())
         self.assertGreaterEqual(len(co), 4)
 
-    def test_out_of_window_role_drift_and_clean_family_saturation_gate(self):
+    def test_dormant_only_role_drift_and_subject_invariant_receptivity(self):
         from datasets import Quadruple, TemporalKnowledgeGraph
-        # Entity 6 only acts at t=0 (out of window K=1 at target t=2), while entity 7 is strictly cold:
+        # Entity 6 only acts at t=0 (strictly dormant at t=2 with K=1); Entity 0 acts at BOTH t=0 (rel 1) and t=1 (rel 0, in-window); Entity 7 is cold:
         quads = [
             Quadruple(6, 0, 4, 0),
+            Quadruple(0, 1, 5, 0),
             Quadruple(0, 0, 1, 1),
             Quadruple(0, 0, 2, 2),
         ]
@@ -848,12 +849,20 @@ class EmbeddingTests(unittest.TestCase):
         aux = model.last_auxiliary
         table_with_cp = aux["_qual_ent_state"]
         before = aux["_qual_evolved_ent_state"]
-        # Out-of-window entity 6 receives RATK role drift on S_d without increasing L or K, while cold entity 7 stays untouched!
+        # 1) Strictly dormant entity 6 receives RATK role drift on S_d, cold entity 7 is untouched:
         self.assertFalse(torch.allclose(before[6], table_with_cp[6]))
         torch.testing.assert_close(before[7], table_with_cp[7], atol=0, rtol=0)
         torch.testing.assert_close(table_with_cp.norm(dim=1), before.norm(dim=1))
+        # 2) In-window entity 0 is 100% protected from stale t=0 role-1 drift (`use_causal_prefix=True` vs `False` gives exact same state for entity 0!):
+        ent_no_cp = model.fusion(
+            before, aux["base_rel_state"], aux["relation_delta"], aux["evidence_log_kernel"], [snaps[1]], use_causal_prefix=False
+        )
+        if model.identity_anchor_gate is not None:
+            base_e0 = self.ns["spherical_project"](model.ent_embedding)
+            ent_no_cp = model.identity_anchor_gate(base_e0, ent_no_cp)
+        torch.testing.assert_close(table_with_cp[0], ent_no_cp[0], atol=0, rtol=0)
 
-        # Verify `Same` vs `Inductive` family weight is invariant to `target_receptivity` scaling, and `k=1` saturation collapses to exact `e_max`:
+        # 3) `Same` vs `Inductive` family weight is invariant to `target_receptivity`, and `q_rec` is subject-invariant (zero subject memorization):
         dec = model.ent_decoder
         ent = table_with_cp
         sub = ent[[0, 0]]
@@ -877,10 +886,6 @@ class EmbeddingTests(unittest.TestCase):
             role_signatures=phi, sub_role_sig=phi[[0, 0]], target_receptivity=psi_b,
         )
         torch.testing.assert_close(lw_a, lw_b, atol=1e-12, rtol=0)
-        # Dyadic receptivity query differentiates distinct subjects `(0 vs 1)` on the SAME relation!
-        q_rec_diff, _ = dec._inductive_rec_query(
-            ent[[0, 1]], rel[[0, 0]], hist[[0, 0]], temp[[0, 0]],
-            sub_role_sig=phi[[0, 1]], has_rec_space=True,
-        )
-        self.assertFalse(torch.allclose(q_rec_diff[0], q_rec_diff[1]))
+        q_rec_same_rel, _ = dec._inductive_rec_query(rel[[0, 0]], temp[[0, 0]], has_rec_space=True)
+        torch.testing.assert_close(q_rec_same_rel[0], q_rec_same_rel[1], atol=0, rtol=0)
 

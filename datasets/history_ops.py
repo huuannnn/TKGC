@@ -616,29 +616,15 @@ class CausalStreamIndex:
             self.sr_occ_starts, self.sr_occ_counts, self.sr_first_snap, self.sr_occ_snap, max_hist_snap
         )
         out_sr = val_sr & (last_sr < win_first_snap)
-        act_idx = torch.where(out_sr)[0]
-        if not len(act_idx):
+        if not bool(out_sr.any()):
             return None
         r = self.num_rels
-        n_nodes_i64 = int(self.num_nodes)
-        act_sr_keys = self.u_sr[act_idx]
-        st = self.sr_starts[act_idx]
-        dg = self.sr_deg[act_idx]
-        loc = torch.repeat_interleave(torch.arange(len(act_idx)), dg)
-        tr_cand = st[loc] + (torch.arange(len(loc)) - (dg.cumsum(0) - dg)[loc])
-        val_t, _cnt_t, last_t = self._triple_stats_through(tr_cand, max_hist_snap)
-        valid_loc = loc[val_t]
-        packed = last_t[val_t].to(torch.int64) * n_nodes_i64 + self.tr_o[tr_cand[val_t]]
-        best_pack = torch.zeros(len(act_idx), dtype=torch.int64).scatter_reduce(
-            0, valid_loc, packed, reduce="amax", include_self=False
-        )
-        latest_obj = best_pack % n_nodes_i64
+        act_sr_keys = self.u_sr[out_sr]
         return (
             act_sr_keys // r,
             act_sr_keys % r,
-            cnt_sr[act_idx].to(dtype=torch.float32),
-            (max_hist_snap + 1 - last_sr[act_idx]).clamp_min(1).to(dtype=torch.float32),
-            latest_obj,
+            cnt_sr[out_sr].to(dtype=torch.float32),
+            (max_hist_snap + 1 - last_sr[out_sr]).clamp_min(1).to(dtype=torch.float32),
         )
 
     @staticmethod
