@@ -70,23 +70,23 @@ class EmbeddingTests(unittest.TestCase):
         load = torch.stack((m.slot_lag_emb.weight[1], torch.zeros_like(m.slot_lag_emb.weight[0])))
         ro_persist = torch.stack((-m.drop_lag_emb.weight[0], torch.zeros_like(m.drop_lag_emb.weight[0])))
         x = F.gelu(
-            m.event_object(dst) + m.event_relation(self.rel[0]) + m.event_time(timing)
-            + m.event_traj(traj) + m.event_switch(switch) + m.event_surv(surv)
-            + m.event_load(load) + m.event_ro_persist(ro_persist)
+            m.event_object(dst) + m.event_relation(self.rel[0]) + (timing @ m.event_time)
+            + (traj @ m.event_traj) + (switch @ m.event_switch) + (surv @ m.event_surv)
+            + (load @ m.event_load) + (ro_persist @ m.event_ro_persist)
         )
         pair_vec_0 = m.triple_sub_proj(self.ent[0]) * torch.tanh(m.triple_rel_proj(self.rel[0]))
-        struct_c = (pair_vec_0 * m.triple_obj_proj(dst)).sum(dim=-1, keepdim=True) / (8.0 ** 0.5)
+        struct_c = (pair_vec_0 * (dst @ m.triple_obj_proj)).sum(dim=-1, keepdim=True) / (8.0 ** 0.5)
         amp = torch.sigmoid(
-            m.same_amp_content(x) + m.same_amp_time(timing) + m.same_amp_traj(traj)
-            + m.same_amp_surv(surv) + m.same_amp_switch(switch) + m.same_amp_load(load)
-            + m.same_amp_ro_persist(ro_persist) + struct_c
+            m.same_amp_content(x) + (timing @ m.same_amp_time) + (traj @ m.same_amp_traj)
+            + (surv @ m.same_amp_surv) + (switch @ m.same_amp_switch) + (load @ m.same_amp_load)
+            + (ro_persist @ m.same_amp_ro_persist) + struct_c
         )
         # Isotropic scalar binding preserves 0-degree spherical alignment with each candidate dst!
         self.assertEqual(amp.shape, (2, 1))
         rec_logits = (
-            m.same_content_recency(x) + m.same_recency(timing) + m.same_traj_recency(traj)
-            + m.same_switch_recency(switch) + m.same_surv_recency(surv) + m.same_load_recency(load)
-            + m.same_ro_persist_recency(ro_persist) + struct_c + mass.log()
+            (x @ m.same_content_recency) + (timing @ m.same_recency) + (traj @ m.same_traj_recency)
+            + (switch @ m.same_switch_recency) + (surv @ m.same_surv_recency) + (load @ m.same_load_recency)
+            + (ro_persist @ m.same_ro_persist_recency) + struct_c + mass.log()
         )
         recency = F.softmax(rec_logits, dim=0)
         torch.testing.assert_close(c["same"][0], (dst * amp * recency).sum(0))
@@ -106,25 +106,22 @@ class EmbeddingTests(unittest.TestCase):
         traj = m.slot_lag_emb.weight[1] + m.onset_lag_emb.weight[1] - m.drop_lag_emb.weight[0]
         x = F.gelu(
             m.event_object(self.ent[4]) + m.event_relation(self.rel[2])
-            + m.event_time(t_lag) + m.event_traj(traj)
+            + (t_lag @ m.event_time) + (traj @ m.event_traj)
         )
         msg = m.relation_message(m.relation_sender(self.rel[2])
                                  * m.relation_receiver(self.rel[0]).sigmoid())
         torch.testing.assert_close(c["cross"][0], msg * x)
         gate_cross = torch.sigmoid(m.content(x) + m.same_time(t_lag))
-        align_msg = torch.tanh(m.cross_align_msg(m.cross_align_sender(self.rel[2])
-                                                 * m.cross_align_receiver(self.rel[0]).sigmoid()))
+        align_msg = torch.tanh((m.cross_align_sender(self.rel[2])
+                                * m.cross_align_receiver(self.rel[0]).sigmoid()) @ m.cross_align_msg)
         torch.testing.assert_close(c["cross_aligned"][0], align_msg * (self.ent[4] * gate_cross))
-        pair_vec_1 = m.triple_sub_proj(self.ent[1]) * torch.tanh(m.triple_rel_proj(self.rel[0]))
-        # Wait: in `past`, (0, 2, 4) had subject 0, relation 2, object 4; in `now`, (1, 0, 3) had subject 1, relation 0, object 3!
-        # `self.pairs[1]` is `[0, 2]`, so `c["same"][1]` is for subject 0, relation 2, object 4!
         pair_vec_02 = m.triple_sub_proj(self.ent[0]) * torch.tanh(m.triple_rel_proj(self.rel[2]))
-        struct_024 = ((pair_vec_02 * m.triple_obj_proj(self.ent[4])).sum() / (8.0 ** 0.5)).unsqueeze(0)
-        amp = torch.sigmoid(m.same_amp_content(x) + m.same_amp_time(t_lag) + m.same_amp_traj(traj) + struct_024)
+        struct_024 = ((pair_vec_02 * (self.ent[4] @ m.triple_obj_proj)).sum() / (8.0 ** 0.5)).unsqueeze(0)
+        amp_logit = m.same_amp_content(x) + (t_lag @ m.same_amp_time) + (traj @ m.same_amp_traj) + struct_024
+        amp = torch.sigmoid(amp_logit)
         # Competitive group softmax equals 1.0 on a unique historical target in (0, 2)!
         torch.testing.assert_close(c["same"][1], self.ent[4] * amp)
-        # With a single historical target in (0, 2), exact unblurred pole 0 captures 0-degree isotropic ent[4] * (0.5 + 0.5 * amp) and excess poles h >= 1 are exactly zero!
-        torch.testing.assert_close(c["same_modes"][1, 0], self.ent[4] * (0.5 + 0.5 * amp))
+        torch.testing.assert_close(c["same_modes"][1, 0], self.ent[4] * F.softplus(amp_logit))
         torch.testing.assert_close(
             c["same_modes"][1, 1:], torch.zeros_like(c["same_modes"][1, 1:]), atol=0, rtol=0
         )
@@ -155,26 +152,26 @@ class EmbeddingTests(unittest.TestCase):
     def test_zero_temporal_projection_recovers_original_same(self):
         m = self.comp
         with torch.no_grad():
-            m.event_time.weight.zero_()
-            m.event_traj.weight.zero_()
-            m.event_switch.weight.zero_()
-            m.event_surv.weight.zero_()
-            m.event_load.weight.zero_()
-            m.event_ro_persist.weight.zero_()
-            m.same_content_recency.weight.zero_()
-            m.same_recency.weight.zero_()
-            m.same_traj_recency.weight.zero_()
-            m.same_switch_recency.weight.zero_()
-            m.same_surv_recency.weight.zero_()
-            m.same_load_recency.weight.zero_()
-            m.same_ro_persist_recency.weight.zero_()
-            m.same_amp_time.weight.zero_()
-            m.same_amp_traj.weight.zero_()
-            m.same_amp_surv.weight.zero_()
-            m.same_amp_switch.weight.zero_()
-            m.same_amp_load.weight.zero_()
-            m.same_amp_ro_persist.weight.zero_()
-            m.triple_obj_proj.weight.zero_()
+            m.event_time.zero_()
+            m.event_traj.zero_()
+            m.event_switch.zero_()
+            m.event_surv.zero_()
+            m.event_load.zero_()
+            m.event_ro_persist.zero_()
+            m.same_content_recency.zero_()
+            m.same_recency.zero_()
+            m.same_traj_recency.zero_()
+            m.same_switch_recency.zero_()
+            m.same_surv_recency.zero_()
+            m.same_load_recency.zero_()
+            m.same_ro_persist_recency.zero_()
+            m.same_amp_time.zero_()
+            m.same_amp_traj.zero_()
+            m.same_amp_surv.zero_()
+            m.same_amp_switch.zero_()
+            m.same_amp_load.zero_()
+            m.same_amp_ro_persist.zero_()
+            m.triple_obj_proj.zero_()
         graphs = [self.snap, snapshot([(0, 0, 1), (0, 0, 4)])]
         dst = self.ent[[1, 4]]
         content = F.gelu(m.event_object(dst) + m.event_relation(self.rel[0]))
@@ -199,12 +196,12 @@ class EmbeddingTests(unittest.TestCase):
             self.assertFalse(torch.allclose(c[name], swapped[name]))
         params = (
             k, m.lag_emb.weight, m.slot_lag_emb.weight, m.onset_lag_emb.weight, m.drop_lag_emb.weight,
-            m.surv_lag_emb.weight, m.event_time.weight, m.event_traj.weight, m.event_switch.weight,
-            m.event_surv.weight, m.event_load.weight,
-            m.same_recency.weight, m.same_traj_recency.weight, m.same_switch_recency.weight,
-            m.same_surv_recency.weight, m.same_load_recency.weight,
-            m.same_amp_content.weight, m.same_amp_content.bias, m.same_amp_time.weight,
-            m.same_amp_traj.weight, m.same_amp_surv.weight,
+            m.surv_lag_emb.weight, m.event_time, m.event_traj, m.event_switch,
+            m.event_surv, m.event_load,
+            m.same_recency, m.same_traj_recency, m.same_switch_recency,
+            m.same_surv_recency, m.same_load_recency,
+            m.same_amp_content.weight, m.same_amp_content.bias, m.same_amp_time,
+            m.same_amp_traj, m.same_amp_surv,
         )
         for grad in torch.autograd.grad(c["same"][0].square().sum(), params):
             self.assertTrue(grad.isfinite().all() and grad.norm() > 0)
@@ -222,7 +219,7 @@ class EmbeddingTests(unittest.TestCase):
         delta.requires_grad_()
         args = self.ent, self.rel, kernel.log(), graphs, pairs
         _, _, hist, time = m(*args, relation_delta=delta)
-        pair = m.query_subject(self.ent[pairs[:,0]]) * m.query_relation(self.rel[pairs[:,1]]).tanh()
+        pair = (self.ent[pairs[:,0]] @ m.query_subject) * (self.rel[pairs[:,1]] @ m.query_relation).tanh()
         local = torch.zeros_like(time)
         local[0] = .3 * m.lag_emb.weight[1]
         local[1] = .7 * m.lag_emb.weight[0]
@@ -264,8 +261,8 @@ class EmbeddingTests(unittest.TestCase):
                         continue
                     target_mass = sum(mass[l] for l in target_indices)
                     mean_targets = sum((mass[l] * x[l] for l in target_indices), torch.zeros_like(x[0])) / target_mass
-                    anchor_acc = anchor_acc + (mass[k] * self.comp.peer_sender(x[k]).sigmoid()) * mean_targets
-                total = total + (mass[i] * self.comp.peer_receiver(x[i]).sigmoid()) * (anchor_acc / anchor_mass)
+                    anchor_acc = anchor_acc + (mass[k] * (x[k] @ self.comp.peer_sender).sigmoid()) * mean_targets
+                total = total + (mass[i] * (x[i] @ self.comp.peer_receiver).sigmoid()) * (anchor_acc / anchor_mass)
             ref.append(total)
         expected = torch.stack(ref)
         torch.testing.assert_close(result, expected)
@@ -298,7 +295,7 @@ class EmbeddingTests(unittest.TestCase):
         for i, j, t in [(0, 0, 0), (1, 2, 0), (0, 1, 0), (2, 3, 0), (0, 0, 1), (3, 2, 1)]:
             x, pole, v = self.ent[i], self.rel[j], delta[j]
             moved = v - (v @ x) * (pole + x) / (8 + pole @ x)
-            gate = (fusion.entity_gate(x) * fusion.motion_gate(moved)).sigmoid()
+            gate = ((x @ fusion.entity_gate) * (moved @ fusion.motion_gate)).sigmoid()
             step[i] += kernel[j, t].exp() * gate * moved
         torch.testing.assert_close(actual, self.ns["spherical_retract"](self.ent, step))
         torch.testing.assert_close(actual.norm(dim=1), self.ent.norm(dim=1))
@@ -323,7 +320,7 @@ class EmbeddingTests(unittest.TestCase):
         torch.testing.assert_close(before[7], table[7], atol=0, rtol=0)
         # Isolate the candidate path from the query's dynamic relation and history.
         grads = torch.autograd.grad(table[6].sum(), (aux["relation_delta"], aux["evidence_log_kernel"],
-                                                     model.ratk.temporal_proj[0].weight))
+                                                     model.ratk.temporal_proj[0]))
         for grad in grads:
             self.assertTrue(torch.isfinite(grad).all() and grad.norm() > 0)
 
@@ -389,10 +386,8 @@ class EmbeddingTests(unittest.TestCase):
         ev_multi = history_ops.collect_window_events([snap_multi], self.ent.device)
         cm, _ = m._contexts(self.ent, self.rel, k, ev_multi, torch.tensor([[0, 0]]))
         phi_m = cm["role_signatures"]
-        psi_raw = F.elu(m.peer_kernel_sig(phi_m) + m.peer_kernel_ent(self.ent)) + 1.0
-        psi_sharp = psi_raw.square()
-        psi = psi_sharp / psi_sharp.norm(dim=-1, keepdim=True)
-        # Explicit kernel weights between query subject 0 and peers p in {2, 3} on shared anchor (1, 5) with degree 3 -> idf = 1/sqrt(3):
+        psi = F.softmax(m.peer_kernel_sig(phi_m) + (self.ent @ m.peer_kernel_ent), dim=-1)
+        # Explicit kernel weights between query subject 0 and peers p in {2, 3} on shared anchor (1, 5) with degree 3:
         lags = m.lag_emb.weight[:1]
         slot_l = m.slot_lag_emb.weight[:1]
         on_l = m.onset_lag_emb.weight[:1]
@@ -402,28 +397,27 @@ class EmbeddingTests(unittest.TestCase):
             sw = on_l[0] if shared_partners else torch.zeros_like(on_l[0])
             ld = slot_l[0] if shared_partners else torch.zeros_like(slot_l[0])
             return F.gelu(
-                m.event_object(self.ent[o_id]) + m.event_relation(self.rel[j_id]) + m.event_time(lags[0])
-                + m.event_traj(traj_1) + m.event_switch(sw) + m.event_surv(sv_l[0]) + m.event_load(ld)
+                m.event_object(self.ent[o_id]) + m.event_relation(self.rel[j_id]) + (lags[0] @ m.event_time)
+                + (traj_1 @ m.event_traj) + (sw @ m.event_switch)
+                + (sv_l[0] @ m.event_surv) + (ld @ m.event_load)
             )
         c_015 = triple_c(0, 1, 5, True)
         c_215 = triple_c(2, 1, 5, True)
         c_315 = triple_c(3, 1, 5, True)
-        w_015 = (0.5 + torch.sigmoid(m.peer_align_anchor(c_015))) / 3.0
-        w_215 = (0.5 + torch.sigmoid(m.peer_align_anchor(c_215))) / 3.0
-        w_315 = (0.5 + torch.sigmoid(m.peer_align_anchor(c_315))) / 3.0
+        w_015 = torch.sigmoid(m.peer_align_anchor(c_015)) / 3.0
+        w_215 = torch.sigmoid(m.peer_align_anchor(c_215)) / 3.0
+        w_315 = torch.sigmoid(m.peer_align_anchor(c_315)) / 3.0
         k_02 = (psi[0] * psi[2]).sum()
         k_03 = (psi[0] * psi[3]).sum()
-        compat_01 = torch.sigmoid(m.peer_align_msg(m.peer_align_receiver(self.rel[0]).sigmoid() * m.peer_align_sender(self.rel[1])))
+        compat_01 = torch.sigmoid((m.peer_align_receiver(self.rel[0]).sigmoid() * m.peer_align_sender(self.rel[1])) @ m.peer_align_msg)
         # Notice `compat_01 * w_015` cancels out cleanly between numerator and denominator of `_peer_aligned_targets`!
         read_expected_sig = (w_215 * k_02 * phi_m[7] + w_315 * k_03 * phi_m[8]) / (w_215 * k_02 + w_315 * k_03)
         expected_peer_sig = m._radial_squash(read_expected_sig.unsqueeze(0)).squeeze(0)
         torch.testing.assert_close(cm["peer_aligned"][0], expected_peer_sig)
 
-        p_probes = F.normalize(m.peer_sector_probe, dim=-1)
-        p_sharp = 5.5 + F.softplus(m.peer_sector_sharpness)
         inv_sd = 8.0 ** -0.5
-        g_7 = F.softmax(p_sharp * ((self.ent[7:8] * inv_sd) @ p_probes.T), dim=-1).squeeze(0)
-        g_8 = F.softmax(p_sharp * ((self.ent[8:9] * inv_sd) @ p_probes.T), dim=-1).squeeze(0)
+        g_7 = F.softmax((self.ent[7:8] * inv_sd) @ m.peer_sector_probe.T, dim=-1).squeeze(0)
+        g_8 = F.softmax((self.ent[8:9] * inv_sd) @ m.peer_sector_probe.T, dim=-1).squeeze(0)
         sec_num = compat_01 * w_015 * (
             w_215 * k_02 * g_7.unsqueeze(-1) * self.ent[7].unsqueeze(0)
             + w_315 * k_03 * g_8.unsqueeze(-1) * self.ent[8].unsqueeze(0)
@@ -590,8 +584,8 @@ class EmbeddingTests(unittest.TestCase):
         unfiltered, _ = PredictionNLL({"mask_true_answers": False})(None, None, q, aux)
         torch.testing.assert_close(unfiltered, F.nll_loss(full, q[:, 2]))
         weights = (model.ent_decoder.bilinear_out.weight, model.ent_decoder.same_query_scale.weight,
-                   model.inductive_composer.same.value.weight,
-                   model.fusion.motion_gate.weight, model.ratk.temporal_proj[0].weight)
+                   model.inductive_composer.same.value,
+                   model.fusion.motion_gate, model.ratk.temporal_proj[0])
         torch.testing.assert_close(torch.autograd.grad(loss, weights), torch.autograd.grad(expected, weights))
 
     def test_spherical_query_decoder_preserves_batch_independence_and_coordinate_alignment(self):

@@ -23,11 +23,11 @@ class HarmonicModulationTests(unittest.TestCase):
             angles = 2 * math.pi * k * lags / 8
             c = sum(x * a.cos() for x, a in zip(self.u.unbind(1), angles))
             s = sum(x * a.sin() for x, a in zip(self.u.unbind(1), angles))
-            gate = torch.sigmoid(m.phase_cos(c) + m.phase_sin(s) + m.phase_relation(self.r))
+            gate = torch.sigmoid((c @ m.phase_cos) + (s @ m.phase_sin) + m.phase_relation(self.r))
             expected = expected + gate * (m.cos_filter[k-1] * c + m.sin_filter[k-1] * s)
         torch.testing.assert_close(actual, expected)
-        weights = (self.u, m.cos_filter, m.sin_filter, m.phase_cos.weight,
-                   m.phase_sin.weight, m.phase_relation.weight)
+        weights = (self.u, m.cos_filter, m.sin_filter, m.phase_cos,
+                   m.phase_sin, m.phase_relation.weight)
         for grad in torch.autograd.grad(actual.sum(), weights):
             self.assertTrue(grad.isfinite().all() and grad.norm() > 0)
 

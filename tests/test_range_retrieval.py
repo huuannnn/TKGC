@@ -307,41 +307,8 @@ class SnapshotReuseTests(unittest.TestCase):
         with torch.random.fork_rng():
             model = ns['Model'].from_config(ns['model_config'], self.cfg, ds.num_nodes, ds.num_rels)
         roles = model.evolution.roles
-        c = model.inductive_composer
-        dec = model.ent_decoder
-        bias_free = {c.query_subject, c.query_relation, c.same.value, c.same.gate,
-                     c.event_time, c.event_traj, c.event_switch, c.event_surv, c.event_load,
-                     c.event_ro_persist,
-                     c.triple_obj_proj,
-                     c.same_amp_time, c.same_amp_traj, c.same_amp_surv, c.same_amp_switch,
-                     c.same_amp_load, c.same_amp_ro_persist,
-                     c.same_content_recency, c.same_recency, c.same_traj_recency,
-                     c.same_switch_recency, c.same_surv_recency, c.same_load_recency,
-                     c.same_ro_persist_recency,
-                     c.cross_align_msg, c.sig_time_proj, c.sig_surv_proj,
-                     c.sig_role_act_surv, c.sig_role_act_part,
-                     c.peer_sender, c.peer_receiver, c.peer_align_msg, c.peer_kernel_ent,
-                     c.peer_target_onset, c.peer_target_time, c.hop2_compat,
-                     c.range_onset_proj, c.range_time_proj,
-                     model.fusion.entity_gate, model.fusion.motion_gate,
-                     c.cross.value, c.cross.gate, c.peer.value, c.peer.gate, roles.sender_role, roles.receiver_role, roles.receiver_inverse,
-                     roles.motion, roles.signal, roles.output, *model.ratk.temporal_proj,
-                     model.ratk.phase_cos, model.ratk.phase_sin, model.ratk.content_gate,
-                     model.ratk.base_lag, model.ratk.dynamic_lag,
-                     dec.u_hist, dec.v_temp, dec.diag_ctx, dec.hist_res, dec.temp_res,
-                     dec.ind_u_sig, dec.ind_u_hist, dec.ind_v_temp, dec.ind_diag,
-                     dec.sig_u_sig, dec.sig_u_hist, dec.sig_v_temp,
-                     dec.ctx_rel, dec.ctx_temp, dec.ctx_persist, dec.same_value_scale, dec.same_head_val,
-                     dec.anti_repeat_persist, dec.ind_peer_persist,
-                     dec.range_ent_value_scale, dec.peer_ent_value_scale, dec.peer_value_scale, dec.range_value_scale,
-                     dec.mode_act_weight, dec.mode_persist_weight, dec.mode_val_weight, dec.mode_norm_weight,
-                     dec.ind_val_weight, dec.ind_ent_val_weight,
-                     dec.cross_gate_act, dec.cross_gate_val,
-                     dec.cross_head_val, dec.ind_cross_persist}
+        mod_param_ids = set()
         for name, layer in model.named_modules():
-            if layer in bias_free:
-                self.assertIsNone(layer.bias, name)
-                continue
             if isinstance(layer, ns['RGCNConv']):
                 self.assertIsInstance(layer.message_value, torch.nn.Linear)
                 self.assertEqual(layer.message_value.in_features, layer.in_channels)
@@ -349,6 +316,14 @@ class SnapshotReuseTests(unittest.TestCase):
             if isinstance(layer, (torch.nn.Linear, torch.nn.Conv1d)):
                 self.assertIsNotNone(layer.bias, name)
                 self.assertTrue(layer.bias.requires_grad, name)
+                if isinstance(layer, torch.nn.Linear):
+                    self.assertGreaterEqual(layer.in_features, model.embedding_dim, name)
+            if isinstance(layer, (torch.nn.Linear, torch.nn.Conv1d, torch.nn.LayerNorm, torch.nn.Embedding, torch.nn.BatchNorm1d)):
+                for p in layer.parameters(recurse=False):
+                    mod_param_ids.add(id(p))
+        for pname, p in model.named_parameters():
+            if id(p) not in mod_param_ids:
+                self.assertNotIn(tuple(p.shape), ((1,), (1, 1)), pname)
 
     def test_entity_dropout_once_before_evolution_and_identity_in_eval(self):
         ns = notebook_model()
@@ -512,7 +487,7 @@ class SnapshotReuseTests(unittest.TestCase):
             torch.manual_seed(37)
             roles = ns['RolePropagation'](8, spherical=False, transport=False, euclidean_l2=False).double()
             self.assertIsNot(roles.sender_entity.weight, roles.receiver_entity.weight)
-            self.assertIsNot(roles.sender_role.weight, roles.receiver_role.weight)
+            self.assertIsNot(roles.sender_role, roles.receiver_role)
             previous = torch.randn(5, 8, dtype=torch.double)
             local = torch.randn_like(previous)
             poles = torch.randn(4, 8, dtype=torch.double)
@@ -521,14 +496,13 @@ class SnapshotReuseTests(unittest.TestCase):
             history = torch.cat((current, torch.tensor([16, 17])))
             actual = roles(previous, local, poles, current, history)
             gelu = torch.nn.functional.gelu
-
             def send(j, r):
-                context = gelu(roles.sender_entity(previous[j]) + roles.sender_role(poles[r]))
-                return roles.motion(local[j] - previous[j]) * context
+                context = gelu(roles.sender_entity(previous[j]) + (poles[r] @ roles.sender_role))
+                return ((local[j] - previous[j]) @ roles.motion) * context
 
             context = roles.receiver_entity(local[4])
             def receive(r, message, projection):
-                return roles.output(roles.signal(message) * gelu(context + projection(poles[r])))
+                return ((message @ roles.signal) * gelu(context + (poles[r] @ projection))) @ roles.output
 
             expected = (local[4]
                         + 0.5 * (receive(0, 0.5 * (send(0, 0) + send(1, 0)), roles.receiver_role)
@@ -805,16 +779,15 @@ class ModelContractTests(unittest.TestCase):
             old, new = build(), build()
             old_head = old.model.inductive_composer.cross.gate
             new_head = new.model.inductive_composer.cross.gate
-            self.assertEqual(old_head.out_features, 8)
-            old_head(torch.randn(2, 8)).square().sum().backward()
+            self.assertEqual(tuple(old_head.shape), (8, 8))
+            (torch.randn(2, 8) @ old_head).square().sum().backward()
             old.optimizer.step()
             old.save_checkpoint('pure_neural.pt')
             new.load_checkpoint(str(Path(folder) / 'chkpt' / 'pure_neural.pt'))
-            for src, dst in zip(old_head.parameters(), new_head.parameters()):
-                torch.testing.assert_close(dst, src)
-                for key in ('exp_avg', 'exp_avg_sq'):
-                    torch.testing.assert_close(new.optimizer.state[dst][key], old.optimizer.state[src][key])
-            new_head(torch.randn(2, 8)).square().sum().backward()
+            torch.testing.assert_close(new_head, old_head)
+            for key in ('exp_avg', 'exp_avg_sq'):
+                torch.testing.assert_close(new.optimizer.state[new_head][key], old.optimizer.state[old_head][key])
+            (torch.randn(2, 8) @ new_head).square().sum().backward()
             new.optimizer.step()
 
     def test_model_rejects_misaligned_or_noncausal_persistence_history(self):

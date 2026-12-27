@@ -618,6 +618,22 @@ class CausalStreamIndex:
         local_rk = torch.arange(len(g_sorted), device=g_sorted.device) - (g_cnts.cumsum(0) - g_cnts)[g_sorted]
         return perm[local_rk < k]
 
+    @staticmethod
+    def _top_k_per_group_lex(
+        group_ids: torch.Tensor,
+        num_groups: int,
+        primary_desc: torch.Tensor,
+        secondary_desc: torch.Tensor,
+        k: int,
+    ) -> torch.Tensor:
+        o2 = torch.argsort(secondary_desc, descending=True)
+        o1 = o2[torch.argsort(primary_desc[o2], descending=True, stable=True)]
+        perm = o1[torch.argsort(group_ids[o1], stable=True)]
+        g_sorted = group_ids[perm]
+        g_cnts = group_counts(g_sorted, num_groups)
+        local_rk = torch.arange(len(g_sorted), device=g_sorted.device) - (g_cnts.cumsum(0) - g_cnts)[g_sorted]
+        return perm[local_rk < k]
+
     def query_causal_prefix(
         self,
         pairs_dev: torch.Tensor,
@@ -708,8 +724,8 @@ class CausalStreamIndex:
                 sc_all = cnt_b[out_win]
                 sl_all = last_b[out_win]
                 if len(sq_all):
-                    kp_s = self._top_k_per_group(
-                        sq_all, q_len, sl_all.to(torch.int64) * 100000 + sc_all.to(torch.int64), max_same_poles
+                    kp_s = self._top_k_per_group_lex(
+                        sq_all, q_len, sl_all, sc_all, max_same_poles
                     )
                     same_cpu = (
                         sq_all[kp_s],
@@ -744,8 +760,8 @@ class CausalStreamIndex:
                             ctr_all = tr_s_cand[out_s]
                             cc_all = cnt_sb[out_s]
                             cl_all = last_sb[out_s]
-                            kp_c = self._top_k_per_group(
-                                cu_all, len(u_subs), cl_all.to(torch.int64) * 100000 + cc_all.to(torch.int64), max_cross_per_sub
+                            kp_c = self._top_k_per_group_lex(
+                                cu_all, len(u_subs), cl_all, cc_all, max_cross_per_sub
                             )
                             cross_cpu = (
                                 len(u_subs),
@@ -762,8 +778,8 @@ class CausalStreamIndex:
                         h1_tr = tr_s_cand[val_sb]
                         h1_c = cnt_sb[val_sb]
                         h1_l = last_sb[val_sb]
-                        kp_1 = self._top_k_per_group(
-                            h1_u, len(u_subs), h1_l.to(torch.int64) * 100000 + h1_c.to(torch.int64), hop1_cap
+                        kp_1 = self._top_k_per_group_lex(
+                            h1_u, len(u_subs), h1_l, h1_c, hop1_cap
                         )
                         e1_u = h1_u[kp_1]
                         e1_r = self.tr_r[h1_tr[kp_1]]
@@ -786,8 +802,8 @@ class CausalStreamIndex:
                                 h2_tr = tr_z_cand[val_zb]
                                 h2_c = cnt_zb[val_zb]
                                 h2_l = last_zb[val_zb]
-                                kp_2 = self._top_k_per_group(
-                                    h2_z, len(u_z), h2_l.to(torch.int64) * 100000 + h2_c.to(torch.int64), hop2_cap
+                                kp_2 = self._top_k_per_group_lex(
+                                    h2_z, len(u_z), h2_l, h2_c, hop2_cap
                                 )
                                 hop2_cpu = (
                                     len(u_subs),
@@ -883,8 +899,7 @@ def build_in_window_hop2(
             return None
         cand1 = torch.where(in_u)[0]
         h1_u = pos_u[cand1]
-        h1_score = -tr_gap[cand1] * 1000.0 + tr_cnt[cand1]
-        kp1 = CausalStreamIndex._top_k_per_group(h1_u, len(u_subs), h1_score, hop1_cap)
+        kp1 = CausalStreamIndex._top_k_per_group_lex(h1_u, len(u_subs), -tr_gap[cand1], tr_cnt[cand1], hop1_cap)
         sel1 = cand1[kp1]
         e1_u = h1_u[kp1]
         e1_r = tr_rel[sel1]
@@ -899,8 +914,7 @@ def build_in_window_hop2(
             return None
         cand2 = torch.where(in_z)[0]
         h2_z = pos_z[cand2]
-        h2_score = -tr_gap[cand2] * 1000.0 + tr_cnt[cand2]
-        kp2 = CausalStreamIndex._top_k_per_group(h2_z, len(u_z), h2_score, hop2_cap)
+        kp2 = CausalStreamIndex._top_k_per_group_lex(h2_z, len(u_z), -tr_gap[cand2], tr_cnt[cand2], hop2_cap)
         sel2 = cand2[kp2]
         return (
             len(u_subs),

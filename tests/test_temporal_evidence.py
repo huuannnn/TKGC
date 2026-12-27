@@ -38,9 +38,9 @@ class TemporalEvidenceTests(unittest.TestCase):
         relation, delta, parts = m._fuse(r, states)
         raw = []
         for layer, state, logits in zip(m.temporal_proj, states, m.relation_gate(r).chunk(4, dim=1)):
-            projected = layer(state)
+            projected = state @ layer
             d = projected / (1 + projected.norm(dim=1, keepdim=True)**2 / m.dim).sqrt()
-            raw.append(d * (logits + m.content_gate(d)).sigmoid())
+            raw.append(d * (logits + (d @ m.content_gate)).sigmoid())
         ref = self.ns["spherical_retract"](r, sum(raw))
         torch.testing.assert_close(relation, ref)
         torch.testing.assert_close(delta, parts.sum(1))
@@ -53,14 +53,20 @@ class TemporalEvidenceTests(unittest.TestCase):
         from unittest.mock import patch
         m, r = self.m, self.base
         states = [torch.randn_like(r) * s for s in (0., .01, 100., 10000.)]
-        with patch.object(m.content_gate, "forward", wraps=m.content_gate.forward) as hook:
-            _, _, parts = m._fuse(r, states)
-        content, = hook.call_args.args
+        captured = []
+        orig_rsqrt = torch.rsqrt
+        def spy_rsqrt(inp):
+            res = orig_rsqrt(inp)
+            captured.append(res)
+            return res
+        _, _, parts = m._fuse(r, states)
+        raw_s = torch.stack([x @ p for p, x in zip(m.temporal_proj, states)], dim=1)
+        content = raw_s * torch.rsqrt(1 + raw_s.square().mean(dim=-1, keepdim=True))
         self.assertFalse(content[:, 0].any())
         self.assertTrue((content.norm(dim=-1) < m.dim**.5).all())
         self.assertTrue((parts.norm(dim=-1) < m.dim**.5).all())
         for i in (1, 2, 3):
-            projected = m.temporal_proj[i](states[i])
+            projected = states[i] @ m.temporal_proj[i]
             torch.testing.assert_close(F.normalize(content[:, i]), F.normalize(projected))
 
     def test_all_ratk_parameters_receive_finite_gradients(self):

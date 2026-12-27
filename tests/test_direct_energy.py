@@ -22,13 +22,13 @@ class DirectEnergyTests(unittest.TestCase):
         result, aux = r(self.base, [self.event, self.empty, self.event], [2, 5, 7], 8, self.entity)
         k = aux["evidence_log_kernel"]
         delta = aux["relation_delta"]
-        logits = self.base @ r.base_lag.weight.T + delta @ r.dynamic_lag.weight.T
+        logits = self.base @ r.base_lag + delta @ r.dynamic_lag
         expected = logits[:, [2, 1, 0]]
         expected[[0, 2], 1] = -torch.inf
         torch.testing.assert_close(k, expected.log_softmax(1))
         torch.testing.assert_close(aux["kernel_delta"], k.new_tensor([6, 3, 1]))
         torch.testing.assert_close(result[[1, 3]], self.base[[1, 3]], atol=0, rtol=0)
-        grads = torch.autograd.grad(k[:, 0].sum(), (r.base_lag.weight, r.dynamic_lag.weight, delta))
+        grads = torch.autograd.grad(k[:, 0].sum(), (r.base_lag, r.dynamic_lag, delta))
         for g in grads:
             self.assertTrue(g.isfinite().all() and g.norm() > 0)
 
