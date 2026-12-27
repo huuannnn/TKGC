@@ -28,6 +28,57 @@ class TrueAnswerMasker:
         return cls.grouped_true_mask_indices(quads, query_columns=(0, 2, 3), answer_column=1)
 
     @classmethod
+    def cached_pair_multi_masks(
+        cls, quads: torch.Tensor, q_to_pair: torch.Tensor, num_pairs: int, *, include_relations: bool = True
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        batch_size = quads.size(0)
+        if batch_size == 0:
+            empty = torch.empty(0, device=quads.device, dtype=torch.long)
+            return empty, empty, empty, empty, empty, empty, empty
+
+        cacheable = (
+            not torch.is_inference_mode_enabled()
+            and not torch.is_inference(quads)
+        )
+        key = None
+        if cacheable:
+            key = ("pair_multi", id(quads), quads._version, str(quads.device), batch_size, int(num_pairs), include_relations)
+            hit = cls._MASK_CACHE.get(key)
+            if hit is not None and hit[0]() is quads:
+                cls._MASK_CACHE.move_to_end(key)
+                return hit[1]
+
+        po = torch.unique(torch.stack((q_to_pair, quads[:, 2]), dim=1), dim=0)
+        deg_p = group_counts(po[:, 0], int(num_pairs))
+        multi_pids = torch.where(deg_p > 1)[0]
+        if multi_pids.numel():
+            p_to_mp = torch.full((int(num_pairs),), -1, device=quads.device, dtype=torch.long)
+            p_to_mp = p_to_mp.index_copy(
+                0, multi_pids, torch.arange(multi_pids.numel(), device=quads.device, dtype=torch.long)
+            )
+            po_mp = p_to_mp[po[:, 0]]
+            keep_po = po_mp >= 0
+            m_rel_p = po_mp[keep_po].contiguous()
+            m_o = po[keep_po, 1].contiguous()
+            q_mp = p_to_mp[q_to_pair]
+            mq_idx = torch.where(q_mp >= 0)[0].contiguous()
+            mq_loc = q_mp[mq_idx].contiguous()
+        else:
+            empty = torch.empty(0, device=quads.device, dtype=torch.long)
+            m_rel_p = empty
+            m_o = empty
+            mq_idx = empty
+            mq_loc = empty
+
+        rel_rows, rel_cols = cls.relation_mask(quads, include_relations)
+        res = (multi_pids.contiguous(), m_rel_p, m_o, mq_idx, mq_loc, rel_rows, rel_cols)
+        if cacheable and key is not None:
+            cls._MASK_CACHE[key] = (weakref.ref(quads), res)
+            while len(cls._MASK_CACHE) > cls._MAX_CACHE_SIZE:
+                cls._MASK_CACHE.popitem(last=False)
+        return res
+
+    @classmethod
     def cached_pair_answer_masks(
         cls, quads: torch.Tensor, q_to_pair: torch.Tensor, *, include_relations: bool = True
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -267,16 +318,86 @@ class PredictionNLL(nn.Module):
         )
         return out64.to(pair_scores.dtype)
 
+    @staticmethod
+    def _pair_masked_nll_multi(
+        pair_scores: torch.Tensor,
+        q_to_pair: torch.Tensor,
+        targets: torch.Tensor,
+        multi_pids: torch.Tensor,
+        m_rel_p: torch.Tensor,
+        m_o: torch.Tensor,
+        mq_idx: torch.Tensor,
+        mq_loc: torch.Tensor,
+    ) -> torch.Tensor:
+        """Exact categorical NLL evaluating single-answer pairs in native precision (`0` masking needed)
+        and running FP64 cancellation-safe partitioning strictly on multi-answer pairs (`|A_t(s, r)| >= 2`)."""
+        n_q = targets.size(0)
+        if n_q == 0:
+            return pair_scores.new_empty(0)
+        lse_all = torch.logsumexp(pair_scores, dim=-1)
+        pos_q = pair_scores[q_to_pair, targets]
+        lse_q_base = lse_all[q_to_pair]
+        base_nll = torch.where(
+            torch.isfinite(lse_q_base),
+            lse_q_base - pos_q,
+            pos_q.new_zeros(pos_q.shape),
+        )
+        if multi_pids.numel() == 0 or mq_idx.numel() == 0:
+            return base_nll
+
+        m_scores = pair_scores[multi_pids]
+        n_mp = int(multi_pids.numel())
+        lse_m64 = _ChunkedRowLogSumExp64.apply(m_scores, 512)
+        m_diff64 = m_scores[m_rel_p, m_o].to(torch.float64) - lse_m64[m_rel_p]
+        m_exp64 = m_diff64.exp()
+        sum_mask_ratio64 = m_exp64.new_zeros(n_mp).index_add(0, m_rel_p, m_exp64)
+        rem_ratio64 = 1.0 - sum_mask_ratio64
+        lse_neg64 = lse_m64 + rem_ratio64.clamp_min(1e-30).log()
+
+        with torch.no_grad():
+            tol = 1e-11 if pair_scores.dtype == torch.float64 else 1e-4
+            need_fb = rem_ratio64.detach() <= tol
+        fb_loc = torch.where(need_fb)[0]
+        if fb_loc.numel():
+            m_to_fb = torch.full((n_mp,), -1, device=pair_scores.device, dtype=torch.long)
+            m_to_fb = m_to_fb.index_copy(
+                0, fb_loc, torch.arange(fb_loc.numel(), device=pair_scores.device, dtype=torch.long)
+            )
+            mp_fb = m_to_fb[m_rel_p]
+            keep_m = mp_fb >= 0
+            fb_rows_all = mp_fb[keep_m]
+            fb_cols_all = m_o[keep_m]
+            fb_chunks = []
+            for st in range(0, fb_loc.numel(), 256):
+                ed = min(st + 256, fb_loc.numel())
+                sub_ps64 = m_scores[fb_loc[st:ed]].to(torch.float64)
+                in_c = (fb_rows_all >= st) & (fb_rows_all < ed)
+                sub_ps64 = TrueAnswerMasker.exclude(sub_ps64, fb_rows_all[in_c] - st, fb_cols_all[in_c])
+                fb_chunks.append(torch.logsumexp(sub_ps64, dim=-1))
+            lse_fb64 = torch.cat(fb_chunks, dim=0) if len(fb_chunks) > 1 else fb_chunks[0]
+            lse_neg64 = lse_neg64.index_copy(0, fb_loc, lse_fb64)
+
+        pos_mq64 = pos_q[mq_idx].to(torch.float64)
+        lse_mq64 = lse_neg64[mq_loc]
+        multi_nll = torch.where(
+            torch.isfinite(lse_mq64),
+            torch.logaddexp(pos_mq64, lse_mq64) - pos_mq64,
+            pos_mq64.new_zeros(pos_mq64.shape),
+        ).to(pair_scores.dtype)
+        return base_nll.index_copy(0, mq_idx, multi_nll)
+
     def forward(self, ent_score, rel_score, target_quads, auxiliary=None):
         aux = auxiliary if auxiliary is not None else {}
         target = target_quads[:, 2]
         if ent_score is None:
             scores, inverse = aux["pair_ent_score"], aux["q_to_pair"]
             if self.mask_true_answers:
-                rows, cols, _, _ = TrueAnswerMasker.cached_pair_answer_masks(
-                    target_quads, inverse, include_relations=False)
-                per_query = self._pair_masked_nll(
-                    scores, inverse, target, rows, cols, assume_unique_mask=True)
+                multi_pids, m_rel_p, m_o, mq_idx, mq_loc, _, _ = TrueAnswerMasker.cached_pair_multi_masks(
+                    target_quads, inverse, scores.size(0), include_relations=False
+                )
+                per_query = self._pair_masked_nll_multi(
+                    scores, inverse, target, multi_pids, m_rel_p, m_o, mq_idx, mq_loc
+                )
             else:
                 per_query = -scores[inverse, target]
         elif self.mask_true_answers:

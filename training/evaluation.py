@@ -116,13 +116,7 @@ def compute_raw_ranks(scores: torch.Tensor, targets: torch.Tensor, *, chunk_size
         sc_c = scores[st:ed]
         tg_c = targets[st:ed].unsqueeze(1)
         ts_c = sc_c.gather(1, tg_c)
-        greater_c = (sc_c > ts_c).sum(dim=1)
-        ties_c = sc_c == ts_c
-        if bool(ties_c.any()):
-            ties_before_c = (ties_c & (col_ids < tg_c)).sum(dim=1)
-            rk_c = greater_c + ties_before_c + 1
-        else:
-            rk_c = greater_c + 1
+        rk_c = ((sc_c > ts_c) | ((sc_c == ts_c) & (col_ids < tg_c))).sum(dim=1) + 1
         rank_chunks.append(rk_c.float())
     return torch.cat(rank_chunks) if len(rank_chunks) > 1 else rank_chunks[0]
 
@@ -201,21 +195,59 @@ def compute_pair_ranks(
     if n_q == 0:
         empty = pair_scores.new_empty(0, dtype=torch.float32)
         return empty, empty
+    num_candidates = pair_scores.size(1)
     targets = targets.to(device=pair_scores.device, dtype=torch.long)
     q_to_pair = q_to_pair.to(device=pair_scores.device, dtype=torch.long)
+
+    m_rows: list[int] = []
+    m_cols: list[int] = []
+    row_t = None
+    col_t = None
+    if filter_answers is not None:
+        target_list = targets.detach().cpu().tolist()
+        for i, answers in enumerate(filter_answers):
+            if not answers:
+                continue
+            tgt_i = int(target_list[i])
+            for ans in answers:
+                ans_i = int(ans)
+                if ans_i == tgt_i:
+                    continue
+                if 0 <= ans_i < num_candidates:
+                    m_rows.append(i)
+                    m_cols.append(ans_i)
+                elif strict:
+                    raise ValueError(
+                        f"Filter answer id {ans_i} out of range [0, {num_candidates}) at sample {i}."
+                    )
+        if m_rows:
+            row_t = torch.tensor(m_rows, device=pair_scores.device, dtype=torch.long)
+            col_t = torch.tensor(m_cols, device=pair_scores.device, dtype=torch.long)
+
+    col_ids = torch.arange(num_candidates, device=pair_scores.device).unsqueeze(0)
     raw_chunks = []
     flt_chunks = []
+    m_st = 0
     for st in range(0, n_q, chunk_size):
         ed = min(st + chunk_size, n_q)
         sc_c = pair_scores[q_to_pair[st:ed]]
-        tg_c = targets[st:ed]
-        raw_c = compute_raw_ranks(sc_c, tg_c, chunk_size=chunk_size)
+        tg_c = targets[st:ed].unsqueeze(1)
+        ts_c = sc_c.gather(1, tg_c)
+        raw_rk = ((sc_c > ts_c) | ((sc_c == ts_c) & (col_ids < tg_c))).sum(dim=1) + 1
+        raw_c = raw_rk.float()
         raw_chunks.append(raw_c)
         if filter_answers is None:
             flt_chunks.append(raw_c)
         else:
-            masked_c = mask_filtered_scores(sc_c, tg_c, filter_answers[st:ed], strict=strict)
-            flt_chunks.append(compute_raw_ranks(masked_c, tg_c, chunk_size=chunk_size))
+            m_ed = bisect.bisect_left(m_rows, ed, lo=m_st) if row_t is not None else 0
+            if m_ed > m_st:
+                flat_idx = (row_t[m_st:m_ed] - st) * num_candidates + col_t[m_st:m_ed]
+                masked_c = sc_c.flatten().index_fill(0, flat_idx, -torch.inf).view_as(sc_c)
+                flt_rk = ((masked_c > ts_c) | ((masked_c == ts_c) & (col_ids < tg_c))).sum(dim=1) + 1
+                flt_chunks.append(flt_rk.float())
+            else:
+                flt_chunks.append(raw_c)
+            m_st = m_ed
     raw_out = torch.cat(raw_chunks) if len(raw_chunks) > 1 else raw_chunks[0]
     flt_out = torch.cat(flt_chunks) if len(flt_chunks) > 1 else flt_chunks[0]
     return raw_out, flt_out
