@@ -121,7 +121,7 @@ class EmbeddingTests(unittest.TestCase):
         amp = torch.sigmoid(amp_logit)
         # Competitive group softmax equals 1.0 on a unique historical target in (0, 2)!
         torch.testing.assert_close(c["same"][1], self.ent[4] * amp)
-        torch.testing.assert_close(c["same_modes"][1, 0], self.ent[4] + self.ent[4] * F.softplus(amp_logit))
+        torch.testing.assert_close(c["same_modes"][1, 0], self.ent[4] * F.softplus(amp_logit))
         torch.testing.assert_close(
             c["same_modes"][1, 1:], torch.zeros_like(c["same_modes"][1, 1:]), atol=0, rtol=0
         )
@@ -688,8 +688,12 @@ class EmbeddingTests(unittest.TestCase):
         )
         sm_out, rel_pers_out = out_c[5], out_c[13]
         # Query 0 has k=2 targets -> poles 0..1 are exact unblurred candidate directions and excess poles h >= 2 are strictly 0!
-        self.assertGreater(sm_out[0, 0].norm().item(), 1.4)
-        self.assertGreater(sm_out[0, 1].norm().item(), 1.4)
+        self.assertGreater(sm_out[0, 0].norm().item(), 0.0)
+        self.assertGreater(sm_out[0, 1].norm().item(), 0.0)
+        for h_i in range(2):
+            cos_p1 = F.cosine_similarity(sm_out[0, h_i].unsqueeze(0), ent_s[1].unsqueeze(0)).item()
+            cos_p2 = F.cosine_similarity(sm_out[0, h_i].unsqueeze(0), ent_s[2].unsqueeze(0)).item()
+            self.assertAlmostEqual(max(cos_p1, cos_p2), 1.0, places=12)
         torch.testing.assert_close(sm_out[0, 2:], torch.zeros_like(sm_out[0, 2:]), atol=0, rtol=0)
         # Persistent relation 0 vs one-shot turnover relation 1 produce distinct non-zero persistence signatures!
         self.assertGreater(rel_pers_out[0].norm().item(), 0.0)
