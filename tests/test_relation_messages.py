@@ -337,7 +337,7 @@ class EmbeddingTests(unittest.TestCase):
             h, r, history, temporal,
             same, same_modes, cross, peer_aligned, peer_ent_aligned,
             range_aligned, activity, role_signatures, same_log_priors,
-            rel_persist, peer_ent_modes, peer_ent_mass, range_ent_burst,
+            rel_persist, range_ent_burst,
         ) = self.comp(
             ent, dyn, kernel, [early, late], self.pairs,
             relation_delta=aux["relation_delta"], object_step=step, return_aligned=True,
@@ -349,7 +349,6 @@ class EmbeddingTests(unittest.TestCase):
             same_log_priors=same_log_priors, cross=cross,
             cross_modes=self.comp.last_cross_modes, cross_log_priors=self.comp.last_cross_log_priors,
             peer=peer_aligned, peer_ent=peer_ent_aligned,
-            peer_ent_modes=peer_ent_modes, peer_ent_mass=peer_ent_mass,
             range_aligned=range_aligned, range_ent_burst=range_ent_burst,
             activity=activity, rel_persist=rel_persist,
             role_signatures=role_signatures, sub_role_sig=sub_role_sig,
@@ -415,18 +414,8 @@ class EmbeddingTests(unittest.TestCase):
         expected_peer_sig = m._radial_squash(read_expected_sig.unsqueeze(0)).squeeze(0)
         torch.testing.assert_close(cm["peer_aligned"][0], expected_peer_sig)
 
-        inv_sd = 8.0 ** -0.5
-        g_7 = F.softmax((self.ent[7:8] * inv_sd) @ m.peer_sector_probe.T, dim=-1).squeeze(0)
-        g_8 = F.softmax((self.ent[8:9] * inv_sd) @ m.peer_sector_probe.T, dim=-1).squeeze(0)
-        sec_num = compat_01 * w_015 * (
-            w_215 * k_02 * g_7.unsqueeze(-1) * self.ent[7].unsqueeze(0)
-            + w_315 * k_03 * g_8.unsqueeze(-1) * self.ent[8].unsqueeze(0)
-        )
-        sec_den = compat_01 * w_015 * (w_215 * k_02 * g_7 + w_315 * k_03 * g_8)
-        expected_modes = m._radial_squash(sec_num / sec_den.unsqueeze(-1))
-        expected_peer_ent = (sec_den.unsqueeze(-1) * expected_modes).sum(0) / sec_den.sum()
-        torch.testing.assert_close(cm["peer_ent_mass"][0], sec_den)
-        torch.testing.assert_close(cm["peer_ent_modes"][0], expected_modes)
+        read_expected_ent = (w_215 * k_02 * self.ent[7] + w_315 * k_03 * self.ent[8]) / (w_215 * k_02 + w_315 * k_03)
+        expected_peer_ent = m._radial_squash(read_expected_ent.unsqueeze(0)).squeeze(0)
         torch.testing.assert_close(cm["peer_ent_aligned"][0], expected_peer_ent)
 
     def test_isotropic_same_and_partner_switch_preserve_direction_and_unseen_identity(self):
@@ -533,8 +522,6 @@ class EmbeddingTests(unittest.TestCase):
         cross_log_priors = decode.call_args.kwargs.get("cross_log_priors")
         peer = decode.call_args.kwargs["peer"]
         peer_ent = decode.call_args.kwargs["peer_ent"]
-        peer_ent_modes = decode.call_args.kwargs["peer_ent_modes"]
-        peer_ent_mass = decode.call_args.kwargs["peer_ent_mass"]
         range_aligned = decode.call_args.kwargs["range_aligned"]
         range_ent_burst = decode.call_args.kwargs["range_ent_burst"]
         activity = decode.call_args.kwargs["activity"]
@@ -551,7 +538,6 @@ class EmbeddingTests(unittest.TestCase):
             same_log_priors=same_log_priors, cross=cross,
             cross_modes=cross_modes, cross_log_priors=cross_log_priors,
             peer=peer, peer_ent=peer_ent,
-            peer_ent_modes=peer_ent_modes, peer_ent_mass=peer_ent_mass,
             range_aligned=range_aligned, range_ent_burst=range_ent_burst,
             activity=activity, rel_persist=rel_persist,
             role_signatures=role_signatures, sub_role_sig=sub_role_sig, return_sig_query=True,
