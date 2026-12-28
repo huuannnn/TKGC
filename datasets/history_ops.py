@@ -69,11 +69,13 @@ class SnapshotEventCache:
         self._window_fusion: OrderedDict = OrderedDict()
         self._window_triples: OrderedDict = OrderedDict()
         self._peer_anchor_graphs: OrderedDict = OrderedDict()
+        self._peer_anchor_bytes: int = 0
+        self.max_peer_anchor_bytes: int = 384 * 1024 * 1024
         self._device_l1: OrderedDict = OrderedDict()
         self._device_bytes: int = 0
         self._pinned_host: OrderedDict = OrderedDict()
         self._pinned_bytes: int = 0
-        self.max_pinned_bytes: int = 1024 * 1024 * 1024
+        self.max_pinned_bytes: int = 256 * 1024 * 1024
 
     def clear(self) -> None:
         self._snapshot_events.clear()
@@ -83,6 +85,7 @@ class SnapshotEventCache:
         self._window_fusion.clear()
         self._window_triples.clear()
         self._peer_anchor_graphs.clear()
+        self._peer_anchor_bytes = 0
         self._device_l1.clear()
         self._device_bytes = 0
         self._pinned_host.clear()
@@ -335,15 +338,22 @@ class SnapshotEventCache:
             hit = self._peer_anchor_graphs.get(key)
             if hit is not None:
                 self._peer_anchor_graphs.move_to_end(key)
-                return self._materialize_on_device("peer_anc", key, hit, dev, True)
+                return self._materialize_on_device("peer_anc", key, hit[0], dev, True)
 
         val_cpu = build_peer_anchor_graph(
             groups.detach().cpu(), sr.detach().cpu(), ro.detach().cpu(), n_objects, num_rels
         )
         if cacheable:
-            self._peer_anchor_graphs[key] = val_cpu
-            while len(self._peer_anchor_graphs) > self.max_windows:
-                self._peer_anchor_graphs.popitem(last=False)
+            pa_bytes = _tensor_nbytes(val_cpu)
+            if pa_bytes <= (self.max_peer_anchor_bytes // 2):
+                while self._peer_anchor_graphs and (
+                    len(self._peer_anchor_graphs) >= self.max_windows
+                    or (self._peer_anchor_bytes + pa_bytes > self.max_peer_anchor_bytes)
+                ):
+                    _, (_, old_pb) = self._peer_anchor_graphs.popitem(last=False)
+                    self._peer_anchor_bytes = max(0, self._peer_anchor_bytes - old_pb)
+                self._peer_anchor_graphs[key] = (val_cpu, pa_bytes)
+                self._peer_anchor_bytes = self._peer_anchor_bytes + pa_bytes
         return self._materialize_on_device("peer_anc", key, val_cpu, dev, cacheable)
 
 
@@ -468,6 +478,7 @@ def clear_event_cache() -> None:
         cidx._prefix_query_cache.clear()
         cidx._prefix_ptr_cache.clear()
         cidx._role_mem_cache.clear()
+        cidx._prefix_bytes = 0
 
 
 def group_counts(ids: torch.Tensor, size: int) -> torch.Tensor:
@@ -508,7 +519,9 @@ class CausalStreamIndex:
             self._prefix_query_cache: OrderedDict = OrderedDict()
             self._prefix_ptr_cache: OrderedDict = OrderedDict()
             self._role_mem_cache: OrderedDict = OrderedDict()
-            self.max_prefix_cache: int = 4096
+            self._prefix_bytes: int = 0
+            self.max_prefix_cache: int = 512
+            self.max_prefix_bytes: int = 768 * 1024 * 1024
             quads = tkg.quadruples
 
             if not len(quads):
@@ -954,13 +967,20 @@ class CausalStreamIndex:
 
             result_cpu = (same_cpu, cross_cpu, hop2_cpu, role_mem_cpu)
             if cacheable:
-                self._prefix_query_cache[cache_key] = (pairs_cpu, result_cpu)
-                while len(self._prefix_query_cache) > self.max_prefix_cache:
-                    self._prefix_query_cache.popitem(last=False)
-                if ptr_key is not None:
-                    self._prefix_ptr_cache[ptr_key] = (weakref.ref(pairs_dev), cache_key, result_cpu)
-                    while len(self._prefix_ptr_cache) > self.max_prefix_cache:
-                        self._prefix_ptr_cache.popitem(last=False)
+                res_bytes = _tensor_nbytes(result_cpu)
+                if res_bytes <= (self.max_prefix_bytes // 2):
+                    while self._prefix_query_cache and (
+                        len(self._prefix_query_cache) >= self.max_prefix_cache
+                        or (self._prefix_bytes + res_bytes > self.max_prefix_bytes)
+                    ):
+                        _, old_entry = self._prefix_query_cache.popitem(last=False)
+                        self._prefix_bytes = max(0, self._prefix_bytes - _tensor_nbytes(old_entry[1]))
+                    self._prefix_query_cache[cache_key] = (pairs_cpu, result_cpu)
+                    self._prefix_bytes = self._prefix_bytes + res_bytes
+                    if ptr_key is not None:
+                        self._prefix_ptr_cache[ptr_key] = (weakref.ref(pairs_dev), cache_key, result_cpu)
+                        while len(self._prefix_ptr_cache) > len(self._prefix_query_cache):
+                            self._prefix_ptr_cache.popitem(last=False)
             return _DEFAULT_EVENT_CACHE._materialize_on_device(
                 "prefix_ctx", (id(self), cache_key), result_cpu, dev, cacheable
             )
