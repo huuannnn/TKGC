@@ -895,22 +895,34 @@ class CausalStreamIndex:
                                         o_q_sel = self.tr_o[tr_q_sel]
                                         l_q_sel = lb_q[sel_q2]
 
-                                        cat_z = torch.cat((h2_z_blind, z_q_sel), dim=0)
-                                        cat_r = torch.cat((h2_r_blind, r_q_sel), dim=0)
-                                        cat_o = torch.cat((h2_o_blind, o_q_sel), dim=0)
-                                        cat_l = torch.cat((h2_l_blind, l_q_sel), dim=0)
-                                        zro_key = (cat_z.to(torch.int64) * r + cat_r.to(torch.int64)) * n_nodes_i64 + cat_o.to(torch.int64)
-                                        _, zro_inv = torch.unique(zro_key, return_inverse=True)
-                                        kp_dedup = self._top_k_per_group(zro_inv, int(zro_inv.amax().item()) + 1, cat_l.to(torch.float32), 1)
-                                        h2_z_fin = cat_z[kp_dedup]
-                                        h2_r_fin = cat_r[kp_dedup]
-                                        h2_o_fin = cat_o[kp_dedup]
-                                        h2_l_fin = cat_l[kp_dedup]
+                                        blind_keys = torch.sort(
+                                            (h2_z_blind.to(torch.int64) * r + h2_r_blind.to(torch.int64)) * n_nodes_i64
+                                            + h2_o_blind.to(torch.int64)
+                                        ).values
+                                        g_keys = (
+                                            (z_q_sel.to(torch.int64) * r + r_q_sel.to(torch.int64)) * n_nodes_i64
+                                            + o_q_sel.to(torch.int64)
+                                        )
+                                        if len(blind_keys):
+                                            pos_bk = torch.searchsorted(blind_keys, g_keys).clamp_max(len(blind_keys) - 1)
+                                            new_g = blind_keys[pos_bk] != g_keys
+                                        else:
+                                            new_g = torch.ones(len(g_keys), dtype=torch.bool)
+                                        z_g_new = z_q_sel[new_g]
+                                        r_g_new = r_q_sel[new_g]
+                                        o_g_new = o_q_sel[new_g]
+                                        l_g_new = l_q_sel[new_g]
+
+                                        h2_z_fin = torch.cat((h2_z_blind, z_g_new), dim=0)
+                                        h2_r_fin = torch.cat((h2_r_blind, r_g_new), dim=0)
+                                        h2_o_fin = torch.cat((h2_o_blind, o_g_new), dim=0)
+                                        h2_l_fin = torch.cat((h2_l_blind, l_g_new), dim=0)
                                     else:
                                         h2_z_fin, h2_r_fin, h2_o_fin, h2_l_fin = h2_z_blind, h2_r_blind, h2_o_blind, h2_l_blind
                                 else:
                                     h2_z_fin, h2_r_fin, h2_o_fin, h2_l_fin = h2_z_blind, h2_r_blind, h2_o_blind, h2_l_blind
 
+                                n_blind_h2 = int(len(h2_z_blind))
                                 hop2_cpu = (
                                     len(u_subs),
                                     q_sub_inv,
@@ -925,6 +937,7 @@ class CausalStreamIndex:
                                     h2_o_fin,
                                     (max_hist_snap + 1 - h2_l_fin).clamp_min(1).to(dtype=torch.float32),
                                     z_true_deg,
+                                    n_blind_h2,
                                 )
 
             # 3) Strictly OUT-OF-WINDOW (`last_sr < win_first_snap`) entity-role memberships across ALL entities:
