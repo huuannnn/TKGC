@@ -937,7 +937,7 @@ class CausalStreamIndex:
                                     if bool(vb_q.any()):
                                         valid_q_idx = torch.where(vb_q)[0]
                                         kp_q2 = self._top_k_per_group_lex(
-                                            loc_zrq[vb_q], len(act_zrq), lb_q[vb_q], cb_q[vb_q], 8
+                                            loc_zrq[vb_q], len(act_zrq), lb_q[vb_q], cb_q[vb_q], 12
                                         )
                                         sel_q2 = valid_q_idx[kp_q2]
                                         tr_q_sel = tr_zrq[sel_q2]
@@ -1140,7 +1140,7 @@ def causal_prefix_context(
     *,
     max_same_poles: int = 84,
     max_cross_per_sub: int = 96,
-    hop1_cap: int = 24,
+    hop1_cap: int = 28,
     hop2_cap: int = 20,
 ):
     """Return strictly causal prefix context for `snapshots` when backed by a `TemporalKnowledgeGraph`, else `None`."""

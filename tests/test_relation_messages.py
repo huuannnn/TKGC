@@ -926,7 +926,7 @@ class EmbeddingTests(unittest.TestCase):
         self.assertAlmostEqual(F.cosine_similarity(p_stale.unsqueeze(0), ent[3].unsqueeze(0)).item(), 1.0, places=12)
         self.assertGreater(p_stale.norm().item(), ent[3].norm().item())
 
-        # Verify log-mean-exp inductive family pooling is strictly invariant to pole replication (zero cardinality bias):
+        # Verify prior-weighted logsumexp (`log E_pi[exp(e)]`) is strictly invariant to pole replication under normalized log_softmax priors:
         dec = self.ns["SphericalQueryDecoder"](embedding_dim=8, num_same_modes=4, num_cross_modes=4, num_peer_modes=8).double().eval()
         ctx_d = torch.randn(1, 8, dtype=torch.double)
         base_e = torch.zeros(1, 1, dtype=torch.double)
@@ -940,12 +940,12 @@ class EmbeddingTests(unittest.TestCase):
         pm_2[0, 0] = ent[4]
         pm_2[0, 1] = ent[4]
         plp_2 = ent.new_full((1, 8), -torch.inf)
-        plp_2[0, :2] = 0.0
+        plp_2[0, :2] = -torch.tensor(2.0, dtype=torch.double).log()
         act_p2 = torch.tensor([[True, True, False, False, False, False, False, False]])
 
         pm_8 = torch.zeros(1, 8, 8, dtype=torch.double)
         pm_8[0, :] = ent[4]
-        plp_8 = ent.new_zeros((1, 8))
+        plp_8 = ent.new_full((1, 8), -torch.tensor(8.0, dtype=torch.double).log())
         act_p8 = torch.ones((1, 8), dtype=torch.bool)
 
         lwb_2, clw_2, plw_2 = dec._score_inductive_pole_families(ctx_d, base_e, cm_1, clp_1, act_c1, pm_2, plp_2, act_p2)
