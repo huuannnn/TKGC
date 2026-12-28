@@ -1018,29 +1018,64 @@ class EmbeddingTests(unittest.TestCase):
             cross_modes=cm, cross_log_priors=clp_d, peer_modes=pm, peer_log_priors=plp_d,
             role_signatures=phi, sub_role_sig=sub_phi, target_receptivity=psi, return_rec_query=True,
         )
+        self.assertEqual(dec.num_latent_modes, 2)
         expected_cols = dec.num_same_modes + 1 + dec.num_latent_modes + dec.num_cross_modes + dec.num_peer_modes
         self.assertEqual(modes_b2.size(1), expected_cols)
         self.assertEqual(lw_b2.size(1), expected_cols)
         torch.testing.assert_close(lw_b2.logsumexp(dim=-1), lw_b2.new_zeros(3), atol=1e-12, rtol=0)
-        # Cold query (row 2) has strictly finite active log-weights on its K_lat=4 latent modes!
+        # Cold query (row 2) has strictly finite active log-weights on its K_lat=2 latent modes!
         lat_slice = lw_b2[2, dec.num_same_modes + 1 : dec.num_same_modes + 1 + dec.num_latent_modes]
         self.assertTrue(torch.isfinite(lat_slice).all())
-        # Dense reference matches `dec.forward` bit-for-bit across all 3 rows:
+        # Dense reference matches `dec.forward` (and analytical backward gradients!) bit-for-bit across all 3 rows:
+        sub_g = sub.clone().requires_grad_(True)
+        q_rel_g = q_rel.clone().requires_grad_(True)
+        ent_g = ent.clone().requires_grad_(True)
+        phi_g = phi.clone().requires_grad_(True)
+        psi_g = psi.clone().requires_grad_(True)
         scores_b2 = dec(
-            sub, q_rel, hist, ent, temporal=temp, same=same, same_modes=sm,
+            sub_g, q_rel_g, hist, ent_g, temporal=temp, same=same, same_modes=sm,
             cross_modes=cm, cross_log_priors=clp_d, peer_modes=pm, peer_log_priors=plp_d,
-            role_signatures=phi, sub_role_sig=sub_phi, target_receptivity=psi,
+            role_signatures=phi_g, sub_role_sig=sub_phi, target_receptivity=psi_g,
+            chunk_poles=3,
+        ) if "chunk_poles" in dec.forward.__code__.co_varnames else dec(
+            sub_g, q_rel_g, hist, ent_g, temporal=temp, same=same, same_modes=sm,
+            cross_modes=cm, cross_log_priors=clp_d, peer_modes=pm, peer_log_priors=plp_d,
+            role_signatures=phi_g, sub_role_sig=sub_phi, target_receptivity=psi_g,
+        )
+        modes_g, lw_g, _, q_sig_g, q_rec_g = dec.compose_modes(
+            sub_g, q_rel_g, hist, temporal=temp, same=same, same_modes=sm,
+            cross_modes=cm, cross_log_priors=clp_d, peer_modes=pm, peer_log_priors=plp_d,
+            role_signatures=phi_g, sub_role_sig=sub_phi, target_receptivity=psi_g, return_rec_query=True,
         )
         n_s = dec.num_same_modes
         n_i = expected_cols - n_s
-        pt_log = torch.einsum("qhd,vd->qhv", modes_b2, ent) / (8.0 ** 0.5)
-        aux_log = ((q_sig_b2 @ phi.T) + (q_rec_b2 @ psi.T)) / (8.0 ** 0.5)
+        pt_log = torch.einsum("qhd,vd->qhv", modes_g, ent_g) / (8.0 ** 0.5)
+        aux_log = ((q_sig_g @ phi_g.T) + (q_rec_g @ psi_g.T)) / (8.0 ** 0.5)
         pad_aux = torch.cat((
-            pt_log.new_zeros(3, n_s, len(ent)),
-            aux_log.unsqueeze(1).expand(3, n_i, len(ent)),
+            pt_log.new_zeros(3, n_s, len(ent_g)),
+            aux_log.unsqueeze(1).expand(3, n_i, len(ent_g)),
         ), dim=1)
-        ref_b2 = torch.logsumexp(F.log_softmax(pt_log + pad_aux, dim=-1) + lw_b2.unsqueeze(-1), dim=1)
+        ref_b2 = torch.logsumexp(F.log_softmax(pt_log + pad_aux, dim=-1) + lw_g.unsqueeze(-1), dim=1)
         torch.testing.assert_close(scores_b2, ref_b2, atol=1e-12, rtol=1e-12)
+        w_probe = torch.randn_like(scores_b2)
+        grads_actual = torch.autograd.grad((scores_b2 * w_probe).sum(), (sub_g, q_rel_g, ent_g, phi_g, psi_g), retain_graph=True)
+        grads_ref = torch.autograd.grad((ref_b2 * w_probe).sum(), (sub_g, q_rel_g, ent_g, phi_g, psi_g))
+        for ga, gr in zip(grads_actual, grads_ref, strict=True):
+            torch.testing.assert_close(ga, gr, atol=1e-11, rtol=1e-11)
+
+        # Verify `_IndexedDotFn` and `_IndexedWeightedPoolFn` pass `torch.autograd.gradcheck` to machine precision:
+        dot_fn = self.ns["_IndexedDotFn"]
+        pool_fn = self.ns["_IndexedWeightedPoolFn"]
+        a_gc = torch.randn(3, 6, dtype=torch.double, requires_grad=True)
+        b_gc = torch.randn(5, 6, dtype=torch.double, requires_grad=True)
+        uq_gc = torch.tensor([0, 0, 1, 2, 2], dtype=torch.long)
+        uo_gc = torch.tensor([1, 3, 2, 0, 4], dtype=torch.long)
+        self.assertTrue(torch.autograd.gradcheck(lambda a, b: dot_fn.apply(a, b, uq_gc, uo_gc, 0.5), (a_gc, b_gc)))
+        w_gc = torch.randn(5, 1, dtype=torch.double, requires_grad=True)
+        t_gc = torch.randn(4, 6, dtype=torch.double, requires_grad=True)
+        dst_gc = torch.tensor([0, 0, 1, 2, 1], dtype=torch.long)
+        src_gc = torch.tensor([1, 3, 2, 0, 1], dtype=torch.long)
+        self.assertTrue(torch.autograd.gradcheck(lambda w, t: pool_fn.apply(w, t, dst_gc, src_gc, 3), (w_gc, t_gc)))
 
         # 3) B3: `_inductive_rec_query` modulates receptivity by subject role-spectrum `Phi_s` while staying 100% invariant to subject point-identity `E_s*`!
         q_rec_diff_role, _ = dec._inductive_rec_query(
