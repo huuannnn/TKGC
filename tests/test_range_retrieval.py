@@ -108,7 +108,8 @@ class FunctionalModelTests(unittest.TestCase):
             params = dict(conv.named_parameters())
             conv.reset_parameters()
             self.assertEqual(set(params), {'message_value.weight', 'message_value.bias',
-                                           'message_gate.weight', 'message_gate.bias', 'rel_normal_weight'})
+                                           'message_gate.weight', 'message_gate.bias',
+                                           'rel_attn_proj', 'rel_normal_weight'})
             for name, param in conv.named_parameters():
                 self.assertIs(params[name], param)
             w = conv.rel_normal_weight
@@ -133,8 +134,12 @@ class FunctionalModelTests(unittest.TestCase):
             torch.testing.assert_close(conv.last_transport_trace['source_log'], log)
             self.assertFalse(torch.allclose(log[0], log[1]))
             val = conv.message_value(log)
-            gate = conv.message_gate(torch.cat((val, x[dst]), dim=-1)).sigmoid()
+            wv, wi = conv.message_gate.weight.split((4, 4), dim=1)
+            gate_pre = val @ wv.T + x[dst] @ wi.T + conv.message_gate.bias
+            gate = gate_pre.sigmoid()
             z = val * gate
+            attn_logits = (gate_pre * (pole @ conv.rel_attn_proj)).sum(-1) / 2.0
+            w12 = torch.softmax(attn_logits[1:3], dim=0)
             trace = conv.last_transport_trace
             torch.testing.assert_close(trace['x_src_pre_transport'], z)
             eq = self.ns['tangent_project'](pole, z)
@@ -143,7 +148,7 @@ class FunctionalModelTests(unittest.TestCase):
             torch.testing.assert_close(trace['msg_parallel_transported'], pt)
             torch.testing.assert_close(pt.norm(dim=-1), eq.norm(dim=-1))
             torch.testing.assert_close((pt * x[dst]).sum(-1), x.new_zeros(4))
-            expected = torch.stack((x[0]*0, pt[0], (pt[1]+pt[2])/2, pt[3], x[4]*0))
+            expected = torch.stack((x[0]*0, pt[0], w12[0]*pt[1]+w12[1]*pt[2], pt[3], x[4]*0))
             torch.testing.assert_close(out, expected)
             inputs = (raw, r, *conv.parameters())
             actual = torch.autograd.grad(out.square().sum(), inputs, retain_graph=True)
@@ -460,7 +465,8 @@ class SnapshotReuseTests(unittest.TestCase):
                 self.assertEqual(evolve.call_args.args[3], list(times[-2:]))
                 self.assertEqual(transition.call_count, 2)
                 for call, candidate in zip(transition.call_args_list, candidates, strict=True):
-                    self.assertIs(call.args[1], candidate)
+                    cand_tensor = candidate[0] if isinstance(candidate, tuple) else candidate
+                    self.assertIs(call.args[1], cand_tensor)
                 table, = tables
                 # Changing elapsed times alone preserves the ordered role prefixes.
                 shifted = [1, 4, 17]
