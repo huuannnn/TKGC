@@ -1056,9 +1056,9 @@ def build_in_window_hop2(
         # Match triples whose subject is in `u_subs`:
         pos_u = torch.searchsorted(u_subs, tr_sub).clamp_max(len(u_subs) - 1)
         in_u = u_subs[pos_u] == tr_sub
-        if not bool(in_u.any()):
-            return None
         cand1 = torch.where(in_u)[0]
+        if not cand1.numel():
+            return None
         h1_u = pos_u[cand1]
         kp1 = CausalStreamIndex._top_k_per_group_lex(h1_u, len(u_subs), -tr_gap[cand1], tr_cnt[cand1], hop1_cap)
         sel1 = cand1[kp1]
@@ -1071,9 +1071,9 @@ def build_in_window_hop2(
         u_z, e1_z_inv = torch.unique(e1_z, return_inverse=True)
         pos_z = torch.searchsorted(u_z, tr_sub).clamp_max(len(u_z) - 1)
         in_z = u_z[pos_z] == tr_sub
-        if not bool(in_z.any()):
-            return None
         cand2 = torch.where(in_z)[0]
+        if not cand2.numel():
+            return None
         h2_z = pos_z[cand2]
         z_true_deg = group_counts(h2_z, len(u_z))
         kp2 = CausalStreamIndex._top_k_per_group_lex(h2_z, len(u_z), -tr_gap[cand2], tr_cnt[cand2], hop2_cap)

@@ -189,6 +189,7 @@ def compute_pair_ranks(
     strict: bool = True,
     *,
     chunk_size: int = 256,
+    cpu_targets_list: Optional[list[int]] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute exact `(ent_raw, ent_filter)` ranks directly from `[P, |V|]` pair scores without `[Q, |V|]` expansion."""
     n_q = targets.numel()
@@ -204,7 +205,7 @@ def compute_pair_ranks(
     row_t = None
     col_t = None
     if filter_answers is not None:
-        target_list = targets.detach().cpu().tolist()
+        target_list = cpu_targets_list if cpu_targets_list is not None else targets.detach().cpu().tolist()
         for i, answers in enumerate(filter_answers):
             if not answers:
                 continue
@@ -302,24 +303,32 @@ class RankingEvaluator:
         pair_scores: Optional[torch.Tensor] = None,
         q_to_pair: Optional[torch.Tensor] = None,
         keep_on_device: bool = False,
+        cpu_quads: Optional[torch.Tensor] = None,
     ) -> dict[str, torch.Tensor]:
         ent_targets = target_quads[:, 2]
         rel_targets = target_quads[:, 1]
+        lookup_quads = cpu_quads if (cpu_quads is not None and not cpu_quads.is_cuda) else target_quads
+        cpu_tgt_list = (
+            lookup_quads[:, 2].tolist()
+            if (not lookup_quads.is_cuda and ent_answers is not None)
+            else None
+        )
 
         ent_filter = (
-            self.lookup_entity_answers(target_quads, ent_answers)
+            self.lookup_entity_answers(lookup_quads, ent_answers)
             if ent_answers is not None
             else None
         )
         rel_filter = (
-            self.lookup_relation_answers(target_quads, rel_answers)
+            self.lookup_relation_answers(lookup_quads, rel_answers)
             if rel_score is not None and rel_answers is not None
             else None
         )
 
         if ent_score is None and pair_scores is not None and q_to_pair is not None:
             ent_raw, ent_flt = compute_pair_ranks(
-                pair_scores, q_to_pair, ent_targets, ent_filter, strict=self.strict_filter
+                pair_scores, q_to_pair, ent_targets, ent_filter, strict=self.strict_filter,
+                cpu_targets_list=cpu_tgt_list,
             )
         else:
             ent_raw = compute_raw_ranks(ent_score, ent_targets)
@@ -370,6 +379,18 @@ class RankingEvaluator:
                     aux = None
                 pair_sc = aux.get("pair_ent_score") if isinstance(aux, dict) else None
                 q2p = aux.get("q_to_pair") if isinstance(aux, dict) else None
+                src_cpu_q = (
+                    batch[2][0]
+                    if (
+                        isinstance(batch, (tuple, list))
+                        and len(batch) >= 3
+                        and batch[2]
+                        and torch.is_tensor(batch[2][0])
+                        and not batch[2][0].is_cuda
+                        and batch[2][0].shape == target_quads.shape
+                    )
+                    else None
+                )
                 ranks = self.rank_batch(
                     ent_score=ent_score,
                     rel_score=rel_score,
@@ -379,6 +400,7 @@ class RankingEvaluator:
                     pair_scores=pair_sc,
                     q_to_pair=q2p,
                     keep_on_device=True,
+                    cpu_quads=src_cpu_q,
                 )
                 if not buffers["ent_raw"] and "rel_raw" in ranks:
                     buffers.update(rel_raw=[], rel_filter=[])

@@ -304,8 +304,7 @@ class PredictionNLL(nn.Module):
                 ed = min(st + 256, fb_pids.numel())
                 sub_ps64 = pair_scores[fb_pids[st:ed]].to(torch.float64)
                 in_c = (fb_rows_all >= st) & (fb_rows_all < ed)
-                if bool(in_c.any()):
-                    sub_ps64 = TrueAnswerMasker.exclude(sub_ps64, fb_rows_all[in_c] - st, fb_cols_all[in_c])
+                sub_ps64 = TrueAnswerMasker.exclude(sub_ps64, fb_rows_all[in_c] - st, fb_cols_all[in_c])
                 fb_chunks.append(torch.logsumexp(sub_ps64, dim=-1))
             lse_fb64 = torch.cat(fb_chunks, dim=0) if len(fb_chunks) > 1 else fb_chunks[0]
             lse_neg64 = lse_neg64.index_copy(0, fb_pids, lse_fb64)
