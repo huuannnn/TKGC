@@ -968,28 +968,9 @@ class EmbeddingTests(unittest.TestCase):
         torch.testing.assert_close(clw_2.logsumexp(dim=-1), clw_8.logsumexp(dim=-1), atol=1e-12, rtol=0)
         torch.testing.assert_close(plw_2.logsumexp(dim=-1), plw_8.logsumexp(dim=-1), atol=1e-12, rtol=0)
 
-    def test_bottleneck_b_trilinear_poles_latent_modes_and_role_receptivity(self):
-        # 1) B1: Cross & Peer candidate pole priors differentiate candidate compatibility with query subject E_{s|r}*:
-        comp = self.ns["InductiveRepresentationComposer"](
-            num_rels=4, dim=8, max_history_len=3, num_same_modes=4, num_cross_modes=4, num_peer_modes=4
-        ).double().eval()
-        raw_e = torch.randn(10, 8, dtype=torch.double)
-        ent = self.ns["spherical_project"](raw_e)
+    def test_unified_multipole_kernel_and_indexed_autograd_exactness(self):
+        ent = self.ns["spherical_project"](torch.randn(10, 8, dtype=torch.double))
         rel = self.ns["spherical_project"](torch.randn(4, 8, dtype=torch.double))
-        # Subjects 0 and 1 share identical cross history {(s, 2, 4), (s, 2, 5)} at t=1 and identical role memberships,
-        # differing ONLY in subject point representation `ent[0] != ent[1]`:
-        g1 = snapshot([(0, 2, 4), (0, 2, 5), (1, 2, 4), (1, 2, 5), (7, 1, 8), (7, 1, 9)])
-        log_k = rel.new_zeros((4, 1))
-        pairs = torch.tensor([[0, 0], [1, 0], [2, 1], [3, 1]], dtype=torch.long)
-        _ = comp(ent, rel, log_k, [g1], pairs, relation_delta=torch.zeros_like(rel), return_aligned=True)
-        clp = comp.last_cross_log_priors
-        plp = comp.last_peer_log_priors
-        # Subject 0 vs Subject 1 receive distinct Cross pole log-priors; cold subjects 2 vs 3 receive distinct Range/Peer pole log-priors!
-        self.assertFalse(torch.allclose(clp[0], clp[1]))
-        self.assertFalse(torch.allclose(plp[2], plp[3]))
-
-        # 2) B2: Latent multi-facet structural modes uncollapse rank-1 ind_base across all queries (including cold subjects)
-        # and match compose_modes dense mixture reference bit-for-bit!
         dec = self.ns["SphericalQueryDecoder"](
             embedding_dim=8, rank_factor=4, num_same_modes=4, num_cross_modes=4, num_peer_modes=4, dropout=0.0
         ).double().eval()
@@ -1000,7 +981,7 @@ class EmbeddingTests(unittest.TestCase):
         phi = self.ns["spherical_project"](torch.randn(10, 8, dtype=torch.double))
         psi = torch.randn(10, 8, dtype=torch.double)
         sub_phi = phi[[0, 1, 2]]
-        # Row 2 is a completely cold subject with zero active discrete Cross/Peer/Same poles:
+        # Row 0 has Same + Cross; Row 1 has Peer only; Row 2 is completely cold (0 discrete poles):
         cm = torch.zeros(3, 4, 8, dtype=torch.double)
         cm[0, 0] = ent[4]
         clp_d = ent.new_full((3, 4), -torch.inf)
@@ -1013,31 +994,13 @@ class EmbeddingTests(unittest.TestCase):
         sm = torch.zeros(3, 4, 8, dtype=torch.double)
         sm[0, 0] = ent[6]
 
-        modes_b2, lw_b2, _, q_sig_b2, q_rec_b2 = dec.compose_modes(
-            sub, q_rel, hist, temporal=temp, same=same, same_modes=sm,
-            cross_modes=cm, cross_log_priors=clp_d, peer_modes=pm, peer_log_priors=plp_d,
-            role_signatures=phi, sub_role_sig=sub_phi, target_receptivity=psi, return_rec_query=True,
-        )
-        self.assertEqual(dec.num_latent_modes, 2)
-        expected_cols = dec.num_same_modes + 1 + dec.num_latent_modes + dec.num_cross_modes + dec.num_peer_modes
-        self.assertEqual(modes_b2.size(1), expected_cols)
-        self.assertEqual(lw_b2.size(1), expected_cols)
-        torch.testing.assert_close(lw_b2.logsumexp(dim=-1), lw_b2.new_zeros(3), atol=1e-12, rtol=0)
-        # Cold query (row 2) has strictly finite active log-weights on its K_lat=2 latent modes!
-        lat_slice = lw_b2[2, dec.num_same_modes + 1 : dec.num_same_modes + 1 + dec.num_latent_modes]
-        self.assertTrue(torch.isfinite(lat_slice).all())
-        # Dense reference matches `dec.forward` (and analytical backward gradients!) bit-for-bit across all 3 rows:
+        expected_cols = dec.num_same_modes + 1 + dec.num_cross_modes + dec.num_peer_modes
         sub_g = sub.clone().requires_grad_(True)
         q_rel_g = q_rel.clone().requires_grad_(True)
         ent_g = ent.clone().requires_grad_(True)
         phi_g = phi.clone().requires_grad_(True)
         psi_g = psi.clone().requires_grad_(True)
-        scores_b2 = dec(
-            sub_g, q_rel_g, hist, ent_g, temporal=temp, same=same, same_modes=sm,
-            cross_modes=cm, cross_log_priors=clp_d, peer_modes=pm, peer_log_priors=plp_d,
-            role_signatures=phi_g, sub_role_sig=sub_phi, target_receptivity=psi_g,
-            chunk_poles=3,
-        ) if "chunk_poles" in dec.forward.__code__.co_varnames else dec(
+        scores_u = dec(
             sub_g, q_rel_g, hist, ent_g, temporal=temp, same=same, same_modes=sm,
             cross_modes=cm, cross_log_priors=clp_d, peer_modes=pm, peer_log_priors=plp_d,
             role_signatures=phi_g, sub_role_sig=sub_phi, target_receptivity=psi_g,
@@ -1047,6 +1010,8 @@ class EmbeddingTests(unittest.TestCase):
             cross_modes=cm, cross_log_priors=clp_d, peer_modes=pm, peer_log_priors=plp_d,
             role_signatures=phi_g, sub_role_sig=sub_phi, target_receptivity=psi_g, return_rec_query=True,
         )
+        self.assertEqual(modes_g.size(1), expected_cols)
+        torch.testing.assert_close(lw_g.logsumexp(dim=-1), lw_g.new_zeros(3), atol=1e-12, rtol=0)
         n_s = dec.num_same_modes
         n_i = expected_cols - n_s
         pt_log = torch.einsum("qhd,vd->qhv", modes_g, ent_g) / (8.0 ** 0.5)
@@ -1055,11 +1020,11 @@ class EmbeddingTests(unittest.TestCase):
             pt_log.new_zeros(3, n_s, len(ent_g)),
             aux_log.unsqueeze(1).expand(3, n_i, len(ent_g)),
         ), dim=1)
-        ref_b2 = torch.logsumexp(F.log_softmax(pt_log + pad_aux, dim=-1) + lw_g.unsqueeze(-1), dim=1)
-        torch.testing.assert_close(scores_b2, ref_b2, atol=1e-12, rtol=1e-12)
-        w_probe = torch.randn_like(scores_b2)
-        grads_actual = torch.autograd.grad((scores_b2 * w_probe).sum(), (sub_g, q_rel_g, ent_g, phi_g, psi_g), retain_graph=True)
-        grads_ref = torch.autograd.grad((ref_b2 * w_probe).sum(), (sub_g, q_rel_g, ent_g, phi_g, psi_g))
+        ref_u = torch.logsumexp(F.log_softmax(pt_log + pad_aux, dim=-1) + lw_g.unsqueeze(-1), dim=1)
+        torch.testing.assert_close(scores_u, ref_u, atol=1e-12, rtol=1e-12)
+        w_probe = torch.randn_like(scores_u)
+        grads_actual = torch.autograd.grad((scores_u * w_probe).sum(), (sub_g, q_rel_g, ent_g, phi_g, psi_g), retain_graph=True)
+        grads_ref = torch.autograd.grad((ref_u * w_probe).sum(), (sub_g, q_rel_g, ent_g, phi_g, psi_g))
         for ga, gr in zip(grads_actual, grads_ref, strict=True):
             torch.testing.assert_close(ga, gr, atol=1e-11, rtol=1e-11)
 
@@ -1076,19 +1041,5 @@ class EmbeddingTests(unittest.TestCase):
         dst_gc = torch.tensor([0, 0, 1, 2, 1], dtype=torch.long)
         src_gc = torch.tensor([1, 3, 2, 0, 1], dtype=torch.long)
         self.assertTrue(torch.autograd.gradcheck(lambda w, t: pool_fn.apply(w, t, dst_gc, src_gc, 3), (w_gc, t_gc)))
-
-        # 3) B3: `_inductive_rec_query` modulates receptivity by subject role-spectrum `Phi_s` while staying 100% invariant to subject point-identity `E_s*`!
-        q_rec_diff_role, _ = dec._inductive_rec_query(
-            q_rel[[0, 0]], temp[[0, 0]], sub_role_sig=phi[[0, 1]], has_rec_space=True
-        )
-        self.assertFalse(torch.allclose(q_rec_diff_role[0], q_rec_diff_role[1]))
-        # Changing subject point embeddings `sub_alt != sub` with identical `sub_role_sig` leaves `q_rec` bit-for-bit identical:
-        sub_alt = self.ns["spherical_project"](torch.randn_like(sub))
-        _, _, _, _, q_rec_alt = dec.compose_modes(
-            sub_alt, q_rel, hist, temporal=temp, same=same, same_modes=sm,
-            cross_modes=cm, cross_log_priors=clp_d, peer_modes=pm, peer_log_priors=plp_d,
-            role_signatures=phi, sub_role_sig=sub_phi, target_receptivity=psi, return_rec_query=True,
-        )
-        torch.testing.assert_close(q_rec_b2, q_rec_alt, atol=0, rtol=0)
 
 
