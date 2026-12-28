@@ -478,6 +478,7 @@ def clear_event_cache() -> None:
         cidx._prefix_query_cache.clear()
         cidx._prefix_ptr_cache.clear()
         cidx._role_mem_cache.clear()
+        cidx._role_mem_bytes = 0
         cidx._prefix_bytes = 0
 
 
@@ -519,9 +520,11 @@ class CausalStreamIndex:
             self._prefix_query_cache: OrderedDict = OrderedDict()
             self._prefix_ptr_cache: OrderedDict = OrderedDict()
             self._role_mem_cache: OrderedDict = OrderedDict()
+            self._role_mem_bytes: int = 0
+            self.max_role_mem_bytes: int = 512 * 1024 * 1024
             self._prefix_bytes: int = 0
             self.max_prefix_cache: int = 512
-            self.max_prefix_bytes: int = 768 * 1024 * 1024
+            self.max_prefix_bytes: int = 1600 * 1024 * 1024
             quads = tkg.quadruples
 
             if not len(quads):
@@ -640,6 +643,24 @@ class CausalStreamIndex:
             (max_hist_snap + 1 - last_sr[out_sr]).clamp_min(1).to(dtype=torch.float32),
         )
 
+    def _get_cached_role_mem(self, rm_key: tuple[int, int], cacheable: bool):
+        if cacheable and rm_key in self._role_mem_cache:
+            self._role_mem_cache.move_to_end(rm_key)
+            return self._role_mem_cache[rm_key][0]
+        role_mem_cpu = self._build_out_of_window_role_mem(rm_key[0], rm_key[1])
+        if cacheable:
+            rm_bytes = _tensor_nbytes(role_mem_cpu)
+            if rm_bytes <= (self.max_role_mem_bytes // 2):
+                while self._role_mem_cache and (
+                    len(self._role_mem_cache) >= self.max_prefix_cache
+                    or (self._role_mem_bytes + rm_bytes > self.max_role_mem_bytes)
+                ):
+                    _, (_, old_rb) = self._role_mem_cache.popitem(last=False)
+                    self._role_mem_bytes = max(0, self._role_mem_bytes - old_rb)
+                self._role_mem_cache[rm_key] = (role_mem_cpu, rm_bytes)
+                self._role_mem_bytes = self._role_mem_bytes + rm_bytes
+        return role_mem_cpu
+
     @staticmethod
     def _top_k_per_group(group_ids: torch.Tensor, num_groups: int, rank_score: torch.Tensor, k: int) -> torch.Tensor:
         order_s = torch.argsort(rank_score, descending=True)
@@ -673,7 +694,7 @@ class CausalStreamIndex:
         *,
         max_same_poles: int = 84,
         max_cross_per_sub: int = 96,
-        hop1_cap: int = 28,
+        hop1_cap: int = 24,
         hop2_cap: int = 20,
     ):
         """Retrieve strictly causal (`<= max_hist_snap`) out-of-window (`< win_first_snap`) Same & Cross facts,
@@ -699,10 +720,21 @@ class CausalStreamIndex:
                 )
                 ptr_hit = self._prefix_ptr_cache.get(ptr_key)
                 if ptr_hit is not None and ptr_hit[0]() is pairs_dev:
-                    self._prefix_ptr_cache.move_to_end(ptr_key)
-                    return _DEFAULT_EVENT_CACHE._materialize_on_device(
-                        "prefix_ctx", (id(self), ptr_hit[1]), ptr_hit[2], dev, True
-                    )
+                    ck_ref = ptr_hit[1]
+                    q_hit = self._prefix_query_cache.get(ck_ref)
+                    if q_hit is not None:
+                        self._prefix_ptr_cache.move_to_end(ptr_key)
+                        self._prefix_query_cache.move_to_end(ck_ref)
+                        q_part_dev = _DEFAULT_EVENT_CACHE._materialize_on_device(
+                            "prefix_q", (id(self), ck_ref), q_hit[1], dev, True
+                        )
+                        rm_key = (int(max_hist_snap), int(win_first_snap))
+                        rm_cpu = self._get_cached_role_mem(rm_key, True)
+                        rm_dev = _DEFAULT_EVENT_CACHE._materialize_on_device(
+                            "prefix_rm", (id(self), rm_key), rm_cpu, dev, True
+                        )
+                        return (*q_part_dev, rm_dev)
+                    self._prefix_ptr_cache.pop(ptr_key, None)
 
             pairs_cpu = pairs_dev.detach().to(device="cpu", dtype=torch.int64).contiguous()
             sig_first = (int(pairs_cpu[0, 0].item()), int(pairs_cpu[0, 1].item())) if q_len else (-1, -1)
@@ -723,12 +755,18 @@ class CausalStreamIndex:
                 if hit is not None and torch.equal(hit[0], pairs_cpu):
                     self._prefix_query_cache.move_to_end(cache_key)
                     if ptr_key is not None:
-                        self._prefix_ptr_cache[ptr_key] = (weakref.ref(pairs_dev), cache_key, hit[1])
+                        self._prefix_ptr_cache[ptr_key] = (weakref.ref(pairs_dev), cache_key)
                         while len(self._prefix_ptr_cache) > self.max_prefix_cache:
                             self._prefix_ptr_cache.popitem(last=False)
-                    return _DEFAULT_EVENT_CACHE._materialize_on_device(
-                        "prefix_ctx", (id(self), cache_key), hit[1], dev, True
+                    q_part_dev = _DEFAULT_EVENT_CACHE._materialize_on_device(
+                        "prefix_q", (id(self), cache_key), hit[1], dev, True
                     )
+                    rm_key = (int(max_hist_snap), int(win_first_snap))
+                    rm_cpu = self._get_cached_role_mem(rm_key, True)
+                    rm_dev = _DEFAULT_EVENT_CACHE._materialize_on_device(
+                        "prefix_rm", (id(self), rm_key), rm_cpu, dev, True
+                    )
+                    return (*q_part_dev, rm_dev)
 
             r = self.num_rels
 
@@ -899,7 +937,7 @@ class CausalStreamIndex:
                                     if bool(vb_q.any()):
                                         valid_q_idx = torch.where(vb_q)[0]
                                         kp_q2 = self._top_k_per_group_lex(
-                                            loc_zrq[vb_q], len(act_zrq), lb_q[vb_q], cb_q[vb_q], 12
+                                            loc_zrq[vb_q], len(act_zrq), lb_q[vb_q], cb_q[vb_q], 8
                                         )
                                         sel_q2 = valid_q_idx[kp_q2]
                                         tr_q_sel = tr_zrq[sel_q2]
@@ -955,35 +993,31 @@ class CausalStreamIndex:
 
             # 3) Strictly OUT-OF-WINDOW (`last_sr < win_first_snap`) entity-role memberships across ALL entities:
             rm_key = (int(max_hist_snap), int(win_first_snap))
-            if cacheable and rm_key in self._role_mem_cache:
-                self._role_mem_cache.move_to_end(rm_key)
-                role_mem_cpu = self._role_mem_cache[rm_key]
-            else:
-                role_mem_cpu = self._build_out_of_window_role_mem(max_hist_snap, win_first_snap)
-                if cacheable:
-                    self._role_mem_cache[rm_key] = role_mem_cpu
-                    while len(self._role_mem_cache) > self.max_prefix_cache:
-                        self._role_mem_cache.popitem(last=False)
+            role_mem_cpu = self._get_cached_role_mem(rm_key, cacheable)
 
-            result_cpu = (same_cpu, cross_cpu, hop2_cpu, role_mem_cpu)
+            q_only_cpu = (same_cpu, cross_cpu, hop2_cpu)
             if cacheable:
-                res_bytes = _tensor_nbytes(result_cpu)
+                res_bytes = _tensor_nbytes(q_only_cpu)
                 if res_bytes <= (self.max_prefix_bytes // 2):
                     while self._prefix_query_cache and (
                         len(self._prefix_query_cache) >= self.max_prefix_cache
                         or (self._prefix_bytes + res_bytes > self.max_prefix_bytes)
                     ):
-                        _, old_entry = self._prefix_query_cache.popitem(last=False)
+                        old_ck, old_entry = self._prefix_query_cache.popitem(last=False)
                         self._prefix_bytes = max(0, self._prefix_bytes - _tensor_nbytes(old_entry[1]))
-                    self._prefix_query_cache[cache_key] = (pairs_cpu, result_cpu)
+                    self._prefix_query_cache[cache_key] = (pairs_cpu, q_only_cpu)
                     self._prefix_bytes = self._prefix_bytes + res_bytes
                     if ptr_key is not None:
-                        self._prefix_ptr_cache[ptr_key] = (weakref.ref(pairs_dev), cache_key, result_cpu)
-                        while len(self._prefix_ptr_cache) > len(self._prefix_query_cache):
+                        self._prefix_ptr_cache[ptr_key] = (weakref.ref(pairs_dev), cache_key)
+                        while len(self._prefix_ptr_cache) > self.max_prefix_cache:
                             self._prefix_ptr_cache.popitem(last=False)
-            return _DEFAULT_EVENT_CACHE._materialize_on_device(
-                "prefix_ctx", (id(self), cache_key), result_cpu, dev, cacheable
+            q_part_dev = _DEFAULT_EVENT_CACHE._materialize_on_device(
+                "prefix_q", (id(self), cache_key), q_only_cpu, dev, cacheable
             )
+            rm_dev = _DEFAULT_EVENT_CACHE._materialize_on_device(
+                "prefix_rm", (id(self), rm_key), role_mem_cpu, dev, cacheable
+            )
+            return (*q_part_dev, rm_dev)
 
 
 _TKG_CAUSAL_INDEX_CACHE: OrderedDict = OrderedDict()
@@ -1094,15 +1128,7 @@ def causal_prefix_role_memberships(snapshots, device):
     with torch.inference_mode(False):
         cacheable = not torch.is_inference_mode_enabled()
         rm_key = (int(max_hist_snap), int(win_first_snap))
-        if cacheable and rm_key in cidx._role_mem_cache:
-            cidx._role_mem_cache.move_to_end(rm_key)
-            role_mem_cpu = cidx._role_mem_cache[rm_key]
-        else:
-            role_mem_cpu = cidx._build_out_of_window_role_mem(int(max_hist_snap), int(win_first_snap))
-            if cacheable:
-                cidx._role_mem_cache[rm_key] = role_mem_cpu
-                while len(cidx._role_mem_cache) > cidx.max_prefix_cache:
-                    cidx._role_mem_cache.popitem(last=False)
+        role_mem_cpu = cidx._get_cached_role_mem(rm_key, cacheable)
         return _DEFAULT_EVENT_CACHE._materialize_on_device(
             "prefix_rm", (id(cidx), rm_key), role_mem_cpu, device, cacheable
         )
@@ -1114,7 +1140,7 @@ def causal_prefix_context(
     *,
     max_same_poles: int = 84,
     max_cross_per_sub: int = 96,
-    hop1_cap: int = 28,
+    hop1_cap: int = 24,
     hop2_cap: int = 20,
 ):
     """Return strictly causal prefix context for `snapshots` when backed by a `TemporalKnowledgeGraph`, else `None`."""

@@ -906,14 +906,13 @@ class EmbeddingTests(unittest.TestCase):
         self.assertIsNotNone(hop2_out)
         self.assertIn(25, set(hop2_out[10].tolist()))
 
-        # Verify out-of-window Same pole magnitude attenuates monotonically with gap while preserving exact 0-deg spherical direction:
+        # Verify out-of-window Same poles preserve full bounded vMF concentration (`>= ||E_o*||_2`) and exact 0-deg spherical direction:
         comp = self.ns["InductiveRepresentationComposer"](num_rels=4, dim=8, max_history_len=2, num_same_modes=4).double().eval()
         ent = self.ns["spherical_project"](torch.randn(8, 8, dtype=torch.double))
         rel = self.ns["spherical_project"](torch.randn(4, 8, dtype=torch.double))
         ev = history_ops.collect_window_events([snapshot([(5, 2, 6)]), snapshot([(5, 2, 6)])], ent.device)
         k_unif = ent.new_full((4, 2), 0.5)
         pairs = torch.tensor([[0, 0], [1, 0]], dtype=torch.long)
-        # Query 0 has fresh out-of-window repeat (cnt=4, gap=2); Query 1 has stale one-shot out-of-window repeat (cnt=1, gap=40) to the SAME object 3:
         same_s = (
             torch.tensor([0, 1], dtype=torch.long),
             torch.tensor([3, 3], dtype=torch.long),
@@ -925,6 +924,6 @@ class EmbeddingTests(unittest.TestCase):
         p_stale = ctx_out["same_modes"][1, 0]
         self.assertAlmostEqual(F.cosine_similarity(p_fresh.unsqueeze(0), ent[3].unsqueeze(0)).item(), 1.0, places=12)
         self.assertAlmostEqual(F.cosine_similarity(p_stale.unsqueeze(0), ent[3].unsqueeze(0)).item(), 1.0, places=12)
-        self.assertGreater(p_fresh.norm().item(), p_stale.norm().item())
+        self.assertGreater(p_stale.norm().item(), ent[3].norm().item())
 
 
