@@ -1042,4 +1042,59 @@ class EmbeddingTests(unittest.TestCase):
         src_gc = torch.tensor([1, 3, 2, 0, 1], dtype=torch.long)
         self.assertTrue(torch.autograd.gradcheck(lambda w, t: pool_fn.apply(w, t, dst_gc, src_gc, 3), (w_gc, t_gc)))
 
+    def test_powerlaw_horizon_phase_and_discontinuous_partner_facets(self):
+        from datasets import Quadruple, TemporalKnowledgeGraph
+        # 1) Mechanism 1: At extreme ICEWS-scale out-of-window gaps (`gap = 240`, `15x` beyond `K = 16`),
+        # `repeat_out_window` retains strong non-vanishing `activity` & `sr_persist` distinct from `new_tail` (`== 0`),
+        # while rotating smoothly from `tail_lag` (`gap = 17`) toward `far_lag_emb` (`gap = 240`):
+        comp = self.ns["InductiveRepresentationComposer"](num_rels=4, dim=8, max_history_len=16, num_same_modes=4).double().eval()
+        ent = self.ns["spherical_project"](torch.randn(10, 8, dtype=torch.double))
+        rel = self.ns["spherical_project"](torch.randn(4, 8, dtype=torch.double))
+        snaps_16 = [snapshot([(7, 2, 8)]) for _ in range(16)]
+        ev_16 = history_ops.collect_window_events(snaps_16, ent.device)
+        k_unif = ent.new_full((4, 16), 1.0 / 16.0)
+        pairs_3 = torch.tensor([[0, 0], [1, 0], [2, 0]], dtype=torch.long)
+        same_long = (
+            torch.tensor([0, 1], dtype=torch.long),
+            torch.tensor([3, 3], dtype=torch.long),
+            torch.tensor([2.0, 2.0]),
+            torch.tensor([17.0, 240.0]),
+        )
+        ctx_l, act_l = comp._contexts(ent, rel, k_unif, ev_16, pairs_3, causal_prefix=(same_long, None, None, None))
+        far_norm = comp.far_lag_emb.norm().item()
+        self.assertGreater(act_l[0].norm().item(), 0.25 * far_norm)
+        self.assertGreater(act_l[1].norm().item(), 0.25 * far_norm)
+        torch.testing.assert_close(act_l[2], torch.zeros_like(act_l[2]), atol=0, rtol=0)
+        self.assertFalse(torch.allclose(act_l[0], act_l[1]))
+        self.assertGreater(ctx_l["sr_persist"][1].norm().item(), 0.0)
+        torch.testing.assert_close(ctx_l["sr_persist"][2], torch.zeros_like(ctx_l["sr_persist"][2]), atol=0, rtol=0)
+
+        # 2) Mechanism 2: Discontinuous subjects `0` and `1` are 100% absent from the `L = 2` local window `[t=1, t=2]`,
+        # share identical initial point embeddings AND identical historical role `1` at `t=0`, differing ONLY in their `t=0` partner (`4` vs `5`):
+        quads = [
+            Quadruple(0, 1, 4, 0),
+            Quadruple(0, 2, 6, 0),
+            Quadruple(1, 1, 5, 0),
+            Quadruple(1, 2, 6, 0),
+            Quadruple(7, 0, 8, 1),
+            Quadruple(7, 0, 9, 2),
+            Quadruple(0, 0, 4, 3),
+            Quadruple(1, 0, 5, 3),
+            Quadruple(0, 2, 6, 3),
+        ]
+        tkg = TemporalKnowledgeGraph(quadruples=quads, num_nodes=10, num_rels=3, add_inverse=True)
+        model = self.ns["Model"](10, 6, 8, L=2, max_global_len=2, dropout=0.0).double().eval()
+        with torch.no_grad():
+            w_init = model.entity_table.weight.detach().clone()
+            w_tie = torch.cat((w_init[:1], w_init[:1], w_init[2:]), dim=0)
+            model.load_state_dict({"entity_table.weight": w_tie}, strict=False)
+        snaps = [tkg.get_snapshot(1), tkg.get_snapshot(2)]
+        q_test = torch.tensor([[0, 0, 4, 3], [1, 0, 5, 3], [0, 2, 6, 3]], dtype=torch.long)
+        model(snaps, q_test, [1, 2], 3, snaps, [1, 2], _capture_qualitative=True)
+        q_subs = model.last_auxiliary["_qual_q_sub_state"]
+        # Both stay strictly on S_d (`norm == sqrt(8)`), differentiate partner `4` vs `5`, and differentiate query relation `0` vs `2`!
+        torch.testing.assert_close(q_subs.norm(dim=-1), q_subs.new_full((3,), 8.0 ** 0.5))
+        self.assertFalse(torch.allclose(q_subs[0], q_subs[1]))
+        self.assertFalse(torch.allclose(q_subs[0], q_subs[2]))
+
 

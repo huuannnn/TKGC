@@ -885,6 +885,7 @@ class CausalStreamIndex:
                         e1_s_id = u_subs[e1_u]
 
                         u_z, e1_z_inv = torch.unique(e1_z, return_inverse=True)
+                        e1_gap_f = (max_hist_snap + 1 - e1_l).clamp_min(1).to(dtype=torch.float32)
                         st_z, dg_z = self.sub_starts[u_z], self.sub_deg[u_z]
                         act_z = torch.where(dg_z > 0)[0]
                         if len(act_z):
@@ -989,7 +990,7 @@ class CausalStreamIndex:
                                     e1_r,
                                     e1_z_inv,
                                     e1_s_id,
-                                    (max_hist_snap + 1 - e1_l).clamp_min(1).to(dtype=torch.float32),
+                                    e1_gap_f,
                                     len(u_z),
                                     h2_z_fin,
                                     h2_r_fin,
@@ -997,7 +998,28 @@ class CausalStreamIndex:
                                     (max_hist_snap + 1 - h2_l_fin).clamp_min(1).to(dtype=torch.float32),
                                     z_true_deg,
                                     n_blind_h2,
+                                    u_z,
                                 )
+                        if hop2_cpu is None:
+                            empty_i64 = e1_u.new_empty(0)
+                            empty_f32 = e1_gap_f.new_empty(0)
+                            hop2_cpu = (
+                                len(u_subs),
+                                q_sub_inv,
+                                e1_u,
+                                e1_r,
+                                e1_z_inv,
+                                e1_s_id,
+                                e1_gap_f,
+                                len(u_z),
+                                empty_i64,
+                                empty_i64,
+                                empty_i64,
+                                empty_f32,
+                                torch.zeros(len(u_z), dtype=torch.int64),
+                                0,
+                                u_z,
+                            )
 
             # 3) Strictly OUT-OF-WINDOW (`last_sr < win_first_snap`) entity-role memberships across ALL entities:
             rm_key = (int(max_hist_snap), int(win_first_snap))
@@ -1081,7 +1103,25 @@ def build_in_window_hop2(
         in_z = u_z[pos_z] == tr_sub
         cand2 = torch.where(in_z)[0]
         if not cand2.numel():
-            return None
+            empty_i64 = e1_u.new_empty(0)
+            empty_f32 = e1_gap.new_empty(0)
+            return (
+                len(u_subs),
+                q_sub_inv,
+                e1_u,
+                e1_r,
+                e1_z_inv,
+                e1_s_id,
+                e1_gap,
+                len(u_z),
+                empty_i64,
+                empty_i64,
+                empty_i64,
+                empty_f32,
+                torch.zeros(len(u_z), dtype=torch.long, device=e1_u.device),
+                0,
+                u_z,
+            )
         h2_z = pos_z[cand2]
         z_true_deg = group_counts(h2_z, len(u_z))
         kp2 = CausalStreamIndex._top_k_per_group_lex(h2_z, len(u_z), -tr_gap[cand2], tr_cnt[cand2], hop2_cap)
@@ -1100,6 +1140,8 @@ def build_in_window_hop2(
             obj_ids[sel2],
             tr_gap[sel2],
             z_true_deg,
+            int(len(kp2)),
+            u_z,
         )
 
 
