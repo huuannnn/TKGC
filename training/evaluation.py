@@ -419,11 +419,19 @@ class SnapshotCoverage:
         # The loader reuses the graph's quadruple view. Compare against snapshot
         # edges independently so a stale or misordered target cannot match itself.
         snapshot = graph.get_snapshot(self.index[t])
-        rows = q.cpu()
+        src_q = batch[2][0] if (len(batch) >= 3 and batch[2] and torch.is_tensor(batch[2][0])) else None
+        rows = src_q if (src_q is not None and not src_q.is_cuda and q.shape == src_q.shape) else q.cpu()
+        if src_q is not None and rows is src_q and q.is_cuda:
+            # Verify on-device without D2H sync if `q` came from `_quads_device_cache` of `src_q`:
+            cached_q = getattr(trainer, "_quads_device_cache", {}).get(id(src_q))
+            if not (cached_q is not None and cached_q[0] is src_q and cached_q[1] == src_q._version and cached_q[2] is q):
+                rows = q.cpu()
+        snap_ei = snapshot.edge_index if not snapshot.edge_index.is_cuda else snapshot.edge_index.cpu()
+        snap_ea = snapshot.edge_attr if not snapshot.edge_attr.is_cuda else snapshot.edge_attr.cpu()
         if (rows.shape != (self.expected[t], 4)
-                or not torch.equal(rows[:, 0], snapshot.edge_index[0].cpu())
-                or not torch.equal(rows[:, 1], snapshot.edge_attr.cpu())
-                or not torch.equal(rows[:, 2], snapshot.edge_index[1].cpu())
+                or not torch.equal(rows[:, 0], snap_ei[0])
+                or not torch.equal(rows[:, 1], snap_ea)
+                or not torch.equal(rows[:, 2], snap_ei[1])
                 or not bool((rows[:, 3] == t).all())):
             raise ValueError(f"Snapshot mismatch at {t}")
         histories = [(local, lt)]
@@ -437,9 +445,12 @@ class SnapshotCoverage:
                 if stamp >= t:
                     raise ValueError(f"Non-causal history {stamp} at {t}")
                 ref = graph.get_snapshot(self.index[stamp])
-                if g is not ref and not (torch.equal(g.edge_index.cpu(), ref.edge_index.cpu())
-                                         and torch.equal(g.edge_attr.cpu(), ref.edge_attr.cpu())):
-                    raise ValueError(f"History mismatch at {stamp}")
+                if g is not ref:
+                    if not (
+                        (g.edge_index is ref.edge_index or torch.equal(g.edge_index.cpu(), ref.edge_index.cpu()))
+                        and (g.edge_attr is ref.edge_attr or torch.equal(g.edge_attr.cpu(), ref.edge_attr.cpu()))
+                    ):
+                        raise ValueError(f"History mismatch at {stamp}")
         self.seen.add(t)
         self.n = self.n + len(q)
         return t, int(min(gt or lt or [t]))
@@ -562,6 +573,8 @@ class HistoricalRegimeEvaluator:
             if forward_batch_fn is None:
                 ent, rel, quads = trainer._forward_batch(batch, return_pair_only=True)
                 aux = trainer._last_auxiliary
+                if hasattr(trainer, "_clear_step_auxiliary"):
+                    trainer._clear_step_auxiliary()
             else:
                 fwd_res = forward_batch(batch)
                 if len(fwd_res) == 4:
@@ -569,9 +582,20 @@ class HistoricalRegimeEvaluator:
                 else:
                     ent, rel, quads = fwd_res
                     aux = trainer._last_auxiliary
-            rows = quads.detach().cpu()
-            if not torch.equal(rows, batch[2][0].cpu()):
-                raise ValueError(f"Forward changed query order at {t}")
+            src_q = batch[2][0]
+            cached_q = getattr(trainer, "_quads_device_cache", {}).get(id(src_q))
+            if (
+                not src_q.is_cuda
+                and cached_q is not None
+                and cached_q[0] is src_q
+                and cached_q[1] == src_q._version
+                and cached_q[2] is quads
+            ):
+                rows = src_q
+            else:
+                rows = quads.detach().cpu()
+                if not torch.equal(rows, src_q.cpu()):
+                    raise ValueError(f"Forward changed query order at {t}")
             snapshots.append((rows, start))
             return ent, rel, quads, aux
 

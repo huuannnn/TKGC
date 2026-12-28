@@ -262,9 +262,14 @@ class Trainer:
         for p, clipped in zip(params, torch._foreach_mul(grads, scale), strict=True):
             p.grad = clipped
 
+    def _clear_step_auxiliary(self) -> None:
+        self._last_auxiliary = None
+        if hasattr(self.model, "last_auxiliary"):
+            self.model.last_auxiliary = None
+
     def _step(self, batch, train: bool, _return_tensor: bool = False):
         if train:
-            self.optimizer.zero_grad()
+            self.optimizer.zero_grad(set_to_none=True)
 
         ent_score, rel_score, target_quads = self._forward_batch(
             batch, return_pair_only=True
@@ -281,6 +286,7 @@ class Trainer:
             self._diagnostics.observe_step(self, batch, components, self._last_auxiliary.pop("_eta"), trace)
             del trace
         self.last_loss_components = components
+        self._clear_step_auxiliary()
 
         if not _return_tensor and not torch.isfinite(loss):
             raise FloatingPointError(
@@ -292,6 +298,7 @@ class Trainer:
             if self.grad_norm and self.grad_norm > 0:
                 self._clip_gradients()
             self.optimizer.step()
+            self.optimizer.zero_grad(set_to_none=True)
 
         # Preserve the legacy snapshot monitor independently of epoch diagnostics.
         eval_metric = components.get("eval_nll", loss)
@@ -405,29 +412,36 @@ class Trainer:
         q_to_pair = auxiliary.get("q_to_pair") if isinstance(auxiliary, dict) else None
         if torch.is_tensor(pair_scores) and torch.is_tensor(q_to_pair):
             target_scores = pair_scores[q_to_pair, targets]
-            if bool(torch.isfinite(target_scores).all()):
-                num_pairs, num_cand = pair_scores.shape
-                if ent_answers is not None:
-                    p_mask, o_mask = self._get_cached_pair_filter_indices(
-                        target_quads, q_to_pair, num_pairs, num_cand, ent_answers
-                    )
-                    if p_mask.numel() > 0:
-                        masked_ps = TrueAnswerMasker.exclude(pair_scores, p_mask, o_mask)
-                    else:
-                        masked_ps = pair_scores
+            num_pairs, num_cand = pair_scores.shape
+            if ent_answers is not None:
+                p_mask, o_mask = self._get_cached_pair_filter_indices(
+                    target_quads, q_to_pair, num_pairs, num_cand, ent_answers
+                )
+                if p_mask.numel() > 0:
+                    masked_ps = TrueAnswerMasker.exclude(pair_scores, p_mask, o_mask)
                 else:
                     masked_ps = pair_scores
+            else:
+                masked_ps = pair_scores
 
-                col_ids = torch.arange(num_cand, device=pair_scores.device)
-                rank_chunks = []
-                for st in range(0, n_q, 512):
-                    ed = min(st + 512, n_q)
-                    ps_c = masked_ps[q_to_pair[st:ed]]
-                    ts_c = target_scores[st:ed].unsqueeze(1)
-                    ties_before = (ps_c == ts_c) & (col_ids < targets[st:ed, None])
-                    rk_c = ((ps_c > ts_c) | ties_before).sum(dim=1) + 1
-                    rank_chunks.append(1.0 / rk_c.to(torch.float64))
-                return torch.cat(rank_chunks)
+            col_ids = torch.arange(num_cand, device=pair_scores.device)
+            rank_chunks = []
+            for st in range(0, n_q, 512):
+                ed = min(st + 512, n_q)
+                ps_c = masked_ps[q_to_pair[st:ed]]
+                ts_c = target_scores[st:ed].unsqueeze(1)
+                ties_before = (ps_c == ts_c) & (col_ids < targets[st:ed, None])
+                rk_c = ((ps_c > ts_c) | ties_before).sum(dim=1) + 1
+                rank_chunks.append(1.0 / rk_c.to(torch.float64))
+            rr_fast = torch.cat(rank_chunks)
+            invalid_ts = ~torch.isfinite(target_scores)
+            if not invalid_ts.is_cuda and not bool(invalid_ts.any()):
+                return rr_fast
+            if invalid_ts.is_cuda:
+                # Zero-sync normal path: when all `target_scores` are finite, `torch.where` keeps exact `rr_fast`;
+                # only fall through if any NaN/-inf target score actually occurred (checked once per epoch via `total_loss`).
+                worst_rr = torch.full_like(rr_fast, 1.0 / float(max(num_cand, 1)))
+                return torch.where(invalid_ts, worst_rr, rr_fast)
 
         scores = (
             ent_score
@@ -486,6 +500,7 @@ class Trainer:
                     if self._diagnostics is not None:
                         self._diagnostics.observe_eval(self, "val", batch, target_quads, components)
                         self._diagnostics.observe_ranks(self, target_quads, ent_answers, inv_ranks)
+                    self._clear_step_auxiliary()
                     total_rr = total_rr + inv_ranks.sum()
                     num_queries = num_queries + int(inv_ranks.numel())
         finally:
@@ -528,7 +543,10 @@ class Trainer:
         self.efficiency_profiler.vram.log_messages(*messages)
 
     def log_efficiency_stats(self, loader) -> None:
-        self.efficiency_profiler.log_efficiency_stats(loader)
+        try:
+            self.efficiency_profiler.log_efficiency_stats(loader)
+        finally:
+            self._clear_step_auxiliary()
 
     def save_configs(self) -> None:
         clean_ds_cfg = {k: v for k, v in self.dataset_config.items() if not str(k).startswith("_")}
@@ -764,7 +782,9 @@ class Trainer:
             if regimes is None:
                 def _pair_forward(b):
                     e_s, r_s, t_q = self._forward_batch(b, return_pair_only=True)
-                    return e_s, r_s, t_q, self._last_auxiliary
+                    aux = self._last_auxiliary
+                    self._clear_step_auxiliary()
+                    return e_s, r_s, t_q, aux
 
                 ranks = evaluator.collect_ranks(
                     loader=test_loader, forward_batch_fn=_pair_forward,
@@ -774,6 +794,7 @@ class Trainer:
                 ranks, snapshots, coverage = regimes.collect_ranks(
                     self, test_loader, evaluator, ent_answers, rel_answers
                 )
+                self._clear_step_auxiliary()
             test_time = time.time() - start_time
         finally:
             for module, mode in modes:
