@@ -324,6 +324,8 @@ def evaluate_trained_checkpoint_proofs(
             d_kw["same_modes"] = None
             d_kw["cross_modes"] = None
             d_kw["peer_modes"] = None
+            d_kw.pop("peer_ent_modes", None)
+            d_kw.pop("peer_ent_mass", None)
             prev_mp_flag = getattr(dec, "use_multi_pole_vmf", True)
             prev_cm_flag = getattr(dec, "use_cross_modes", False)
             try:
