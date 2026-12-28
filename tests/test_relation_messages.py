@@ -889,3 +889,42 @@ class EmbeddingTests(unittest.TestCase):
         q_rec_same_rel, _ = dec._inductive_rec_query(rel[[0, 0]], temp[[0, 0]], has_rec_space=True)
         torch.testing.assert_close(q_rec_same_rel[0], q_rec_same_rel[1], atol=0, rtol=0)
 
+    def test_query_guided_hop2_recalls_target_beyond_hub_cap_and_decays_stale_same_poles(self):
+        from datasets import Quadruple, TemporalKnowledgeGraph
+        # Hub bridge z=1 has 10 fresh edges on unrelated rel 1 at t=1 `(1, 1, 10..19)`, and 1 older edge on queried rel 0 `(1, 0, 25)` at t=0.
+        # Subject 0 connects to bridge 1 via `(0, 1, 1)` at t=1. Query at t=2 asks `(0, 0, ?)` with `hop2_cap=4`:
+        # Blind `hop2_cap=4` would only keep 4 of the t=1 rel-1 edges and drop target 25, whereas query-guided `(z, r_q)` recovers target 25!
+        quads = [Quadruple(1, 0, 25, 0)] + [Quadruple(1, 1, 10 + k, 1) for k in range(10)] + [
+            Quadruple(0, 1, 1, 1),
+            Quadruple(0, 0, 25, 2),
+        ]
+        tkg = TemporalKnowledgeGraph(quadruples=quads, num_nodes=30, num_rels=2, add_inverse=False)
+        cidx = history_ops.CausalStreamIndex(tkg)
+        _, _, hop2_out, _ = cidx.query_causal_prefix(
+            torch.tensor([[0, 0]], dtype=torch.long), max_hist_snap=1, win_first_snap=1, hop1_cap=4, hop2_cap=4
+        )
+        self.assertIsNotNone(hop2_out)
+        self.assertIn(25, set(hop2_out[10].tolist()))
+
+        # Verify out-of-window Same pole magnitude attenuates monotonically with gap while preserving exact 0-deg spherical direction:
+        comp = self.ns["InductiveRepresentationComposer"](num_rels=4, dim=8, max_history_len=2, num_same_modes=4).double().eval()
+        ent = self.ns["spherical_project"](torch.randn(8, 8, dtype=torch.double))
+        rel = self.ns["spherical_project"](torch.randn(4, 8, dtype=torch.double))
+        ev = history_ops.collect_window_events([snapshot([(5, 2, 6)]), snapshot([(5, 2, 6)])], ent.device)
+        k_unif = ent.new_full((4, 2), 0.5)
+        pairs = torch.tensor([[0, 0], [1, 0]], dtype=torch.long)
+        # Query 0 has fresh out-of-window repeat (cnt=4, gap=2); Query 1 has stale one-shot out-of-window repeat (cnt=1, gap=40) to the SAME object 3:
+        same_s = (
+            torch.tensor([0, 1], dtype=torch.long),
+            torch.tensor([3, 3], dtype=torch.long),
+            torch.tensor([4.0, 1.0]),
+            torch.tensor([2.0, 40.0]),
+        )
+        ctx_out, _ = comp._contexts(ent, rel, k_unif, ev, pairs, causal_prefix=(same_s, None, None, None))
+        p_fresh = ctx_out["same_modes"][0, 0]
+        p_stale = ctx_out["same_modes"][1, 0]
+        self.assertAlmostEqual(F.cosine_similarity(p_fresh.unsqueeze(0), ent[3].unsqueeze(0)).item(), 1.0, places=12)
+        self.assertAlmostEqual(F.cosine_similarity(p_stale.unsqueeze(0), ent[3].unsqueeze(0)).item(), 1.0, places=12)
+        self.assertGreater(p_fresh.norm().item(), p_stale.norm().item())
+
+

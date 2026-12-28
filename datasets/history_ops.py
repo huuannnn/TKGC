@@ -660,7 +660,7 @@ class CausalStreamIndex:
         *,
         max_same_poles: int = 84,
         max_cross_per_sub: int = 96,
-        hop1_cap: int = 20,
+        hop1_cap: int = 28,
         hop2_cap: int = 20,
     ):
         """Retrieve strictly causal (`<= max_hist_snap`) out-of-window (`< win_first_snap`) Same & Cross facts,
@@ -853,6 +853,64 @@ class CausalStreamIndex:
                                 kp_2 = self._top_k_per_group_lex(
                                     h2_z, len(u_z), h2_l, h2_c, hop2_cap
                                 )
+                                h2_z_blind = h2_z[kp_2]
+                                h2_r_blind = self.tr_r[h2_tr[kp_2]]
+                                h2_o_blind = self.tr_o[h2_tr[kp_2]]
+                                h2_l_blind = h2_l[kp_2]
+
+                                # Query-relation-guided 2nd hop `(z, r_q, o)`: look up `(z, r_q)` directly in `self.u_sr`
+                                # so high-degree hub bridges `z` do not drop targets matching the queried relation `r_q`!
+                                q_perm_h = torch.argsort(q_sub_inv)
+                                qu_h_sorted = q_sub_inv[q_perm_h]
+                                e1_hit_q, pos_qh = expand_ranges(qu_h_sorted, e1_u)
+                                if len(e1_hit_q) and len(self.u_sr):
+                                    q_for_e1 = q_perm_h[pos_qh]
+                                    rq_for_e1 = pairs_cpu[q_for_e1, 1]
+                                    z_idx_for_e1 = e1_z_inv[e1_hit_q]
+                                    u_zr_keys = torch.unique(z_idx_for_e1.to(torch.int64) * r + rq_for_e1.to(torch.int64))
+                                    zr_z_idx = u_zr_keys // r
+                                    zr_rq = u_zr_keys % r
+                                    zr_sr_key = u_z[zr_z_idx] * r + zr_rq
+                                    pos_zrq = torch.searchsorted(self.u_sr, zr_sr_key).clamp_max(len(self.u_sr) - 1)
+                                    hit_zrq = (self.u_sr[pos_zrq] == zr_sr_key) & (self.sr_first_snap[pos_zrq] <= max_hist_snap)
+                                    act_zrq = torch.where(hit_zrq)[0]
+                                else:
+                                    act_zrq = torch.empty(0, dtype=torch.int64)
+
+                                if len(act_zrq):
+                                    st_zrq = self.sr_starts[pos_zrq[act_zrq]]
+                                    dg_zrq = self.sr_deg[pos_zrq[act_zrq]]
+                                    loc_zrq = torch.repeat_interleave(torch.arange(len(act_zrq)), dg_zrq)
+                                    tr_zrq = st_zrq[loc_zrq] + (torch.arange(len(loc_zrq)) - (dg_zrq.cumsum(0) - dg_zrq)[loc_zrq])
+                                    vb_q, cb_q, lb_q = self._triple_stats_through(tr_zrq, max_hist_snap)
+                                    if bool(vb_q.any()):
+                                        valid_q_idx = torch.where(vb_q)[0]
+                                        kp_q2 = self._top_k_per_group_lex(
+                                            loc_zrq[vb_q], len(act_zrq), lb_q[vb_q], cb_q[vb_q], 12
+                                        )
+                                        sel_q2 = valid_q_idx[kp_q2]
+                                        tr_q_sel = tr_zrq[sel_q2]
+                                        z_q_sel = zr_z_idx[act_zrq[loc_zrq[sel_q2]]]
+                                        r_q_sel = self.tr_r[tr_q_sel]
+                                        o_q_sel = self.tr_o[tr_q_sel]
+                                        l_q_sel = lb_q[sel_q2]
+
+                                        cat_z = torch.cat((h2_z_blind, z_q_sel), dim=0)
+                                        cat_r = torch.cat((h2_r_blind, r_q_sel), dim=0)
+                                        cat_o = torch.cat((h2_o_blind, o_q_sel), dim=0)
+                                        cat_l = torch.cat((h2_l_blind, l_q_sel), dim=0)
+                                        zro_key = (cat_z.to(torch.int64) * r + cat_r.to(torch.int64)) * n_nodes_i64 + cat_o.to(torch.int64)
+                                        _, zro_inv = torch.unique(zro_key, return_inverse=True)
+                                        kp_dedup = self._top_k_per_group(zro_inv, int(zro_inv.amax().item()) + 1, cat_l.to(torch.float32), 1)
+                                        h2_z_fin = cat_z[kp_dedup]
+                                        h2_r_fin = cat_r[kp_dedup]
+                                        h2_o_fin = cat_o[kp_dedup]
+                                        h2_l_fin = cat_l[kp_dedup]
+                                    else:
+                                        h2_z_fin, h2_r_fin, h2_o_fin, h2_l_fin = h2_z_blind, h2_r_blind, h2_o_blind, h2_l_blind
+                                else:
+                                    h2_z_fin, h2_r_fin, h2_o_fin, h2_l_fin = h2_z_blind, h2_r_blind, h2_o_blind, h2_l_blind
+
                                 hop2_cpu = (
                                     len(u_subs),
                                     q_sub_inv,
@@ -862,10 +920,10 @@ class CausalStreamIndex:
                                     e1_s_id,
                                     (max_hist_snap + 1 - e1_l).clamp_min(1).to(dtype=torch.float32),
                                     len(u_z),
-                                    h2_z[kp_2],
-                                    self.tr_r[h2_tr[kp_2]],
-                                    self.tr_o[h2_tr[kp_2]],
-                                    (max_hist_snap + 1 - h2_l[kp_2]).clamp_min(1).to(dtype=torch.float32),
+                                    h2_z_fin,
+                                    h2_r_fin,
+                                    h2_o_fin,
+                                    (max_hist_snap + 1 - h2_l_fin).clamp_min(1).to(dtype=torch.float32),
                                     z_true_deg,
                                 )
 
@@ -1023,7 +1081,7 @@ def causal_prefix_context(
     *,
     max_same_poles: int = 84,
     max_cross_per_sub: int = 96,
-    hop1_cap: int = 20,
+    hop1_cap: int = 28,
     hop2_cap: int = 20,
 ):
     """Return strictly causal prefix context for `snapshots` when backed by a `TemporalKnowledgeGraph`, else `None`."""
