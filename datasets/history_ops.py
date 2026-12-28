@@ -696,6 +696,8 @@ class CausalStreamIndex:
         max_cross_per_sub: int = 96,
         hop1_cap: int = 24,
         hop2_cap: int = 20,
+        guided_hop2_cap: Optional[int] = None,
+        max_rels_per_pair: int = 2,
     ):
         """Retrieve strictly causal (`<= max_hist_snap`) out-of-window (`< win_first_snap`) Same & Cross facts,
         2-hop relational paths `(s, r1, z) -> (z, r2, o)`, and cumulative entity-role profiles on `pairs_dev.device`.
@@ -704,6 +706,8 @@ class CausalStreamIndex:
         with torch.inference_mode(False):
             dev = pairs_dev.device
             q_len = int(len(pairs_dev))
+            g_h2_cap = int(hop2_cap if guided_hop2_cap is None else guided_hop2_cap)
+            pair_rel_cap = max(1, int(max_rels_per_pair))
             cacheable = not torch.is_inference_mode_enabled() and not torch.is_inference(pairs_dev)
             ptr_key = None
             if cacheable:
@@ -714,6 +718,8 @@ class CausalStreamIndex:
                     int(max_cross_per_sub),
                     int(hop1_cap),
                     int(hop2_cap),
+                    g_h2_cap,
+                    pair_rel_cap,
                     id(pairs_dev),
                     pairs_dev._version,
                     q_len,
@@ -746,6 +752,8 @@ class CausalStreamIndex:
                 int(max_cross_per_sub),
                 int(hop1_cap),
                 int(hop2_cap),
+                g_h2_cap,
+                pair_rel_cap,
                 q_len,
                 sig_first,
                 sig_last,
@@ -834,7 +842,7 @@ class CausalStreamIndex:
                             # Deduplicate up to 2 freshest relations per `(subject, partner)` so chatty CAMEO pairs do not crowd out distinct partners:
                             _, uo_inv = torch.unique(cu_all * n_nodes_i64 + co_raw, return_inverse=True)
                             kp_uo = self._top_k_per_group_lex(
-                                uo_inv, int(uo_inv.amax().item()) + 1, cl_all, cc_all, 2
+                                uo_inv, int(uo_inv.amax().item()) + 1, cl_all, cc_all, pair_rel_cap
                             )
                             cu_d = cu_all[kp_uo]
                             ctr_d = ctr_all[kp_uo]
@@ -861,7 +869,7 @@ class CausalStreamIndex:
                         h1_z_raw = self.tr_o[h1_tr]
                         _, uz1_inv = torch.unique(h1_u * n_nodes_i64 + h1_z_raw, return_inverse=True)
                         kp_uz1 = self._top_k_per_group_lex(
-                            uz1_inv, int(uz1_inv.amax().item()) + 1, h1_l, h1_c, 2
+                            uz1_inv, int(uz1_inv.amax().item()) + 1, h1_l, h1_c, pair_rel_cap
                         )
                         h1_u = h1_u[kp_uz1]
                         h1_tr = h1_tr[kp_uz1]
@@ -895,7 +903,7 @@ class CausalStreamIndex:
                                 h2_o_raw = self.tr_o[h2_tr]
                                 _, zo2_inv = torch.unique(h2_z_all * n_nodes_i64 + h2_o_raw, return_inverse=True)
                                 kp_zo2 = self._top_k_per_group_lex(
-                                    zo2_inv, int(zo2_inv.amax().item()) + 1, h2_l, h2_c, 2
+                                    zo2_inv, int(zo2_inv.amax().item()) + 1, h2_l, h2_c, pair_rel_cap
                                 )
                                 h2_z = h2_z_all[kp_zo2]
                                 h2_tr = h2_tr[kp_zo2]
@@ -937,7 +945,7 @@ class CausalStreamIndex:
                                     if bool(vb_q.any()):
                                         valid_q_idx = torch.where(vb_q)[0]
                                         kp_q2 = self._top_k_per_group_lex(
-                                            loc_zrq[vb_q], len(act_zrq), lb_q[vb_q], cb_q[vb_q], 12
+                                            loc_zrq[vb_q], len(act_zrq), lb_q[vb_q], cb_q[vb_q], g_h2_cap
                                         )
                                         sel_q2 = valid_q_idx[kp_q2]
                                         tr_q_sel = tr_zrq[sel_q2]
@@ -1142,6 +1150,8 @@ def causal_prefix_context(
     max_cross_per_sub: int = 96,
     hop1_cap: int = 28,
     hop2_cap: int = 20,
+    guided_hop2_cap: Optional[int] = None,
+    max_rels_per_pair: int = 2,
 ):
     """Return strictly causal prefix context for `snapshots` when backed by a `TemporalKnowledgeGraph`, else `None`."""
     if not snapshots:
@@ -1181,4 +1191,6 @@ def causal_prefix_context(
         max_cross_per_sub=max_cross_per_sub,
         hop1_cap=hop1_cap,
         hop2_cap=hop2_cap,
+        guided_hop2_cap=guided_hop2_cap,
+        max_rels_per_pair=max_rels_per_pair,
     )
