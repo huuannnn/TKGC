@@ -80,8 +80,9 @@ class EmbeddingTests(unittest.TestCase):
         # Isotropic scalar binding preserves 0-degree spherical alignment with each candidate dst!
         self.assertEqual(amp.shape, (2, 1))
         rec_logits = (
-            (x @ m.same_content_recency) + (timing @ m.same_recency)
-            + (surv @ m.same_surv_recency) + struct_c + mass.log()
+            (x @ m.same_content_recency) + (timing @ m.same_recency) + (traj @ m.same_traj_recency)
+            + (switch @ m.same_switch_recency) + (surv @ m.same_surv_recency) + (load @ m.same_load_recency)
+            + (ro_persist @ m.same_ro_persist_recency) + struct_c + mass.log()
         )
         recency = F.softmax(rec_logits, dim=0)
         torch.testing.assert_close(c["same"][0], (dst * amp * recency).sum(0))
@@ -155,7 +156,11 @@ class EmbeddingTests(unittest.TestCase):
             m.event_ro_persist.zero_()
             m.same_content_recency.zero_()
             m.same_recency.zero_()
+            m.same_traj_recency.zero_()
+            m.same_switch_recency.zero_()
             m.same_surv_recency.zero_()
+            m.same_load_recency.zero_()
+            m.same_ro_persist_recency.zero_()
             m.triple_obj_proj.zero_()
         graphs = [self.snap, snapshot([(0, 0, 1), (0, 0, 4)])]
         dst = self.ent[[1, 4]]
@@ -183,7 +188,8 @@ class EmbeddingTests(unittest.TestCase):
             k, m.lag_emb.weight, m.slot_lag_emb.weight, m.onset_lag_emb.weight, m.drop_lag_emb.weight,
             m.surv_lag_emb.weight, m.event_time, m.event_traj, m.event_switch,
             m.event_surv, m.event_load, m.event_ro_persist,
-            m.same_content_recency, m.same_recency, m.same_surv_recency,
+            m.same_content_recency, m.same_recency, m.same_traj_recency, m.same_switch_recency,
+            m.same_surv_recency, m.same_load_recency, m.same_ro_persist_recency,
             m.same_amp_content.weight, m.same_amp_content.bias,
         )
         for grad in torch.autograd.grad(c["same"][0].square().sum(), params):
