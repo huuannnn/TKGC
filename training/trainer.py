@@ -114,6 +114,12 @@ class Trainer:
             if use_sphere_entry
             else set()
         )
+        # Also exclude 1D bias/LayerNorm vectors and the spherical role-spectrum basis frame on S_d from L2 shrinkage:
+        for pname, param in self.model.named_parameters():
+            if not param.requires_grad:
+                continue
+            if param.ndim <= 1 or pname.endswith("role_spectrum_basis"):
+                no_decay_ids.add(id(param))
         decay_params = [p for p in self.model.parameters() if p.requires_grad and id(p) not in no_decay_ids]
         nodecay_params = [p for p in self.model.parameters() if p.requires_grad and id(p) in no_decay_ids]
         param_groups = [{"params": decay_params, "weight_decay": wd}]
