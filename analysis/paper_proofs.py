@@ -61,32 +61,30 @@ PROOF_RC = {
     "font.family": "serif",
     "font.serif": ["Times New Roman", "STIXGeneral", "DejaVu Serif"],
     "mathtext.fontset": "stix",
-    "font.size": 8.5,
-    "axes.titlesize": 9.3,
-    "axes.labelsize": 8.5,
-    "xtick.labelsize": 7.8,
-    "ytick.labelsize": 7.8,
-    "legend.fontsize": 7.2,
-    "axes.linewidth": 0.8,
-    "axes.spines.top": True,
-    "axes.spines.right": True,
-    "xtick.direction": "in",
-    "ytick.direction": "in",
-    "xtick.top": True,
-    "ytick.right": True,
-    "lines.linewidth": 1.45,
-    "lines.markersize": 4.2,
+    "font.size": 9.0,
+    "axes.titlesize": 10.0,
+    "axes.titleweight": "bold",
+    "axes.labelsize": 9.0,
+    "xtick.labelsize": 8.2,
+    "ytick.labelsize": 8.2,
+    "legend.fontsize": 7.8,
+    "axes.linewidth": 0.85,
+    "axes.spines.top": False,
+    "axes.spines.right": False,
+    "xtick.direction": "out",
+    "ytick.direction": "out",
+    "lines.linewidth": 1.7,
+    "lines.markersize": 4.8,
     "axes.axisbelow": True,
-    "grid.color": "#B8C0CC",
+    "grid.color": "#CBD5E1",
     "grid.linestyle": "--",
-    "grid.linewidth": 0.45,
-    "grid.alpha": 0.42,
+    "grid.linewidth": 0.55,
+    "grid.alpha": 0.55,
     "figure.facecolor": "white",
     "axes.facecolor": "white",
     "pdf.fonttype": 42,
     "ps.fonttype": 42,
 }
-
 
 def _save_fig(fig: plt.Figure, out_dir: Path, stem: str) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -743,71 +741,80 @@ def plot_checkpoint_proof_figures(
     # --- Figure 1 (P3): Why Short Entity L=2 + Long Relation K=16? (Relation vs Entity Presence Gap) ---
     asym = proof_bundle["asymmetry_curve"]
     with mpl.rc_context(PROOF_RC):
-        fig3, ax0 = plt.subplots(figsize=(5.2, 2.55), constrained_layout=True)
+        fig3, ax0 = plt.subplots(figsize=(6.4, 3.3), constrained_layout=True)
         ws = np.array([r["window_w"] for r in asym], dtype=float)
         sub_pres = np.array([r["subject_present_share"] * 100.0 for r in asym], dtype=float)
         rel_act = np.array([r["relation_active_share"] * 100.0 for r in asym], dtype=float)
         L_cur = int(proof_bundle["compact_profile"]["local_horizon_L"])
 
-        ax0.plot(ws, rel_act, "-o", color=PROOF_COLORS["blue"], label="Query relation $r_q$ present in window (%)")
-        ax0.plot(ws, sub_pres, "--s", color=PROOF_COLORS["vermillion"], label="Query entity $s_q$ present in window (%)")
+        ax0.plot(ws, rel_act, "-o", color=PROOF_COLORS["blue"], label="Query relation $r_q$ active in window (%)")
+        ax0.plot(ws, sub_pres, "--s", color=PROOF_COLORS["vermillion"], label="Query subject $s_q$ active in window (%)")
         ax0.fill_between(ws, sub_pres, rel_act, color=PROOF_COLORS["sky"], alpha=0.18,
-                         label="Entity discontinuity gap (bridged by RATK)")
-        ax0.axvline(L_cur, color=PROOF_COLORS["green"], linestyle=":", linewidth=1.2, label=f"Entity horizon $L={L_cur}$")
+                         label="Entity discontinuity gap (bridged by RATK + Causal Stream)")
+        ax0.axvline(L_cur, color=PROOF_COLORS["green"], linestyle=":", linewidth=1.35, label=f"Local entity horizon $L={L_cur}$")
+        if len(ws) > 0:
+            idx_l = int(np.argmin(np.abs(ws - float(L_cur))))
+            gap_l = float(rel_act[idx_l] - sub_pres[idx_l])
+            ax0.annotate(
+                f"At L={int(ws[idx_l])}: {sub_pres[idx_l]:.1f}% subjects vs {rel_act[idx_l]:.1f}% relations\n({gap_l:+.1f}% discontinuity gap)",
+                xy=(ws[idx_l], sub_pres[idx_l]),
+                xytext=(min(float(ws[-1]) * 0.35, float(ws[idx_l]) + 1.2), max(12.0, float(sub_pres[idx_l]) - 18.0)),
+                arrowprops={"arrowstyle": "->", "color": PROOF_COLORS["vermillion"], "lw": 0.9},
+                fontsize=7.7,
+                bbox={"boxstyle": "round,pad=0.25", "facecolor": "white", "edgecolor": "#CBD5E1", "alpha": 0.94},
+            )
         ax0.set(
-            title=f"Relation Continuity vs. Entity Presence ({proof_bundle['compact_profile']['dataset']})",
-            xlabel="Historical Window Length $w$ (snapshots)",
+            title=f"Why Asymmetric Horizons? Relation Continuity vs. Entity Presence ({proof_bundle['compact_profile']['dataset']})",
+            xlabel="Historical Window Length $w$ (snapshots before query)",
             ylabel="Test Query Coverage (%)",
-            ylim=(0.0, 105.0),
+            ylim=(0.0, 108.0),
         )
         ax0.grid(True)
-        ax0.legend(frameon=True, facecolor="white", edgecolor="#D1D5DB", loc="lower right", fontsize=7.0)
+        ax0.legend(frameon=True, facecolor="white", edgecolor="#CBD5E1", loc="lower right", fontsize=7.5)
         _save_fig(fig3, save_dir, "fig_P3_asymmetric_horizon_discontinuity")
         if show:
             plt.show()
         figs["P3_asymmetric_horizon"] = fig3
 
     # --- Figure 2 (P5): Single-Panel Anti-Blurring Curve across Competing Targets k_q >= 1 ---
-    # Exclude k_q = 0 (non-repeat regime) so the curve strictly and cleanly measures 1 -> 17+ target competition!
     mp_rows = [r for r in proof_bundle["multipole_rows"] if r["tier_id"] != "kq_0" and r["count"] > 0]
     if not mp_rows:
         mp_rows = proof_bundle["multipole_rows"]
     with mpl.rc_context(PROOF_RC):
-        fig5, ax = plt.subplots(figsize=(5.2, 2.6), constrained_layout=True)
+        fig5, ax = plt.subplots(figsize=(6.4, 3.35), constrained_layout=True)
         mx = np.arange(len(mp_rows))
         m_full = np.array([r["multipole_mrr"] for r in mp_rows], dtype=float)
         m_cent = np.array([r["single_centroid_mrr"] for r in mp_rows], dtype=float)
         m_lbl = [f"{r['kq_range']} target" + ("s" if r["kq_range"] != "1" else "") + f"\n(n={r['count']:,})" for r in mp_rows]
 
-        ax.plot(mx, m_full, "-o", color=PROOF_COLORS["blue"], linewidth=1.8, markersize=5.0,
+        ax.plot(mx, m_full, "-o", color=PROOF_COLORS["blue"], linewidth=1.9, markersize=5.2,
                 label="RELATE (Unblurred Multi-Pole vMF)")
-        ax.plot(mx, m_cent, "--s", color=PROOF_COLORS["vermillion"], linewidth=1.6, markersize=4.6,
+        ax.plot(mx, m_cent, "--s", color=PROOF_COLORS["vermillion"], linewidth=1.7, markersize=4.8,
                 label="Single-Centroid Average (Blurred)")
         ax.fill_between(mx, m_cent, m_full, color=PROOF_COLORS["blue"], alpha=0.13)
 
         for xi, vf, vc in zip(mx, m_full, m_cent):
             diff_pts = (vf - vc) * 100.0
-            if diff_pts >= 1.0:
-                ax.text(
-                    xi,
-                    min(vf + 0.038, 0.99),
-                    f"+{diff_pts:.1f}%",
-                    ha="center",
-                    va="bottom",
-                    fontsize=7.3,
-                    fontweight="bold",
-                    color=PROOF_COLORS["blue"],
-                )
+            ax.text(
+                xi,
+                min(max(vf, vc) + 0.035, 1.03),
+                f"{diff_pts:+.1f}%",
+                ha="center",
+                va="bottom",
+                fontsize=7.9,
+                fontweight="bold",
+                color=PROOF_COLORS["blue"] if diff_pts >= 0 else PROOF_COLORS["vermillion"],
+            )
         ax.set_xticks(mx)
-        ax.set_xticklabels(m_lbl, fontsize=7.5)
+        ax.set_xticklabels(m_lbl, fontsize=8.0)
         ax.set(
             title="Multi-Pole vMF Prevents Centroid Blurring on 1-to-Many Queries",
             xlabel="Number of Competing Historical Targets ($k_q$)",
             ylabel="Filtered Test MRR",
-            ylim=(0.0, 1.08),
+            ylim=(0.0, 1.12),
         )
         ax.grid(True)
-        ax.legend(frameon=True, facecolor="white", edgecolor="#D1D5DB", loc="upper right", fontsize=7.2)
+        ax.legend(frameon=True, facecolor="white", edgecolor="#CBD5E1", loc="lower left", fontsize=7.8)
         _save_fig(fig5, save_dir, "fig_P5_multipole_vs_centroid_proof")
         if show:
             plt.show()
@@ -820,54 +827,57 @@ def plot_checkpoint_proof_figures(
     case = proof_bundle["cases"].get("multi_target") or proof_bundle["cases"].get("inductive")
 
     with mpl.rc_context(PROOF_RC):
-        fig7, (ax0, ax1) = plt.subplots(1, 2, figsize=(7.16, 2.65), constrained_layout=True)
+        fig7, (ax0, ax1) = plt.subplots(1, 2, figsize=(9.8, 3.45), constrained_layout=True)
 
-        # (a) Clean 2-curve angle histogram for co-role entities: Phi clusters (~30 deg), E* stays separated (~90 deg)
         bins = np.linspace(0.0, 140.0, 29)
         if p_same.size:
-            ax0.hist(p_same, bins=bins, density=True, alpha=0.38, color=PROOF_COLORS["green"],
-                     edgecolor=PROOF_COLORS["green"], linewidth=1.2, label=r"Role Sphere $\Phi$ (clusters co-role)")
+            ax0.hist(p_same, bins=bins, density=True, alpha=0.40, color=PROOF_COLORS["green"],
+                     edgecolor=PROOF_COLORS["green"], linewidth=1.25,
+                     label=f"Role Sphere $\\Phi$ (median {float(np.median(p_same)):.1f}°)")
         if e_same.size:
             ax0.hist(e_same, bins=bins, density=True, alpha=0.30, color=PROOF_COLORS["blue"],
-                     edgecolor=PROOF_COLORS["blue"], linewidth=1.3, label=r"Identity Sphere $E^*$ (keeps distinct)")
-        ax0.axvline(90.0, color=PROOF_COLORS["slate"], linestyle=":", linewidth=0.9)
+                     edgecolor=PROOF_COLORS["blue"], linewidth=1.3,
+                     label=f"Identity Sphere $E^*$ (median {float(np.median(e_same)):.1f}°)")
+        ax0.axvline(90.0, color=PROOF_COLORS["slate"], linestyle=":", linewidth=1.0, label="90° Orthogonal Ref")
         ax0.set(
             title=r"(a) Co-Role Entities: $\Phi$ Clusters vs. $E^*$ Separates",
             xlabel="Angle Between Entities Sharing a Role (deg)",
             ylabel="Density",
-            xlim=(0.0, 135.0),
+            xlim=(0.0, 138.0),
         )
         ax0.grid(True)
         if p_same.size or e_same.size:
-            ax0.legend(frameon=True, facecolor="white", edgecolor="#D1D5DB", loc="upper left", fontsize=6.8)
+            ax0.legend(frameon=True, facecolor="white", edgecolor="#CBD5E1", loc="upper left", fontsize=7.4)
 
-        # (b) Side-by-side comparison on the EXACT SAME query: RELATE Multi-Pole vs. Single-Centroid
         if case is not None and case.get("cands"):
             cands = case["cands"]
             cy = np.arange(len(cands))
-            # Support both 4-tuple (name, p_full, p_cent, is_true) and legacy 3-tuple
             p_full_pct = [c[1] * 100.0 for c in cands]
             p_cent_pct = [(c[2] * 100.0 if len(c) == 4 else 0.0) for c in cands]
             is_true_l = [(c[3] if len(c) == 4 else c[2]) for c in cands]
-            lbls = [(c[0] if len(c[0]) <= 15 else c[0][:13] + "…") + (" [True]" if t_flag else "")
+            lbls = [(c[0] if len(c[0]) <= 18 else c[0][:16] + "…") + ("  [TRUE]" if t_flag else "")
                     for c, t_flag in zip(cands, is_true_l)]
 
             bh = 0.36
             ax1.barh(cy - bh * 0.5, p_full_pct, height=bh, color=PROOF_COLORS["blue"],
-                     edgecolor="#1F2937", linewidth=0.5, label=f"RELATE Multi-Pole (Rank #{case['rank_full']})")
+                     edgecolor="#1E293B", linewidth=0.55, label=f"RELATE Multi-Pole (Rank #{case['rank_full']})")
             ax1.barh(cy + bh * 0.5, p_cent_pct, height=bh, color=PROOF_COLORS["orange"],
-                     edgecolor="#1F2937", linewidth=0.5, label=f"Single-Centroid (Rank #{case['rank_centroid']})")
-            max_v = max(p_full_pct + p_cent_pct + [0.1])
+                     edgecolor="#1E293B", linewidth=0.55, label=f"Single-Centroid (Rank #{case['rank_centroid']})")
+            for yi, vf, vc, tf in zip(cy, p_full_pct, p_cent_pct, is_true_l):
+                ax1.text(vf + 0.8, yi - bh * 0.5, f"{vf:.1f}%", va="center", ha="left",
+                         fontsize=7.5, fontweight="bold" if tf else "normal", color=PROOF_COLORS["blue"])
+                ax1.text(vc + 0.8, yi + bh * 0.5, f"{vc:.1f}%", va="center", ha="left", fontsize=7.3, color="#9A3412")
+            max_v = max(p_full_pct + p_cent_pct + [10.0])
             ax1.set_yticks(cy)
-            ax1.set_yticklabels(lbls, fontsize=7.3)
+            ax1.set_yticklabels(lbls, fontsize=7.8)
             ax1.invert_yaxis()
             ax1.set(
-                title=f"(b) Same-Query Comparison ($k_q={case['kq_same']}$, [True] = Ground Truth)",
-                xlabel="Filtered Predicted Probability (%)",
-                xlim=(0.0, max_v * 1.28),
+                title=f"(b) Same-Query Comparison ($k_q={case['kq_same']}$, [TRUE] = Ground Truth)",
+                xlabel="Filtered Candidate Probability (%)",
+                xlim=(0.0, max_v * 1.32),
             )
             ax1.grid(axis="x")
-            ax1.legend(frameon=True, facecolor="white", edgecolor="#D1D5DB", loc="lower right", fontsize=6.7)
+            ax1.legend(frameon=True, facecolor="white", edgecolor="#CBD5E1", loc="lower right", fontsize=7.3)
         else:
             ax1.text(0.5, 0.5, "Case study populates on multi-target split", ha="center", va="center", transform=ax1.transAxes)
             ax1.set_title("(b) Same-Query Comparison")

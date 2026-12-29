@@ -463,8 +463,11 @@ class SnapshotReuseTests(unittest.TestCase):
                 self.assertEqual(dynamics.call_args.args[2], list(times))
                 self.assertEqual(dynamics.call_args.args[3], target)
                 self.assertEqual(evolve.call_args.args[3], list(times[-2:]))
-                self.assertEqual(transition.call_count, 2)
-                for call, candidate in zip(transition.call_args_list, candidates, strict=True):
+                # With Persistent Spherical Recurrence enabled, `_get_recurrent_prefix_state` rolls out the 3-snapshot TKG
+                # prefix once under `no_grad` (+3 calls) before the 2-snapshot active local window (+2 calls):
+                expected_gate_calls = 2 + (len(ds.msg_graph.snapshots) - 1 if getattr(evolution, 'use_persistent_recurrence', False) else 0)
+                self.assertEqual(transition.call_count, expected_gate_calls)
+                for call, candidate in zip(transition.call_args_list[-2:], candidates[-2:], strict=True):
                     cand_tensor = candidate[0] if isinstance(candidate, tuple) else candidate
                     self.assertIs(call.args[1], cand_tensor)
                 table, = tables
