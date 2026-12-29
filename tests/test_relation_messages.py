@@ -1066,4 +1066,65 @@ class EmbeddingTests(unittest.TestCase):
         self.assertFalse(torch.allclose(scores_test[0], scores_test[1]))
         self.assertFalse(torch.allclose(scores_test[0], scores_test[2]))
 
+    def test_evidence_concentration_and_counterfactual_same_masking(self):
+        comp = self.ns["InductiveRepresentationComposer"](
+            num_rels=4, dim=8, max_history_len=2, num_same_modes=4, counterfactual_same_drop=0.999999
+        ).double()
+        dec = self.ns["SphericalQueryDecoder"](
+            embedding_dim=8, num_same_modes=4, num_inductive_modes=4, dropout=0.0
+        ).double()
+        snap = snapshot([(0, 0, 2), (0, 1, 3), (4, 1, 3), (4, 0, 5)])
+        k_log = self.ent.new_zeros(4, 1)
+        r_delta = torch.zeros_like(self.rel)
+        pairs = torch.tensor([[0, 0]], dtype=torch.long)
+
+        # 1) Eval mode (`training=False`) is 100% deterministic and retains `Same` poles:
+        comp.eval()
+        dec.eval()
+        out_eval = comp(self.ent, self.rel, k_log, [snap], pairs, relation_delta=r_delta, return_aligned=True)
+        same_eval, sm_eval, cross_eval, peer_eval = out_eval[4], out_eval[5], out_eval[6], out_eval[7]
+        phi_eval, priors_eval = out_eval[11], out_eval[12]
+        psi_eval = comp.last_target_receptivity
+        self.assertGreater(same_eval[0].norm().item(), 0.0)
+        self.assertGreater(sm_eval[0, 0].norm().item(), 0.0)
+        self.assertTrue(torch.isfinite(priors_eval[0, 1]).item())
+        # Cold entity `9` carries learned prior concentration `kappa_0 * Phi_9` (`norm > 0`), while `Phi` stays strictly on `S_d`:
+        torch.testing.assert_close(phi_eval.norm(dim=1), self.ent.norm(dim=1))
+        self.assertGreater(psi_eval[9].norm().item(), 0.0)
+        self.assertLess(psi_eval[9].norm().item(), phi_eval[9].norm().item())
+
+        # 2) Train mode (`training=True`) counterfactually masks `Same(s, r)` without touching `Cross`/`Peer` or target labels,
+        # routing 100% probability mass (`fam_lw_ind == 0.0`) through the `Inductive` family and keeping all parameters differentiable!
+        comp.train()
+        dec.train()
+        ent_g = self.ent.clone().requires_grad_(True)
+        rel_g = self.rel.clone().requires_grad_(True)
+        out_cf = comp(ent_g, rel_g, k_log, [snap], pairs, relation_delta=r_delta, return_aligned=True)
+        (
+            sub_c, rel_c, hist_c, temp_c,
+            same_c, sm_c, cross_c, peer_c, peer_ent_c,
+            range_c, act_c, phi_c, priors_c, rel_p_c, range_b_c,
+        ) = out_cf
+        self.assertEqual(same_c[0].norm().item(), 0.0)
+        self.assertEqual(sm_c[0].norm().item(), 0.0)
+        self.assertTrue(torch.isneginf(priors_c[0, 1:]).all().item())
+        self.assertGreater(cross_c[0].norm().item(), 0.0)
+        self.assertGreater(peer_c[0].norm().item(), 0.0)
+        scores_cf = dec(
+            sub_c, rel_c, hist_c, ent_g, temporal=temp_c, same=same_c, same_modes=sm_c,
+            same_log_priors=priors_c, cross=cross_c, cross_modes=comp.last_cross_modes,
+            cross_log_priors=comp.last_cross_log_priors, peer=peer_c, peer_ent=peer_ent_c,
+            peer_modes=comp.last_peer_modes, peer_log_priors=comp.last_peer_log_priors,
+            range_aligned=range_c, range_ent_burst=range_b_c, activity=act_c,
+            rel_persist=rel_p_c, sr_persist=comp.last_sr_persist,
+            role_signatures=phi_c, sub_role_sig=phi_c[pairs[:, 0]],
+            target_receptivity=comp.last_target_receptivity,
+        )
+        torch.testing.assert_close(scores_cf.logsumexp(dim=-1), scores_cf.new_zeros(1), atol=1e-12, rtol=0)
+        loss_cf = -scores_cf[0, 5]
+        grads_cf = torch.autograd.grad(loss_cf, (ent_g, rel_g, comp.sig_conc_prior.weight, comp.sig_conc_prior.bias))
+        for g in grads_cf:
+            self.assertTrue(torch.isfinite(g).all().item() and g.norm().item() > 0.0)
+
+
 
