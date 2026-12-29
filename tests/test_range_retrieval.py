@@ -931,6 +931,50 @@ class ModelContractTests(unittest.TestCase):
             self.assertTrue((out_dir / 'fig_P5_multipole_vs_centroid_proof.pdf').exists())
             self.assertTrue((out_dir / 'checkpoint_proof_summary.json').exists())
 
+    def test_recurrent_cache_invalidates_on_load_state_dict_and_anchor_intervention(self):
+        from datasets.dataset import TemporalKnowledgeGraph
+        ns = notebook_model()
+        quads = [
+            (0, 0, 2, 10), (1, 1, 3, 10),
+            (2, 0, 4, 20), (3, 1, 5, 20),
+            (0, 1, 4, 30), (2, 1, 5, 30),
+        ]
+        tkg = TemporalKnowledgeGraph(quads, num_nodes=7, num_rels=2, add_inverse=True)
+        cfg = dict(ns['model_config'], embedding_dim=8, channels=4, num_same_modes=6, num_cross_modes=4, num_peer_modes=4)
+        dcfg = dict(history_len=1, max_global_len=2, time_interval=10.0)
+        torch.manual_seed(41)
+        mdl_a = ns['Model'].from_config(cfg, dcfg, 7, 4).eval()
+        torch.manual_seed(97)
+        mdl_b = ns['Model'].from_config(cfg, dcfg, 7, 4).eval()
+
+        # Dormant subject `0` at `t=30` (`start_idx=1` with `L=1` uses `[snap_1]` at `t=20`, where `0` is absent!)
+        probe_q = torch.tensor([[0, 1, 4, 30], [2, 1, 5, 30]], dtype=torch.long)
+        hg = [tkg.get_snapshot(1)]
+        gh = [tkg.get_snapshot(0), tkg.get_snapshot(1)]
+
+        with torch.no_grad():
+            sc_a, _ = mdl_a(hg, probe_q, [20], 30, gh, [10, 20])
+            sc_b_fresh, _ = mdl_b(hg, probe_q, [20], 30, gh, [10, 20])
+            self.assertFalse(torch.allclose(sc_a, sc_b_fresh))
+
+            # Loading `mdl_b`'s state_dict into `mdl_a` MUST invalidate `_recurrent_cache` and match `sc_b_fresh` bit-for-bit!
+            mdl_a.load_state_dict(mdl_b.state_dict())
+            sc_a_loaded, _ = mdl_a(hg, probe_q, [20], 30, gh, [10, 20])
+            torch.testing.assert_close(sc_a_loaded, sc_b_fresh, rtol=1e-6, atol=1e-6)
+
+            # Counterfactual `mdl_a.identity_anchor_gate = None` MUST NOT reuse anchored `_recurrent_cache`:
+            mdl_no_anc = ns['Model'].from_config(dict(cfg, use_identity_anchor=False), dcfg, 7, 4).eval()
+            mdl_no_anc.load_state_dict(mdl_b.state_dict(), strict=False)
+            sc_no_anc_fresh, _ = mdl_no_anc(hg, probe_q, [20], 30, gh, [10, 20])
+
+            saved_gate = mdl_a.identity_anchor_gate
+            try:
+                mdl_a.identity_anchor_gate = None
+                sc_a_no_anc, _ = mdl_a(hg, probe_q, [20], 30, gh, [10, 20])
+            finally:
+                mdl_a.identity_anchor_gate = saved_gate
+            torch.testing.assert_close(sc_a_no_anc, sc_no_anc_fresh, rtol=1e-6, atol=1e-6)
+
 
 if __name__ == '__main__':
     unittest.main()
