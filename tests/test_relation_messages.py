@@ -1088,10 +1088,10 @@ class EmbeddingTests(unittest.TestCase):
         self.assertGreater(same_eval[0].norm().item(), 0.0)
         self.assertGreater(sm_eval[0, 0].norm().item(), 0.0)
         self.assertTrue(torch.isfinite(priors_eval[0, 1]).item())
-        # Cold entity `9` carries learned prior concentration `kappa_0 * Phi_9` (`norm > 0`), while `Phi` stays strictly on `S_d`:
+        # Cold entity `9` stays strictly zero-neutral (`||Psi_9||_2 == 0`), while active entities carry calibrated `kappa_v * Psi_v > 0` and `Phi` stays on `S_d`:
         torch.testing.assert_close(phi_eval.norm(dim=1), self.ent.norm(dim=1))
-        self.assertGreater(psi_eval[9].norm().item(), 0.0)
-        self.assertLess(psi_eval[9].norm().item(), phi_eval[9].norm().item())
+        self.assertEqual(psi_eval[9].norm().item(), 0.0)
+        self.assertGreater(psi_eval[0].norm().item(), 0.0)
 
         # 2) Train mode (`training=True`) counterfactually masks `Same(s, r)` without touching `Cross`/`Peer` or target labels,
         # routing 100% probability mass (`fam_lw_ind == 0.0`) through the `Inductive` family and keeping all parameters differentiable!
@@ -1142,13 +1142,13 @@ class EmbeddingTests(unittest.TestCase):
         th_odd = torch.randn(3, 3, dtype=torch.double)
         y_odd = rot_fn(x_odd, torch.cos(th_odd), torch.sin(th_odd))
         torch.testing.assert_close(y_odd.norm(dim=-1), x_odd.norm(dim=-1), atol=1e-13, rtol=1e-13)
-        # Broadcasted pole rotation `[Q, M_c, d]` rotates non-collinearly away from raw Cross partner direction when angle != 0:
+        # Subject rotor action rotates subject state on `S_d` while discrete `Cross`/`Peer` target poles preserve exact `0`-deg target alignment!
         dec = self.ns["SphericalQueryDecoder"](embedding_dim=8, num_same_modes=4, num_inductive_modes=4, dropout=0.0).double().eval()
-        ctx = torch.randn(2, 8, dtype=torch.double)
-        poles = self.ns["spherical_project"](torch.randn(2, 4, 8, dtype=torch.double))
-        rot_poles = dec._rotate_inductive_poles(poles, ctx, dec.cross_pole_angle)
-        torch.testing.assert_close(rot_poles.norm(dim=-1), poles.norm(dim=-1), atol=1e-13, rtol=1e-13)
-        self.assertFalse(torch.allclose(rot_poles, poles))
+        rel = self.ns["spherical_project"](torch.randn(5, 8, dtype=torch.double))
+        temp = torch.randn(5, 8, dtype=torch.double)
+        rot_sub = dec._entity_rotor_sub(x_even, rel, temp)
+        torch.testing.assert_close(rot_sub.norm(dim=-1), x_even.norm(dim=-1), atol=1e-13, rtol=1e-13)
+        self.assertFalse(torch.allclose(rot_sub, x_even))
 
 
 
