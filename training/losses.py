@@ -219,7 +219,7 @@ class _ChunkedRowLogSumExp(torch.autograd.Function):
         chunk_rows = ctx.chunk_rows
         use_fp64 = ctx.use_fp64
         num_pairs = pair_scores.size(0)
-        grad_ps = torch.empty_like(pair_scores)
+        grad_chunks = []
         for st in range(0, num_pairs, chunk_rows):
             ed = min(st + chunk_rows, num_pairs)
             if use_fp64:
@@ -228,7 +228,8 @@ class _ChunkedRowLogSumExp(torch.autograd.Function):
             else:
                 p_c = (pair_scores[st:ed] - lse[st:ed].unsqueeze(-1)).exp()
                 g_c = grad_output[st:ed].unsqueeze(-1) * p_c
-            grad_ps = grad_ps.index_copy(0, torch.arange(st, ed, device=pair_scores.device), g_c)
+            grad_chunks.append(g_c)
+        grad_ps = torch.cat(grad_chunks, dim=0) if len(grad_chunks) > 1 else grad_chunks[0]
         return grad_ps, None, None
 
 

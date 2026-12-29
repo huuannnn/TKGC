@@ -432,9 +432,10 @@ def window_triple_structure(history_graphs, num_nodes: int, num_rels: int, devic
 
 
 def build_peer_anchor_graph(
-    groups: torch.Tensor, sr: torch.Tensor, ro: torch.Tensor, n_objects: int, num_rels: int
+    groups: torch.Tensor, sr: torch.Tensor, ro: torch.Tensor, n_objects: int, num_rels: int,
+    *, max_anchor_deg: int = 20,
 ):
-    """Build exact leave-self-out anchor-coworker pairs `(e1_idx, e2_idx)` and unique `(group_1, peer_2)` indexation."""
+    """Build leave-self-out anchor-coworker pairs `(e1_idx, e2_idx)` and unique `(group_1, peer_2)` indexation."""
     with torch.inference_mode(False):
         win_subs, group_sub = torch.unique_consecutive(groups // int(num_rels), return_inverse=True)
         key_sub = group_sub[sr]
@@ -442,13 +443,31 @@ def build_peer_anchor_graph(
         if not len(ro) or n_ws <= 1:
             empty = ro.new_empty(0)
             return win_subs, empty, empty, empty, empty, empty, empty
-        ro_perm = torch.argsort(ro)
-        ro_counts = group_counts(ro, int(n_objects))
-        ro_starts = ro_counts.cumsum(0) - ro_counts
-        deg_per_e = ro_counts[ro]
-        e1_rep = torch.repeat_interleave(torch.arange(len(ro), device=ro.device), deg_per_e)
-        off_e2 = torch.arange(len(e1_rep), device=ro.device) - (deg_per_e.cumsum(0) - deg_per_e)[e1_rep]
-        e2_rep = ro_perm[ro_starts[ro[e1_rep]] + off_e2]
+        ro_counts_raw = group_counts(ro, int(n_objects))
+        if int(max_anchor_deg) > 0 and bool((ro_counts_raw > int(max_anchor_deg)).any()):
+            ro_perm_all = torch.argsort(ro, stable=True)
+            ro_s_all = ro[ro_perm_all]
+            ro_st_all = ro_counts_raw.cumsum(0) - ro_counts_raw
+            loc_rk = torch.arange(len(ro_s_all), device=ro.device) - ro_st_all[ro_s_all]
+            kept_e = ro_perm_all[loc_rk < int(max_anchor_deg)]
+            ro_sub = ro[kept_e]
+            ro_perm_loc = torch.argsort(ro_sub)
+            ro_counts = group_counts(ro_sub, int(n_objects))
+            ro_starts = ro_counts.cumsum(0) - ro_counts
+            deg_per_e = ro_counts[ro_sub]
+            e1_loc = torch.repeat_interleave(torch.arange(len(ro_sub), device=ro.device), deg_per_e)
+            off_e2 = torch.arange(len(e1_loc), device=ro.device) - (deg_per_e.cumsum(0) - deg_per_e)[e1_loc]
+            e2_loc = ro_perm_loc[ro_starts[ro_sub[e1_loc]] + off_e2]
+            e1_rep = kept_e[e1_loc]
+            e2_rep = kept_e[e2_loc]
+        else:
+            ro_perm = torch.argsort(ro)
+            ro_counts = ro_counts_raw
+            ro_starts = ro_counts.cumsum(0) - ro_counts
+            deg_per_e = ro_counts[ro]
+            e1_rep = torch.repeat_interleave(torch.arange(len(ro), device=ro.device), deg_per_e)
+            off_e2 = torch.arange(len(e1_rep), device=ro.device) - (deg_per_e.cumsum(0) - deg_per_e)[e1_rep]
+            e2_rep = ro_perm[ro_starts[ro[e1_rep]] + off_e2]
         diff_sub = key_sub[e1_rep] != key_sub[e2_rep]
         e1_idx = e1_rep[diff_sub]
         e2_idx = e2_rep[diff_sub]
