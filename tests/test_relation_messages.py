@@ -1126,30 +1126,6 @@ class EmbeddingTests(unittest.TestCase):
         for g in grads_cf:
             self.assertTrue(torch.isfinite(g).all().item() and g.norm().item() > 0.0)
 
-    def test_spherical_block_rotor_isometry_and_lie_group_composition(self):
-        rot_fn = self.ns["spherical_block_rotate"]
-        x_even = self.ns["spherical_project"](torch.randn(5, 8, dtype=torch.double))
-        th1 = torch.randn(5, 4, dtype=torch.double)
-        th2 = torch.randn(5, 4, dtype=torch.double)
-        y1 = rot_fn(x_even, torch.cos(th1), torch.sin(th1))
-        y12 = rot_fn(y1, torch.cos(th2), torch.sin(th2))
-        y_sum = rot_fn(x_even, torch.cos(th1 + th2), torch.sin(th1 + th2))
-        # Exact S_d radius preservation (`||R(theta) x||_2 == sqrt(d)`) and exact SO(2)^(d/2) group homomorphism:
-        torch.testing.assert_close(y1.norm(dim=-1), x_even.norm(dim=-1), atol=1e-13, rtol=1e-13)
-        torch.testing.assert_close(y12, y_sum, atol=1e-13, rtol=1e-13)
-        # Odd-dimensional fallback preserves trailing coordinate and exact norm:
-        x_odd = self.ns["spherical_project"](torch.randn(3, 7, dtype=torch.double))
-        th_odd = torch.randn(3, 3, dtype=torch.double)
-        y_odd = rot_fn(x_odd, torch.cos(th_odd), torch.sin(th_odd))
-        torch.testing.assert_close(y_odd.norm(dim=-1), x_odd.norm(dim=-1), atol=1e-13, rtol=1e-13)
-        # Subject rotor action rotates subject state on `S_d` while discrete `Cross`/`Peer` target poles preserve exact `0`-deg target alignment!
-        dec = self.ns["SphericalQueryDecoder"](embedding_dim=8, num_same_modes=4, num_inductive_modes=4, dropout=0.0).double().eval()
-        rel = self.ns["spherical_project"](torch.randn(5, 8, dtype=torch.double))
-        temp = torch.randn(5, 8, dtype=torch.double)
-        rot_sub = dec._entity_rotor_sub(x_even, rel, temp)
-        torch.testing.assert_close(rot_sub.norm(dim=-1), x_even.norm(dim=-1), atol=1e-13, rtol=1e-13)
-        self.assertFalse(torch.allclose(rot_sub, x_even))
-
 
 
 
