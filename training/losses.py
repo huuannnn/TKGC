@@ -196,34 +196,53 @@ class TrueAnswerMasker:
         return cls.exclude(scores, rows, candidates)
 
 
-class _ChunkedRowLogSumExp64(torch.autograd.Function):
-    """Exact FP64 row-wise `logsumexp(pair_scores.to(float64), dim=-1)` without materializing `(P, |V|) float64`."""
+class _ChunkedRowLogSumExp(torch.autograd.Function):
+    """Row-wise `logsumexp(pair_scores, dim=-1)` in chunks WITHOUT saving a duplicate `[P, |V|]` tensor when `pair_scores` is shared!"""
 
     @staticmethod
-    def forward(ctx, pair_scores: torch.Tensor, chunk_rows: int = 512) -> torch.Tensor:
+    def forward(ctx, pair_scores: torch.Tensor, chunk_rows: int = 256, use_fp64: bool = False) -> torch.Tensor:
         num_pairs = pair_scores.size(0)
         chunks = []
         for st in range(0, num_pairs, chunk_rows):
             ed = min(st + chunk_rows, num_pairs)
-            chunks.append(torch.logsumexp(pair_scores[st:ed].to(torch.float64), dim=-1))
-        lse64 = torch.cat(chunks, dim=0) if len(chunks) > 1 else chunks[0]
-        ctx.save_for_backward(pair_scores, lse64)
+            sub = pair_scores[st:ed].to(torch.float64) if use_fp64 else pair_scores[st:ed]
+            chunks.append(torch.logsumexp(sub, dim=-1))
+        lse = torch.cat(chunks, dim=0) if len(chunks) > 1 else chunks[0]
+        ctx.save_for_backward(pair_scores, lse)
         ctx.chunk_rows = chunk_rows
-        return lse64
+        ctx.use_fp64 = use_fp64
+        return lse
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
-        pair_scores, lse64 = ctx.saved_tensors
+        pair_scores, lse = ctx.saved_tensors
         chunk_rows = ctx.chunk_rows
+        use_fp64 = ctx.use_fp64
         num_pairs = pair_scores.size(0)
-        grad_chunks = []
+        grad_ps = torch.empty_like(pair_scores)
         for st in range(0, num_pairs, chunk_rows):
             ed = min(st + chunk_rows, num_pairs)
-            p_c = (pair_scores[st:ed].to(torch.float64) - lse64[st:ed].unsqueeze(-1)).exp()
-            g_c = (grad_output[st:ed].to(torch.float64).unsqueeze(-1) * p_c).to(pair_scores.dtype)
-            grad_chunks.append(g_c)
-        grad_ps = torch.cat(grad_chunks, dim=0) if len(grad_chunks) > 1 else grad_chunks[0]
-        return grad_ps, None
+            if use_fp64:
+                p_c = (pair_scores[st:ed].to(torch.float64) - lse[st:ed].unsqueeze(-1)).exp()
+                g_c = (grad_output[st:ed].to(torch.float64).unsqueeze(-1) * p_c).to(pair_scores.dtype)
+            else:
+                p_c = (pair_scores[st:ed] - lse[st:ed].unsqueeze(-1)).exp()
+                g_c = grad_output[st:ed].unsqueeze(-1) * p_c
+            grad_ps = grad_ps.index_copy(0, torch.arange(st, ed, device=pair_scores.device), g_c)
+        return grad_ps, None, None
+
+
+class _ChunkedRowLogSumExp64(torch.autograd.Function):
+    """Exact FP64 row-wise `logsumexp(pair_scores.to(float64), dim=-1)` without materializing `(P, |V|) float64`."""
+
+    @staticmethod
+    def forward(ctx, pair_scores: torch.Tensor, chunk_rows: int = 256) -> torch.Tensor:
+        return _ChunkedRowLogSumExp.forward(ctx, pair_scores, chunk_rows, True)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        g_ps, _, _ = _ChunkedRowLogSumExp.backward(ctx, grad_output)
+        return g_ps, None
 
 
 class PredictionNLL(nn.Module):
@@ -328,14 +347,14 @@ class PredictionNLL(nn.Module):
         mq_idx: torch.Tensor,
         mq_loc: torch.Tensor,
     ) -> torch.Tensor:
-        """Exact categorical NLL evaluating single-answer pairs in native precision (`0` masking needed)
-        and running FP64 cancellation-safe partitioning strictly on multi-answer pairs (`|A_t(s, r)| >= 2`)."""
+        """Exact categorical NLL evaluating single-answer pairs in chunked FP32 and multi-answer pairs via indexed FP64
+        WITHOUT materializing or saving `m_scores = pair_scores[multi_pids]` (`-64 MB` saved storage!)."""
         n_q = targets.size(0)
         if n_q == 0:
             return pair_scores.new_empty(0)
-        lse_all = torch.logsumexp(pair_scores, dim=-1)
+        lse_all64 = _ChunkedRowLogSumExp64.apply(pair_scores, 256)
         pos_q = pair_scores[q_to_pair, targets]
-        lse_q_base = lse_all[q_to_pair]
+        lse_q_base = lse_all64[q_to_pair].to(pair_scores.dtype)
         base_nll = torch.where(
             torch.isfinite(lse_q_base),
             lse_q_base - pos_q,
@@ -344,10 +363,10 @@ class PredictionNLL(nn.Module):
         if multi_pids.numel() == 0 or mq_idx.numel() == 0:
             return base_nll
 
-        m_scores = pair_scores[multi_pids]
         n_mp = int(multi_pids.numel())
-        lse_m64 = _ChunkedRowLogSumExp64.apply(m_scores, 512)
-        m_diff64 = m_scores[m_rel_p, m_o].to(torch.float64) - lse_m64[m_rel_p]
+        lse_m64 = lse_all64[multi_pids]
+        abs_m_p = multi_pids[m_rel_p]
+        m_diff64 = pair_scores[abs_m_p, m_o].to(torch.float64) - lse_m64[m_rel_p]
         m_exp64 = m_diff64.exp()
         sum_mask_ratio64 = m_exp64.new_zeros(n_mp).index_add(0, m_rel_p, m_exp64)
         rem_ratio64 = 1.0 - sum_mask_ratio64
@@ -367,9 +386,9 @@ class PredictionNLL(nn.Module):
             fb_rows_all = mp_fb[keep_m]
             fb_cols_all = m_o[keep_m]
             fb_chunks = []
-            for st in range(0, fb_loc.numel(), 256):
-                ed = min(st + 256, fb_loc.numel())
-                sub_ps64 = m_scores[fb_loc[st:ed]].to(torch.float64)
+            for st in range(0, fb_loc.numel(), 128):
+                ed = min(st + 128, fb_loc.numel())
+                sub_ps64 = pair_scores[multi_pids[fb_loc[st:ed]]].to(torch.float64)
                 in_c = (fb_rows_all >= st) & (fb_rows_all < ed)
                 sub_ps64 = TrueAnswerMasker.exclude(sub_ps64, fb_rows_all[in_c] - st, fb_cols_all[in_c])
                 fb_chunks.append(torch.logsumexp(sub_ps64, dim=-1))

@@ -57,7 +57,7 @@ class SnapshotEventCache:
         self,
         max_snapshots: int = 8192,
         max_windows: int = 4096,
-        max_device_bytes: int = 256 * 1024 * 1024,
+        max_device_bytes: int = 64 * 1024 * 1024,
     ):
         self.max_snapshots = max(1, int(max_snapshots))
         self.max_windows = max(1, int(max_windows))
