@@ -692,21 +692,32 @@ class CausalStreamIndex:
         max_hist_snap: int,
         win_first_snap: int,
         *,
-        max_same_poles: int = 84,
-        max_cross_per_sub: int = 96,
-        hop1_cap: int = 24,
-        hop2_cap: int = 20,
+        horizon: int = 16,
+        max_same_poles: int = 64,
+        num_cross_modes: int = 8,
+        num_peer_modes: int = 8,
+        max_cross_per_sub: Optional[int] = None,
+        hop1_cap: Optional[int] = None,
+        hop2_cap: Optional[int] = None,
         guided_hop2_cap: Optional[int] = None,
         max_rels_per_pair: int = 2,
     ):
         """Retrieve strictly causal (`<= max_hist_snap`) out-of-window (`< win_first_snap`) Same & Cross facts,
         2-hop relational paths `(s, r1, z) -> (z, r2, o)`, and cumulative entity-role profiles on `pairs_dev.device`.
+        Candidate caps follow closed-form scaling from `(K, M_c, M_p)` when not explicitly overridden:
+        `hop1_cap = 2*K`, `hop2_cap = K`, `guided_hop2_cap = M_p`, `max_cross_per_sub = 8*M_c`.
         Cached in host CPU RAM across epochs (`0 GB` persistent GPU VRAM!).
         """
         with torch.inference_mode(False):
             dev = pairs_dev.device
             q_len = int(len(pairs_dev))
-            g_h2_cap = int(hop2_cap if guided_hop2_cap is None else guided_hop2_cap)
+            h_k = max(1, int(horizon))
+            mc_cap = max(1, int(num_cross_modes))
+            mp_cap = max(1, int(num_peer_modes))
+            c_sub_cap = int((8 * mc_cap) if max_cross_per_sub is None else max_cross_per_sub)
+            h1_cap = int((2 * h_k) if hop1_cap is None else hop1_cap)
+            h2_cap = int(h_k if hop2_cap is None else hop2_cap)
+            g_h2_cap = int(mp_cap if (guided_hop2_cap is None and hop2_cap is None) else (h2_cap if guided_hop2_cap is None else guided_hop2_cap))
             pair_rel_cap = max(1, int(max_rels_per_pair))
             cacheable = not torch.is_inference_mode_enabled() and not torch.is_inference(pairs_dev)
             ptr_key = None
@@ -715,9 +726,9 @@ class CausalStreamIndex:
                     int(max_hist_snap),
                     int(win_first_snap),
                     int(max_same_poles),
-                    int(max_cross_per_sub),
-                    int(hop1_cap),
-                    int(hop2_cap),
+                    c_sub_cap,
+                    h1_cap,
+                    h2_cap,
                     g_h2_cap,
                     pair_rel_cap,
                     id(pairs_dev),
@@ -749,9 +760,9 @@ class CausalStreamIndex:
                 int(max_hist_snap),
                 int(win_first_snap),
                 int(max_same_poles),
-                int(max_cross_per_sub),
-                int(hop1_cap),
-                int(hop2_cap),
+                c_sub_cap,
+                h1_cap,
+                h2_cap,
                 g_h2_cap,
                 pair_rel_cap,
                 q_len,
@@ -849,7 +860,7 @@ class CausalStreamIndex:
                             cc_d = cc_all[kp_uo]
                             cl_d = cl_all[kp_uo]
                             kp_c = self._top_k_per_group_lex(
-                                cu_d, len(u_subs), cl_d, cc_d, max_cross_per_sub
+                                cu_d, len(u_subs), cl_d, cc_d, c_sub_cap
                             )
                             cross_cpu = (
                                 len(u_subs),
@@ -876,7 +887,7 @@ class CausalStreamIndex:
                         h1_c = h1_c[kp_uz1]
                         h1_l = h1_l[kp_uz1]
                         kp_1 = self._top_k_per_group_lex(
-                            h1_u, len(u_subs), h1_l, h1_c, hop1_cap
+                            h1_u, len(u_subs), h1_l, h1_c, h1_cap
                         )
                         e1_u = h1_u[kp_1]
                         e1_r = self.tr_r[h1_tr[kp_1]]
@@ -911,7 +922,7 @@ class CausalStreamIndex:
                                 h2_c = h2_c[kp_zo2]
                                 h2_l = h2_l[kp_zo2]
                                 kp_2 = self._top_k_per_group_lex(
-                                    h2_z, len(u_z), h2_l, h2_c, hop2_cap
+                                    h2_z, len(u_z), h2_l, h2_c, h2_cap
                                 )
                                 h2_z_blind = h2_z[kp_2]
                                 h2_r_blind = self.tr_r[h2_tr[kp_2]]
@@ -1061,8 +1072,9 @@ def build_in_window_hop2(
     pair_queries: torch.Tensor,
     num_rels: int,
     *,
-    hop1_cap: int = 12,
-    hop2_cap: int = 16,
+    horizon: Optional[int] = None,
+    hop1_cap: Optional[int] = None,
+    hop2_cap: Optional[int] = None,
 ):
     """Fallback causal 2-hop extraction `(s, r1, z) -> (z, r2, o)` directly from an in-window `triple_struct`
     when `snapshots` are standalone graphs without a `_tkg_ref` timeline."""
@@ -1071,14 +1083,17 @@ def build_in_window_hop2(
         if not q_len or not len(sr):
             return None
         r = int(num_rels)
-        horizon = present_bool.size(1)
+        win_slots = present_bool.size(1)
+        h_k = max(1, int(win_slots if horizon is None else horizon))
+        h1_cap = int((2 * h_k) if hop1_cap is None else hop1_cap)
+        h2_cap = int(h_k if hop2_cap is None else hop2_cap)
         tr_sub = (groups // r)[sr]
         tr_rel = (groups % r)[sr]
         tr_cnt = present_bool.sum(dim=1).to(torch.float32)
-        if horizon > 0:
-            slot_idx = torch.arange(1, horizon + 1, device=present_bool.device, dtype=torch.int64)
+        if win_slots > 0:
+            slot_idx = torch.arange(1, win_slots + 1, device=present_bool.device, dtype=torch.int64)
             last_slot1 = (present_bool.to(torch.int64) * slot_idx.unsqueeze(0)).amax(dim=1)
-            tr_gap = (horizon + 1 - last_slot1).clamp_min(1).to(torch.float32)
+            tr_gap = (win_slots + 1 - last_slot1).clamp_min(1).to(torch.float32)
         else:
             tr_gap = torch.ones_like(tr_cnt)
 
@@ -1090,7 +1105,7 @@ def build_in_window_hop2(
         if not cand1.numel():
             return None
         h1_u = pos_u[cand1]
-        kp1 = CausalStreamIndex._top_k_per_group_lex(h1_u, len(u_subs), -tr_gap[cand1], tr_cnt[cand1], hop1_cap)
+        kp1 = CausalStreamIndex._top_k_per_group_lex(h1_u, len(u_subs), -tr_gap[cand1], tr_cnt[cand1], h1_cap)
         sel1 = cand1[kp1]
         e1_u = h1_u[kp1]
         e1_r = tr_rel[sel1]
@@ -1124,7 +1139,7 @@ def build_in_window_hop2(
             )
         h2_z = pos_z[cand2]
         z_true_deg = group_counts(h2_z, len(u_z))
-        kp2 = CausalStreamIndex._top_k_per_group_lex(h2_z, len(u_z), -tr_gap[cand2], tr_cnt[cand2], hop2_cap)
+        kp2 = CausalStreamIndex._top_k_per_group_lex(h2_z, len(u_z), -tr_gap[cand2], tr_cnt[cand2], h2_cap)
         sel2 = cand2[kp2]
         return (
             len(u_subs),
@@ -1188,10 +1203,13 @@ def causal_prefix_context(
     snapshots,
     pair_queries: torch.Tensor,
     *,
-    max_same_poles: int = 84,
-    max_cross_per_sub: int = 96,
-    hop1_cap: int = 28,
-    hop2_cap: int = 20,
+    horizon: Optional[int] = None,
+    max_same_poles: int = 64,
+    num_cross_modes: int = 8,
+    num_peer_modes: int = 8,
+    max_cross_per_sub: Optional[int] = None,
+    hop1_cap: Optional[int] = None,
+    hop2_cap: Optional[int] = None,
     guided_hop2_cap: Optional[int] = None,
     max_rels_per_pair: int = 2,
 ):
@@ -1225,11 +1243,15 @@ def causal_prefix_context(
         while len(_TKG_CAUSAL_INDEX_CACHE) > 16:
             _TKG_CAUSAL_INDEX_CACHE.popitem(last=False)
 
+    h_k = max(1, len(snapshots)) if horizon is None else max(1, int(horizon))
     return cidx.query_causal_prefix(
         pair_queries,
         max_hist_snap=int(max_hist_snap),
         win_first_snap=int(win_first_snap),
+        horizon=h_k,
         max_same_poles=max_same_poles,
+        num_cross_modes=num_cross_modes,
+        num_peer_modes=num_peer_modes,
         max_cross_per_sub=max_cross_per_sub,
         hop1_cap=hop1_cap,
         hop2_cap=hop2_cap,
