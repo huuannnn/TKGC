@@ -638,7 +638,12 @@ class CausalStreamIndex:
         val_sr, cnt_sr, last_sr = self._bsearch_inclusive(
             self.sr_occ_starts, self.sr_occ_counts, self.sr_first_snap, self.sr_occ_snap, win_first_snap - 1
         )
-        out_sr = val_sr & (cnt_sr > 0)
+        cnt64 = cnt_sr.to(torch.int64)
+        tot64 = self.sr_occ_counts.to(torch.int64)
+        has_more = cnt64 < tot64
+        next_idx = (self.sr_occ_starts + cnt64).clamp_max(max(len(self.sr_occ_snap) - 1, 0))
+        in_win_sr = has_more & (self.sr_occ_snap[next_idx] <= max_hist_snap)
+        out_sr = val_sr & (cnt_sr > 0) & (~in_win_sr)
         if not bool(out_sr.any()):
             return None
         r = self.num_rels

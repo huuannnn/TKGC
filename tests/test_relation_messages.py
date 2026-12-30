@@ -1236,6 +1236,122 @@ class EmbeddingTests(unittest.TestCase):
         priors_ody = out_ody[12]
         self.assertGreater(priors_ody[0, 1].item(), priors_ody[0, 2].item())
 
+    def test_strict_out_of_window_role_mem_m3_trajectory_and_reciprocal_hadamard(self):
+        from datasets import Quadruple, TemporalKnowledgeGraph
+
+        # 1) (a) Strict out-of-window role memory (`last_sr < win_first_snap`) + factored `_build_role_signatures` exactness:
+        # Pair (0, 0) occurs at t=0 AND t=2 (active inside window [t=1, t=2]); pair (1, 1) occurs ONLY at t=0 (strictly dormant);
+        # pair (2, 0) occurs at t=0 AND future t=3 (> max_hist_snap=2, so strictly dormant relative to window [t=1, t=2] with zero future leakage!).
+        quads_rm = [
+            Quadruple(0, 0, 4, 0),
+            Quadruple(1, 1, 5, 0),
+            Quadruple(2, 0, 6, 0),
+            Quadruple(3, 1, 7, 1),
+            Quadruple(0, 0, 4, 2),
+            Quadruple(2, 0, 6, 3),
+        ]
+        tkg_rm = TemporalKnowledgeGraph(quadruples=quads_rm, num_nodes=8, num_rels=2, add_inverse=False)
+        cidx_rm = history_ops.CausalStreamIndex(tkg_rm)
+        rm_out = cidx_rm._build_out_of_window_role_mem(max_hist_snap=2, win_first_snap=1)
+        self.assertIsNotNone(rm_out)
+        rm_pairs = set(zip(rm_out[0].tolist(), rm_out[1].tolist()))
+        self.assertNotIn((0, 0), rm_pairs)
+        self.assertIn((1, 1), rm_pairs)
+        self.assertIn((2, 0), rm_pairs)
+
+        # Verify factored `_build_role_signatures` matches explicit `[N_rm, d]` `_lag_vector_at_gap` reference + gradients to 1e-12:
+        comp = self.ns["InductiveRepresentationComposer"](num_rels=4, dim=8, max_history_len=4).double().eval()
+        ent_g = self.ent.clone().requires_grad_(True)
+        rel_g = self.rel.clone().requires_grad_(True)
+        rm_probe = (
+            torch.tensor([1, 2, 1], dtype=torch.long),
+            torch.tensor([1, 0, 3], dtype=torch.long),
+            torch.tensor([3.0, 1.0, 5.0], dtype=torch.float64),
+            torch.tensor([2.0, 6.0, 18.0], dtype=torch.float64),
+        )
+        empty_i64 = torch.empty(0, dtype=torch.long)
+        empty_f64 = torch.empty((0, 1), dtype=torch.float64)
+        empty_tau = torch.empty((0, 8), dtype=torch.float64)
+        k_probe = ent_g.new_full((4, 4), 0.25)
+        phi_f, psi_f = comp._build_role_signatures(
+            ent_g, rel_g, empty_i64, empty_i64, empty_i64, empty_f64, empty_tau, empty_f64,
+            use_sphere=True, stream_role_mem=rm_probe, kernel=k_probe,
+        )
+        r_lam = F.softplus(comp.out_decay_rate(comp.event_relation(rel_g)))
+        t_vec_ref = comp._lag_vector_at_gap(rm_probe[1], rm_probe[3], 4, r_lam)
+        rm_dec_ref = torch.exp(-r_lam[rm_probe[1]] * torch.log1p(rm_probe[3].unsqueeze(-1) / 4.0))
+        rm_mass_ref = (rm_probe[2].unsqueeze(-1) / (rm_probe[2].unsqueeze(-1) + rm_probe[3].unsqueeze(-1))) * rm_dec_ref
+        sig_act_ref = torch.tanh(torch.log1p(rm_mass_ref)) * F.softplus(comp.sig_role_act_time(t_vec_ref))
+        role_sal_ref = F.softplus(rel_g @ comp.sig_role_salience)
+        role_poles_ref = comp.role_spectrum_basis.to(rel_g.dtype) + (rel_g @ comp.sig_role_proj)
+        w_ref = role_sal_ref[rm_probe[1]] * sig_act_ref
+        spec_tot_ref = ent_g.new_zeros(ent_g.shape).index_add(0, rm_probe[0], w_ref * role_poles_ref[rm_probe[1]])
+        spec_den_ref = ent_g.new_zeros((len(ent_g), 1)).index_add(0, rm_probe[0], w_ref)
+        base_raw_ref = self.ns["spherical_project"](comp.sig_ent_drop(F.gelu(comp.sig_ent_1(ent_g))) @ comp.sig_ent_2)
+        base_sig_ref = torch.sigmoid(comp.sig_base_gate(ent_g)) * base_raw_ref
+        for u_act in (1, 2):
+            comb_u = base_sig_ref[u_act] + torch.tanh(torch.log1p(spec_den_ref[u_act])) * (spec_tot_ref[u_act] / spec_den_ref[u_act])
+            exp_u = self.ns["spherical_project"](comb_u.unsqueeze(0)).squeeze(0)
+            torch.testing.assert_close(phi_f[u_act], exp_u, atol=1e-12, rtol=1e-12)
+        grads_rm = torch.autograd.grad(
+            (phi_f.square().sum() + psi_f.square().sum()),
+            (ent_g, rel_g, comp.lag_emb.weight, comp.far_lag_emb, *comp.sig_role_act_time.parameters(), *comp.rec_act_time.parameters()),
+        )
+        for g_r in grads_rm:
+            self.assertTrue(torch.isfinite(g_r).all().item() and g_r.norm().item() > 0.0)
+
+        # 2) (b) Reciprocal inverse-relation awareness in `_rel_pair_hadamard`:
+        with torch.no_grad():
+            comp.relation_recip_sender.copy_(torch.eye(8, dtype=torch.double) * 0.75)
+        sources_01 = torch.tensor([1, 2], dtype=torch.long)
+        had_full = comp._rel_pair_hadamard(self.rel, sources_01)
+        had_sp = comp._rel_pair_hadamard(
+            self.rel, sources_01, torch.tensor([0, 0], dtype=torch.long), torch.tensor([0, 1], dtype=torch.long)
+        )
+        torch.testing.assert_close(had_full[0], had_sp, atol=1e-12, rtol=1e-12)
+        exp_snd_1 = comp.relation_sender(self.rel[1]) + (self.rel[3] @ comp.relation_recip_sender)
+        torch.testing.assert_close(had_full[0, 0], comp.relation_receiver(self.rel[0]).sigmoid() * exp_snd_1, atol=1e-12, rtol=1e-12)
+
+        # 3) (c) Module 1 `m = 3` multi-snapshot subject-active trajectory + cosine time-gap attention:
+        # Discontinuous subjects 0 and 1 share identical initial embeddings, are BOTH absent from `L = 2` local window `[t=3, t=4]`,
+        # AND share the EXACT SAME latest active interaction `(u, 0, 5)` at `t = 2`, differing ONLY in their earlier trajectory (`t = 0` vs `t = 1`)!
+        quads_m3 = [
+            Quadruple(0, 1, 4, 0),
+            Quadruple(1, 1, 4, 1),
+            Quadruple(0, 0, 5, 2),
+            Quadruple(1, 0, 5, 2),
+            Quadruple(6, 2, 7, 3),
+            Quadruple(6, 2, 8, 4),
+            Quadruple(0, 0, 5, 5),
+            Quadruple(1, 0, 5, 5),
+        ]
+        tkg_m3 = TemporalKnowledgeGraph(quadruples=quads_m3, num_nodes=10, num_rels=3, add_inverse=True)
+        model_m3 = self.ns["Model"](10, 6, 8, L=2, max_global_len=2, dropout=0.0).double().eval()
+        with torch.no_grad():
+            w0 = model_m3.entity_table.weight.detach().clone()
+            model_m3.load_state_dict({"entity_table.weight": torch.cat((w0[:1], w0[:1], w0[2:]), dim=0)}, strict=False)
+        snaps_34 = [tkg_m3.get_snapshot(3), tkg_m3.get_snapshot(4)]
+        q_m3 = torch.tensor([[0, 0, 5, 5], [1, 0, 5, 5]], dtype=torch.long)
+        sc_m3, _ = model_m3(snaps_34, q_m3, [3, 4], 5, snaps_34, [3, 4], _capture_qualitative=True)
+        q_sub_m3 = model_m3.last_auxiliary["_qual_q_sub_state"]
+        torch.testing.assert_close(q_sub_m3.norm(dim=-1), q_sub_m3.new_full((2,), 8.0 ** 0.5))
+        # Multi-snapshot time-gap attention differentiates subject 0 (`dt = [5, 3]`) from subject 1 (`dt = [4, 3]`) on S_d:
+        self.assertFalse(torch.allclose(q_sub_m3[0], q_sub_m3[1]))
+        evo_m3 = model_m3.evolution
+        traj_grads = torch.autograd.grad(
+            sc_m3[0, 5] - sc_m3[1, 4],
+            (
+                evo_m3.time_gap_freq,
+                evo_m3.time_gap_phase,
+                *evo_m3.traj_q_proj.parameters(),
+                *evo_m3.traj_k_proj.parameters(),
+                *evo_m3.traj_v_proj.parameters(),
+            ),
+        )
+        for tg in traj_grads:
+            self.assertTrue(torch.isfinite(tg).all().item() and tg.norm().item() > 0.0)
+
+
 
 
 

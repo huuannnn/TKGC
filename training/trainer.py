@@ -547,6 +547,8 @@ class Trainer:
             self.efficiency_profiler.log_efficiency_stats(loader)
         finally:
             self._clear_step_auxiliary()
+            if self.device.type == "cuda":
+                torch.cuda.empty_cache()
 
     def save_configs(self) -> None:
         clean_ds_cfg = {k: v for k, v in self.dataset_config.items() if not str(k).startswith("_")}
@@ -750,6 +752,8 @@ class Trainer:
         self.save_checkpoint("final.pt")
         self.logger.log_training_completed()
         self._log_training_summary(train_times, val_times)
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
 
         history = {"train": self.epoch_losses, "val": self.val_losses, "val_mrr": self.val_mrrs}
         if diagnostics:
@@ -782,6 +786,8 @@ class Trainer:
         regime_dataset=None,
     ) -> dict:
         """Collect ranking metrics and optional historical regime breakdown in one pass."""
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
         self._reset_peak_vram()
         evaluator = self.evaluator if tuple(self.evaluator.ks) == tuple(ks) else RankingEvaluator(ks=ks)
         regimes = HistoricalRegimeEvaluator(regime_dataset, ks) if regime_dataset is not None else None
