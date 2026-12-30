@@ -975,6 +975,50 @@ class ModelContractTests(unittest.TestCase):
                 mdl_a.identity_anchor_gate = saved_gate
             torch.testing.assert_close(sc_a_no_anc, sc_no_anc_fresh, rtol=1e-6, atol=1e-6)
 
+    def test_representation_xray_audit_and_dashboard_execute_cleanly(self):
+        from analysis.representation_xray import (
+            audit_core_representations,
+            format_xray_report,
+            plot_xray_dashboard,
+        )
+        ns = notebook_model()
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'toy'
+            path.mkdir()
+            (path / 'stat.txt').write_text('9 2 5\n')
+            (path / 'train.txt').write_text(
+                '0 0 2 10\n1 0 2 20\n1 0 3 20\n1 0 4 20\n0 1 7 20\n'
+                '0 0 2 40\n0 0 3 40\n0 0 4 40\n2 1 5 40\n'
+            )
+            (path / 'valid.txt').write_text('3 1 4 70\n')
+            (path / 'test.txt').write_text('0 0 3 90\n0 0 7 90\n3 0 5 90\n6 0 2 90\n')
+            dcfg = dict(dataset='toy', data_root=root, history_len=2, max_global_len=3, add_inverse=True)
+            train_ds, _, test_ds = TKGDataset.build_splits_and_update_config(dcfg)
+            mcfg = dict(ns['model_config'], embedding_dim=8, channels=4, num_same_modes=8, num_inductive_modes=4)
+            model = ns['Model'].from_config(mcfg, dcfg, train_ds.num_nodes, train_ds.num_rels)
+            model.train()
+            logger = SimpleNamespace(get_log_dir=lambda: root, log=lambda *args: None)
+            trainer = Trainer(model, logger, mcfg, dict(ns['train_config'], device='cpu'), dcfg)
+            ent_ans, _ = build_filter_answers_from_quads(
+                test_ds.train_quads, test_ds.valid_quads, test_ds.test_quads,
+                include_relations=False, raw_num_rels=test_ds.raw_num_rels, add_inverse=True,
+            )
+            xray_dir = Path(root) / 'xray_out'
+            bundle = audit_core_representations(
+                trainer, test_ds.get_loader(), test_ds, ent_answers=ent_ans, out_dir=xray_dir
+            )
+            # Must restore model.training mode cleanly after audit:
+            self.assertTrue(model.training)
+            self.assertGreater(bundle['total_test_queries'], 0)
+            self.assertGreater(bundle['module1_entity_manifold']['effective_rank_Estar'], 1.0)
+            self.assertEqual(bundle['module3_dual_sphere']['mean_Psi_norm_cold'], 0.0)
+            md_text = format_xray_report(bundle)
+            self.assertIn('Pole Recall (Same / Cross / Peer)', md_text)
+            pdf_path = plot_xray_dashboard(bundle, out_dir=xray_dir, show=False)
+            self.assertTrue(pdf_path.exists())
+            self.assertTrue((xray_dir / 'fig_xray_4module_representations.png').exists())
+            self.assertTrue((xray_dir / 'xray_regime_funnel_and_logits.csv').exists())
+
 
 if __name__ == '__main__':
     unittest.main()
