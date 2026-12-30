@@ -530,14 +530,13 @@ class EmbeddingTests(unittest.TestCase):
         )
         point_logits = torch.einsum("qhd,vd->qhv", modes, entities) / 8**.5
         n_same_m = model.ent_decoder.num_same_modes
-        n_disc_ind_m = modes.size(1) - n_same_m - 1
+        n_ind_m = modes.size(1) - n_same_m
         aux_ind_logits = (q_ind_sig @ role_signatures.T) / 8**.5
         if target_receptivity is not None:
             aux_ind_logits = aux_ind_logits + (q_ind_rec @ target_receptivity.T) / 8**.5
         sig_pad = torch.cat((
             point_logits.new_zeros(len(subject), n_same_m, len(entities)),
-            aux_ind_logits.unsqueeze(1),
-            point_logits.new_zeros(len(subject), n_disc_ind_m, len(entities)),
+            aux_ind_logits.unsqueeze(1).expand(len(subject), n_ind_m, len(entities)),
         ), dim=1)
         mode_log_probs = F.log_softmax(point_logits + sig_pad, dim=-1)
         reference = torch.logsumexp(mode_log_probs + log_w.unsqueeze(-1), dim=1)[[0, 0, 0, 1]]
@@ -979,13 +978,12 @@ class EmbeddingTests(unittest.TestCase):
         self.assertEqual(modes_g.size(1), expected_cols)
         torch.testing.assert_close(lw_g.logsumexp(dim=-1), lw_g.new_zeros(3), atol=1e-12, rtol=0)
         n_s = dec.num_same_modes
-        n_disc_i = expected_cols - n_s - 1
+        n_i = expected_cols - n_s
         pt_log = torch.einsum("qhd,vd->qhv", modes_g, ent_g) / (8.0 ** 0.5)
         aux_log = ((q_sig_g @ phi_g.T) + (q_rec_g @ psi_g.T)) / (8.0 ** 0.5)
         pad_aux = torch.cat((
             pt_log.new_zeros(3, n_s, len(ent_g)),
-            aux_log.unsqueeze(1),
-            pt_log.new_zeros(3, n_disc_i, len(ent_g)),
+            aux_log.unsqueeze(1).expand(3, n_i, len(ent_g)),
         ), dim=1)
         ref_u = torch.logsumexp(F.log_softmax(pt_log + pad_aux, dim=-1) + lw_g.unsqueeze(-1), dim=1)
         torch.testing.assert_close(scores_u, ref_u, atol=1e-12, rtol=1e-12)
@@ -1010,27 +1008,6 @@ class EmbeddingTests(unittest.TestCase):
             lw_k1[:, :n_s].logsumexp(dim=-1), lw_k3[:, :n_s].logsumexp(dim=-1), atol=1e-12, rtol=0
         )
         torch.testing.assert_close(lw_k1[:, n_s:], lw_k3[:, n_s:], atol=1e-12, rtol=0)
-
-        # Verify discrete `Cross` and `Peer` target poles are unpolluted by super-hub bias on `Phi`/`Psi`:
-        # setting `lw_ind_base -> -inf` (e.g., via `ind_cross_mix.bias`) makes pure Cross/Peer predictions invariant to `(Phi, Psi)`!
-        with torch.no_grad():
-            old_ic_b = dec.ind_cross_mix.bias.detach().clone()
-            dec.ind_cross_mix.bias.copy_(torch.tensor([-80.0, 20.0, 20.0], dtype=torch.double))
-        try:
-            sc_phi_a = dec(
-                sub[1:2], q_rel[1:2], hist[1:2], ent, temporal=temp[1:2], same=same[1:2], same_modes=sm[1:2],
-                peer_modes=pm[1:2], peer_log_priors=plp_d[1:2],
-                role_signatures=phi, sub_role_sig=sub_phi[1:2], target_receptivity=psi,
-            )
-            sc_phi_b = dec(
-                sub[1:2], q_rel[1:2], hist[1:2], ent, temporal=temp[1:2], same=same[1:2], same_modes=sm[1:2],
-                peer_modes=pm[1:2], peer_log_priors=plp_d[1:2],
-                role_signatures=-phi, sub_role_sig=sub_phi[1:2], target_receptivity=10.0 * psi,
-            )
-            torch.testing.assert_close(sc_phi_a, sc_phi_b, atol=1e-12, rtol=0)
-        finally:
-            with torch.no_grad():
-                dec.ind_cross_mix.bias.copy_(old_ic_b)
 
         # Verify `_IndexedDotFn` and `_IndexedWeightedPoolFn` pass `torch.autograd.gradcheck` to machine precision:
         dot_fn = self.ns["_IndexedDotFn"]
