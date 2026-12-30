@@ -110,3 +110,29 @@ class ValidationDiagnostics(unittest.TestCase):
         comp = self.tr.model.inductive_composer
         self.assertTrue(comp.training)
         self.assertFalse(comp._forward_hooks)
+
+    def test_best_checkpoint_saves_strict_peak_while_patience_uses_min_delta(self):
+        tr = self.tr
+        tr.min_delta = 1e-4
+        saved_calls = []
+        with patch.object(tr, "save_checkpoint", side_effect=lambda name: saved_calls.append(name)):
+            best_p, bad, saved, best_s = tr._update_best_checkpoint(
+                0.87000, float("-inf"), 0, maximize=True, best_saved_metric=float("-inf")
+            )
+            self.assertEqual((best_p, bad, saved, best_s), (0.87000, 0, True, 0.87000))
+            # Sub-min_delta gain (+0.00006 < 1e-4) MUST still overwrite best.pt while incrementing patience bad_epochs:
+            best_p, bad, saved, best_s = tr._update_best_checkpoint(
+                0.87006, best_p, bad, maximize=True, best_saved_metric=best_s
+            )
+            self.assertEqual((best_p, bad, saved, best_s), (0.87000, 1, True, 0.87006))
+            # Lower metric neither saves nor resets bad_epochs:
+            best_p, bad, saved, best_s = tr._update_best_checkpoint(
+                0.87004, best_p, bad, maximize=True, best_saved_metric=best_s
+            )
+            self.assertEqual((best_p, bad, saved, best_s), (0.87000, 2, False, 0.87006))
+            # Gain exceeding min_delta (+0.00020 > 1e-4) saves best.pt AND resets bad_epochs to 0:
+            best_p, bad, saved, best_s = tr._update_best_checkpoint(
+                0.87020, best_p, bad, maximize=True, best_saved_metric=best_s
+            )
+            self.assertEqual((best_p, bad, saved, best_s), (0.87020, 0, True, 0.87020))
+        self.assertEqual(saved_calls, ["best.pt", "best.pt", "best.pt"])

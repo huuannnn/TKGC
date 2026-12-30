@@ -601,16 +601,24 @@ class Trainer:
         best_metric: float,
         bad_epochs: int,
         maximize: bool = False,
+        best_saved_metric: Optional[float] = None,
     ):
-        improved = (
+        prev_saved = best_metric if best_saved_metric is None else best_saved_metric
+        strictly_better = (metric_value > prev_saved) if maximize else (metric_value < prev_saved)
+        if strictly_better:
+            self.save_checkpoint("best.pt")
+            new_saved = metric_value
+        else:
+            new_saved = prev_saved
+
+        patience_improved = (
             metric_value > best_metric + self.min_delta
             if maximize
             else metric_value < best_metric - self.min_delta
         )
-        if improved:
-            self.save_checkpoint("best.pt")
-            return metric_value, 0, True
-        return best_metric, bad_epochs + 1, False
+        if patience_improved:
+            return metric_value, 0, strictly_better, new_saved
+        return best_metric, bad_epochs + 1, strictly_better, new_saved
 
     def _should_stop_early(self, bad_epochs: int) -> bool:
         return self.patience is not None and bad_epochs >= self.patience
@@ -655,6 +663,7 @@ class Trainer:
     def _fit(self, train_loader, val_loader, val_ent_answers, diagnostics):
         maximize_val = self.val_monitor == "val_mrr"
         best_val_metric = float("-inf") if maximize_val else float("inf")
+        best_saved_val = best_val_metric
         bad_epochs = 0
         train_times: list[float] = []
         val_times: list[float] = []
@@ -715,19 +724,20 @@ class Trainer:
                 monitored_val = val_mrr if maximize_val else val_loss
                 self._step_scheduler(monitored_val)
 
-                best_val_metric, bad_epochs, _ = self._update_best_checkpoint(
+                best_val_metric, bad_epochs, _, best_saved_val = self._update_best_checkpoint(
                     monitored_val,
                     best_val_metric,
                     bad_epochs,
                     maximize=maximize_val,
+                    best_saved_metric=best_saved_val,
                 )
 
                 if self._should_stop_early(bad_epochs):
                     elapsed_time = time.time() - fit_start_time
                     best_label = (
-                        f"Best Val MRR: {best_val_metric:.6f}"
+                        f"Best Val MRR: {best_saved_val:.6f}"
                         if maximize_val
-                        else f"Best Val Loss: {best_val_metric:.6f}"
+                        else f"Best Val Loss: {best_saved_val:.6f}"
                     )
                     self.logger.log(
                         "INFO",
