@@ -303,8 +303,9 @@ class EmbeddingTests(unittest.TestCase):
     def test_all_three_contexts_receive_prediction_gradients(self):
         ent, rel = self.ent.requires_grad_(), self.rel.requires_grad_()
         kernel = self.ent.new_tensor([[.3, .7]]).expand(4, 2).log().requires_grad_()
-        # Include inverse edges `j + 2` in local graph so subject 0 has active incoming local role facets `(1 -> 0)` on multiple roles!
-        early = snapshot([(0, 0, 1), (1, 2, 0), (0, 2, 4), (4, 0, 0), (2, 2, 4), (2, 0, 1)])
+        # Include inverse edges `j + 2` in local graph so subject 0 has active incoming local role facets `(1 -> 0)` on multiple roles,
+        # plus `(0, 2, 3)` in `early` paired with `(0, 0, 3)` in `late` so dyadic cross-revival (`same_dyad_compat`) is also active alongside disjoint Cross `{4}`!
+        early = snapshot([(0, 0, 1), (1, 2, 0), (0, 2, 4), (4, 0, 0), (0, 2, 3), (3, 0, 0), (2, 2, 4), (2, 0, 1)])
         late = snapshot([(0, 0, 1), (1, 2, 0), (0, 0, 3), (3, 2, 0), (2, 0, 3), (1, 2, 5)])
         evo = self.ns["EvolutionModule"](10, 4, 8).double().eval()
         _, _, _, _ = evo([early, late], ent, rel, [1, 2], 3, 1.0, return_all=False)
@@ -1141,6 +1142,63 @@ class EmbeddingTests(unittest.TestCase):
         grads_cf = torch.autograd.grad(loss_cf, (ent_g, rel_g, comp.sig_conc_prior.weight, comp.sig_conc_prior.bias))
         for g in grads_cf:
             self.assertTrue(torch.isfinite(g).all().item() and g.norm().item() > 0.0)
+
+    def test_dyadic_cross_revival_and_subject_personalized_inductive_poles(self):
+        # 1) Suggestion 1 — Symmetric Dyadic Cross-Revival inside `Same(s, r)`:
+        # Make targets 3 and 4 share IDENTICAL embeddings so neither point compatibility nor LSO can distinguish them,
+        # and place NO other subject `(p != 0, 0, 3)` on relation 0 (`lso_out == 0` for both 3 and 4!).
+        comp = self.ns["InductiveRepresentationComposer"](
+            num_rels=4, dim=8, max_history_len=2, num_same_modes=4, num_cross_modes=2, num_peer_modes=2
+        ).double().eval()
+        raw_e = torch.randn(8, 8, dtype=torch.double)
+        raw_e = torch.cat((raw_e[:4], raw_e[3:4], raw_e[5:]), dim=0)
+        ent = self.ns["spherical_project"](raw_e)
+        rel = self.ns["spherical_project"](torch.randn(4, 8, dtype=torch.double))
+        k_unif = ent.new_full((4, 2), 0.5)
+
+        # Out-of-window `Same(0, 0)` has dormant targets 3 and 4 with identical `(count=2, gap=20)`;
+        # inside the window ONLY subject 0's own cross-relation interaction `(0, 2, 3)` occurs (plus unrelated `(6, 1, 7)`):
+        ev_dyad = history_ops.collect_window_events([snapshot([(6, 1, 7)]), snapshot([(0, 2, 3)])], ent.device)
+        ev_idle = history_ops.collect_window_events([snapshot([(6, 1, 7)]), snapshot([(6, 1, 7)])], ent.device)
+        pairs_q0 = torch.tensor([[0, 0]], dtype=torch.long)
+        same_out = (
+            torch.tensor([0, 0], dtype=torch.long),
+            torch.tensor([3, 4], dtype=torch.long),
+            torch.tensor([2, 2], dtype=torch.long),
+            torch.tensor([20, 20], dtype=torch.long),
+        )
+        c_idle, act_idle = comp._contexts(ent, rel, k_unif, ev_idle, pairs_q0, causal_prefix=(same_out, None, None, None))
+        c_dyad, act_dyad = comp._contexts(ent, rel, k_unif, ev_dyad, pairs_q0, causal_prefix=(same_out, None, None, None))
+        # Without dyadic trigger, 3 and 4 tie identically; with `(0, 2, 3)`, Cross excludes 3 (`0` cross poles) while Same strictly ranks 3 above 4!
+        torch.testing.assert_close(c_idle["same_modes_log_prior"][0, 0], c_idle["same_modes_log_prior"][0, 1])
+        self.assertGreater(c_dyad["same_modes_log_prior"][0, 0].item(), c_dyad["same_modes_log_prior"][0, 1].item())
+        self.assertEqual(int((c_dyad["cross_modes"][0].norm(dim=-1) > 1e-6).sum().item()), 0)
+        self.assertFalse(torch.allclose(act_dyad[0], act_idle[0]))
+
+        # Symmetric in-window check: `(0, 0, 3)` and `(0, 0, 4)` at the same lag tie without `(0, 2, 3)`, and `(0, 2, 3)` strictly boosts 3:
+        ev_in_tie = history_ops.collect_window_events([snapshot([(0, 0, 3), (0, 0, 4)]), snapshot([(6, 1, 7)])], ent.device)
+        ev_in_dy = history_ops.collect_window_events([snapshot([(0, 0, 3), (0, 0, 4)]), snapshot([(0, 2, 3)])], ent.device)
+        c_in_tie, _ = comp._contexts(ent, rel, k_unif, ev_in_tie, pairs_q0)
+        c_in_dy, _ = comp._contexts(ent, rel, k_unif, ev_in_dy, pairs_q0)
+        torch.testing.assert_close(c_in_tie["same_modes_log_prior"][0, 0], c_in_tie["same_modes_log_prior"][0, 1])
+        self.assertGreater(c_in_dy["same_modes_log_prior"][0, 0].item(), c_in_dy["same_modes_log_prior"][0, 1].item())
+
+        # 2) Suggestion 2 — Subject-Personalized `(s, r_q, o)` Inductive Pole Scoring (`0` extra parameters):
+        # Distinct subjects `0` and `1` query the SAME relation `r_q = 0` and share the exact same Cross candidate set `{5, 6, 7}`
+        # with identical event masses (`(0, 2, 5..7)` and `(1, 2, 5..7)`). Subject personalization differentiates their Cross pole priors,
+        # including under `use_same_channel=False` (`C1_without_same`)!
+        ent_distinct = self.ns["spherical_project"](torch.randn(8, 8, dtype=torch.double))
+        g_shared_cands = snapshot([(0, 2, 5), (0, 2, 6), (0, 2, 7), (1, 2, 5), (1, 2, 6), (1, 2, 7)])
+        ev_shared = history_ops.collect_window_events([g_shared_cands], ent_distinct.device)
+        k_1 = ent_distinct.new_ones((4, 1))
+        pairs_01 = torch.tensor([[0, 0], [1, 0]], dtype=torch.long)
+        for use_same in (True, False):
+            comp_p = self.ns["InductiveRepresentationComposer"](
+                num_rels=4, dim=8, max_history_len=1, num_same_modes=4, num_cross_modes=2, num_peer_modes=2,
+                use_same_channel=use_same,
+            ).double().eval()
+            c_01, _ = comp_p._contexts(ent_distinct, rel, k_1, ev_shared, pairs_01)
+            self.assertFalse(torch.allclose(c_01["cross_log_priors"][0], c_01["cross_log_priors"][1]))
 
 
 
