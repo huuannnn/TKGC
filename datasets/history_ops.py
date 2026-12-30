@@ -478,7 +478,9 @@ def clear_event_cache() -> None:
         cidx._prefix_query_cache.clear()
         cidx._prefix_ptr_cache.clear()
         cidx._role_mem_cache.clear()
+        cidx._prewin_tr_cache.clear()
         cidx._role_mem_bytes = 0
+        cidx._prewin_tr_bytes = 0
         cidx._prefix_bytes = 0
 
 
@@ -522,6 +524,9 @@ class CausalStreamIndex:
             self._role_mem_cache: OrderedDict = OrderedDict()
             self._role_mem_bytes: int = 0
             self.max_role_mem_bytes: int = 512 * 1024 * 1024
+            self._prewin_tr_cache: OrderedDict = OrderedDict()
+            self._prewin_tr_bytes: int = 0
+            self.max_prewin_tr_bytes: int = 256 * 1024 * 1024
             self._prefix_bytes: int = 0
             self.max_prefix_cache: int = 512
             self.max_prefix_bytes: int = 1600 * 1024 * 1024
@@ -530,6 +535,7 @@ class CausalStreamIndex:
             if not len(quads):
                 empty64 = torch.empty(0, dtype=torch.int64)
                 empty32 = torch.empty(0, dtype=torch.int32)
+                self.tr_keys = empty64
                 self.tr_starts = empty64
                 self.tr_counts = empty32
                 self.occ_snap = empty32
@@ -561,6 +567,7 @@ class CausalStreamIndex:
             occ_snap = (u_ts % max(n_snaps, 1)).to(torch.int32)
 
             u_triples, tr_counts = torch.unique_consecutive(occ_triple, return_counts=True)
+            self.tr_keys = u_triples.to(torch.int64)
             self.tr_starts = (tr_counts.cumsum(0) - tr_counts).to(torch.int64)
             self.tr_counts = tr_counts.to(torch.int32)
             self.occ_snap = occ_snap
@@ -629,9 +636,9 @@ class CausalStreamIndex:
         if win_first_snap <= 0 or not len(self.u_sr):
             return None
         val_sr, cnt_sr, last_sr = self._bsearch_inclusive(
-            self.sr_occ_starts, self.sr_occ_counts, self.sr_first_snap, self.sr_occ_snap, max_hist_snap
+            self.sr_occ_starts, self.sr_occ_counts, self.sr_first_snap, self.sr_occ_snap, win_first_snap - 1
         )
-        out_sr = val_sr & (last_sr < win_first_snap)
+        out_sr = val_sr & (cnt_sr > 0)
         if not bool(out_sr.any()):
             return None
         r = self.num_rels
@@ -642,6 +649,44 @@ class CausalStreamIndex:
             cnt_sr[out_sr].to(dtype=torch.float32),
             (max_hist_snap + 1 - last_sr[out_sr]).clamp_min(1).to(dtype=torch.float32),
         )
+
+    def _build_prewin_triple_stats(self, keys_cpu: torch.Tensor, max_hist_snap: int, win_first_snap: int):
+        if win_first_snap <= 0 or not keys_cpu.numel() or not len(self.tr_keys):
+            return None
+        pos = torch.searchsorted(self.tr_keys, keys_cpu).clamp_max(len(self.tr_keys) - 1)
+        matched = self.tr_keys[pos] == keys_cpu
+        val_b, cnt_b, last_b = self._triple_stats_through(pos, win_first_snap - 1)
+        ok = matched & val_b & (cnt_b > 0)
+        if not bool(ok.any()):
+            return None
+        act_idx = torch.where(ok)[0]
+        return (
+            act_idx,
+            cnt_b[ok].to(dtype=torch.float32),
+            (max_hist_snap + 1 - last_b[ok]).clamp_min(1).to(dtype=torch.float32),
+        )
+
+    def _get_cached_prewin_triple_stats(
+        self, keys_dev: torch.Tensor, max_hist_snap: int, win_first_snap: int, cacheable: bool
+    ):
+        pt_key = (int(max_hist_snap), int(win_first_snap), int(keys_dev.numel()))
+        if cacheable and pt_key in self._prewin_tr_cache:
+            self._prewin_tr_cache.move_to_end(pt_key)
+            return pt_key, self._prewin_tr_cache[pt_key][0]
+        keys_cpu = keys_dev.detach().to(device="cpu", dtype=torch.int64).contiguous()
+        stats_cpu = self._build_prewin_triple_stats(keys_cpu, max_hist_snap, win_first_snap)
+        if cacheable:
+            pt_bytes = _tensor_nbytes(stats_cpu)
+            if pt_bytes <= (self.max_prewin_tr_bytes // 2):
+                while self._prewin_tr_cache and (
+                    len(self._prewin_tr_cache) >= self.max_prefix_cache
+                    or (self._prewin_tr_bytes + pt_bytes > self.max_prewin_tr_bytes)
+                ):
+                    _, (_, old_b) = self._prewin_tr_cache.popitem(last=False)
+                    self._prewin_tr_bytes = max(0, self._prewin_tr_bytes - old_b)
+                self._prewin_tr_cache[pt_key] = (stats_cpu, pt_bytes)
+                self._prewin_tr_bytes = self._prewin_tr_bytes + pt_bytes
+        return pt_key, stats_cpu
 
     def _get_cached_role_mem(self, rm_key: tuple[int, int], cacheable: bool):
         if cacheable and rm_key in self._role_mem_cache:
@@ -1196,6 +1241,46 @@ def causal_prefix_role_memberships(snapshots, device):
         role_mem_cpu = cidx._get_cached_role_mem(rm_key, cacheable)
         return _DEFAULT_EVENT_CACHE._materialize_on_device(
             "prefix_rm", (id(cidx), rm_key), role_mem_cpu, device, cacheable
+        )
+
+
+def causal_prefix_prewin_triple_stats(snapshots, keys: torch.Tensor, device):
+    """Return strictly causal pre-window (`<= win_first_snap - 1`) `(act_idx, cnt_pre, gap_pre)` stats for in-window `keys`."""
+    if not snapshots or keys is None or not keys.numel():
+        return None
+    last_ref = getattr(snapshots[-1], "_tkg_ref", None)
+    first_ref = getattr(snapshots[0], "_tkg_ref", None)
+    if last_ref is None or first_ref is None:
+        return None
+    tkg, max_hist_snap = last_ref
+    tkg_first, win_first_snap = first_ref
+    if tkg is not tkg_first or max_hist_snap < win_first_snap or win_first_snap <= 0:
+        return None
+    if len(snapshots) != (max_hist_snap - win_first_snap + 1):
+        return None
+    for off, g in enumerate(snapshots):
+        ref = getattr(g, "_tkg_ref", None)
+        if ref is None or ref[0] is not tkg or ref[1] != win_first_snap + off:
+            return None
+
+    key = id(tkg)
+    hit = _TKG_CAUSAL_INDEX_CACHE.get(key)
+    if hit is not None and hit[0]() is tkg:
+        _TKG_CAUSAL_INDEX_CACHE.move_to_end(key)
+        cidx = hit[1]
+    else:
+        cidx = CausalStreamIndex(tkg)
+        _TKG_CAUSAL_INDEX_CACHE[key] = (weakref.ref(tkg), cidx)
+        while len(_TKG_CAUSAL_INDEX_CACHE) > 16:
+            _TKG_CAUSAL_INDEX_CACHE.popitem(last=False)
+
+    with torch.inference_mode(False):
+        cacheable = (not torch.is_inference_mode_enabled()) and (not torch.is_inference(keys))
+        pt_key, stats_cpu = cidx._get_cached_prewin_triple_stats(
+            keys, int(max_hist_snap), int(win_first_snap), cacheable
+        )
+        return _DEFAULT_EVENT_CACHE._materialize_on_device(
+            "prefix_tr", (id(cidx), pt_key), stats_cpu, device, cacheable
         )
 
 

@@ -1200,6 +1200,42 @@ class EmbeddingTests(unittest.TestCase):
             c_01, _ = comp_p._contexts(ent_distinct, rel, k_1, ev_shared, pairs_01)
             self.assertFalse(torch.allclose(c_01["cross_log_priors"][0], c_01["cross_log_priors"][1]))
 
+        # 3) Pre-window cumulative frequency continuity (`prewin_triple` + `rolemem`) & out-of-window dyadic revival (`out_dyad`):
+        from datasets import Quadruple, TemporalKnowledgeGraph
+        # Target 3 occurred across 5 pre-window snapshots (t=0..4) AND once in-window (t=5); Target 4 occurred ONLY once at t=5!
+        # With identical embeddings `ent[3] == ent[4]`, pre-window continuity strictly ranks frequent ally 3 above 1-time 4:
+        quads_cont = [Quadruple(0, 0, 3, t_i) for t_i in range(5)] + [
+            Quadruple(0, 0, 3, 5),
+            Quadruple(0, 0, 4, 5),
+            Quadruple(6, 1, 7, 6),
+        ]
+        tkg_c = TemporalKnowledgeGraph(quadruples=quads_cont, num_nodes=8, num_rels=2, add_inverse=False)
+        comp_c = self.ns["InductiveRepresentationComposer"](
+            num_rels=2, dim=8, max_history_len=2, num_same_modes=4, num_cross_modes=2, num_peer_modes=2
+        ).double().eval()
+        rel_2 = rel[:2]
+        k_log_2 = ent.new_zeros((2, 2))
+        win_56 = [tkg_c.get_snapshot(5), tkg_c.get_snapshot(6)]
+        out_cont = comp_c(ent, rel_2, k_log_2, win_56, pairs_q0, relation_delta=torch.zeros_like(rel_2), return_aligned=True)
+        sm_cont, priors_cont = out_cont[5], out_cont[12]
+        self.assertGreater(priors_cont[0, 1].item(), priors_cont[0, 2].item())
+        self.assertAlmostEqual(F.cosine_similarity(sm_cont[0, 0].unsqueeze(0), ent[3].unsqueeze(0)).item(), 1.0, places=12)
+
+        # Out-of-window dyadic cross-revival (`out_dyad`): dormant Same(0, 0) targets 3 and 4 at t=0,
+        # out-of-window cross `(0, 1, 3)` at t=1 (`< win_first_snap = 2` for window `[t=2, t=3]`):
+        quads_ody = [
+            Quadruple(0, 0, 3, 0),
+            Quadruple(0, 0, 4, 0),
+            Quadruple(0, 1, 3, 1),
+            Quadruple(6, 1, 7, 2),
+            Quadruple(6, 1, 7, 3),
+        ]
+        tkg_ody = TemporalKnowledgeGraph(quadruples=quads_ody, num_nodes=8, num_rels=2, add_inverse=False)
+        win_23 = [tkg_ody.get_snapshot(2), tkg_ody.get_snapshot(3)]
+        out_ody = comp_c(ent, rel_2, k_log_2, win_23, pairs_q0, relation_delta=torch.zeros_like(rel_2), return_aligned=True)
+        priors_ody = out_ody[12]
+        self.assertGreater(priors_ody[0, 1].item(), priors_ody[0, 2].item())
+
 
 
 
