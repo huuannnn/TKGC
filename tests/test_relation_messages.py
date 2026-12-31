@@ -175,7 +175,7 @@ class EmbeddingTests(unittest.TestCase):
         c, activity = self.contexts(graphs, k)
         swapped, other_activity = self.contexts(list(reversed(graphs)), k)
         torch.testing.assert_close(activity, other_activity)
-        for name in ("same", "same_modes", "cross", "cross_aligned", "peer", "peer_aligned", "range_aligned"):
+        for name in ("same", "same_modes_log_prior", "pole_evidence", "cross", "cross_aligned", "peer", "peer_aligned", "range_aligned"):
             self.assertFalse(torch.allclose(c[name], swapped[name]))
         params = (
             k, m.lag_emb.weight, m.slot_lag_emb.weight,
@@ -317,21 +317,28 @@ class EmbeddingTests(unittest.TestCase):
     def test_all_three_contexts_receive_prediction_gradients(self):
         ent, rel = self.ent.requires_grad_(), self.rel.requires_grad_()
         kernel = self.ent.new_tensor([[.3, .7]]).expand(4, 2).log().requires_grad_()
-        # Include inverse edges `j + 2` in local graph so subject 0 has active incoming local role facets `(1 -> 0)` on multiple roles,
-        # plus `(0, 2, 3)` in `early` paired with `(0, 0, 3)` in `late` so dyadic cross-revival (`same_dyad_compat`) is also active alongside disjoint Cross `{4}`!
-        early = snapshot([(0, 0, 1), (1, 2, 0), (0, 2, 4), (4, 0, 0), (0, 2, 3), (3, 0, 0), (2, 2, 4), (2, 0, 1)])
-        late = snapshot([(0, 0, 1), (1, 2, 0), (0, 0, 3), (3, 2, 0), (2, 0, 3), (1, 2, 5)])
+        from datasets import Quadruple, TemporalKnowledgeGraph
+        # 4-snapshot TKG with `max_history_len=2` window `[snap_2, snap_3]` so `snap_0` & `snap_1` genuinely exercise causal out-of-window paths (including multi-snapshot multiplicity `c = 2 > 1` for `out_count_rate`, with ZERO `* 0.0` dummy autograd hacks!):
+        quads = [
+            Quadruple(0, 0, 2, 0), Quadruple(1, 1, 5, 0),
+            Quadruple(0, 0, 2, 1), Quadruple(1, 1, 5, 1),
+            Quadruple(0, 0, 1, 2), Quadruple(0, 1, 4, 2), Quadruple(0, 1, 3, 2), Quadruple(2, 1, 4, 2), Quadruple(2, 0, 1, 2),
+            Quadruple(0, 0, 1, 3), Quadruple(0, 0, 3, 3), Quadruple(2, 0, 3, 3), Quadruple(4, 0, 5, 3),
+        ]
+        tkg = TemporalKnowledgeGraph(quadruples=quads, num_nodes=10, num_rels=2, add_inverse=True)
+        early, late = tkg.get_snapshot(2), tkg.get_snapshot(3)
         evo = self.ns["EvolutionModule"](10, 4, 8).double().eval()
         _, _, _, _ = evo([early, late], ent, rel, [1, 2], 3, 1.0, return_all=False)
         ratk = self.ns["GlobalRelationDynamics"](2, 8).double()
         dyn, aux = ratk(rel, [early, late], entity_state=ent)
         step = ratk.read_object_memory(aux["object_memory"], self.pairs, rel, dyn, True)
+        comp_full = self.ns["InductiveRepresentationComposer"](4, 8, max_history_len=2).double().eval()
         (
             h, r, history, temporal,
             same, same_modes, cross, peer_aligned, peer_ent_aligned,
             range_aligned, activity, role_signatures, same_log_priors,
             rel_persist, range_ent_burst,
-        ) = self.comp(
+        ) = comp_full(
             ent, dyn, kernel, [early, late], self.pairs,
             relation_delta=aux["relation_delta"], object_step=step, return_aligned=True,
         )
@@ -339,14 +346,14 @@ class EmbeddingTests(unittest.TestCase):
         decoder = self.ns["SphericalQueryDecoder"](8).double().eval()
         loss = -decoder(
             h, r, history, ent, temporal=temporal, same=same, same_modes=same_modes,
-            same_log_priors=same_log_priors, pole_evidence=self.comp.last_pole_evidence, cross=cross,
+            same_log_priors=same_log_priors, pole_evidence=comp_full.last_pole_evidence, cross=cross,
             peer=peer_aligned, peer_ent=peer_ent_aligned,
             range_aligned=range_aligned, range_ent_burst=range_ent_burst,
-            activity=activity, rel_persist=rel_persist, sr_persist=self.comp.last_sr_persist,
+            activity=activity, rel_persist=rel_persist, sr_persist=comp_full.last_sr_persist,
             role_signatures=role_signatures, sub_role_sig=sub_role_sig,
-            target_receptivity=self.comp.last_target_receptivity,
+            target_receptivity=comp_full.last_target_receptivity,
         )[:, 4].mean()
-        gradients = torch.autograd.grad(loss, (ent, rel, kernel, *self.comp.parameters(), *decoder.parameters()))
+        gradients = torch.autograd.grad(loss, (ent, rel, kernel, *comp_full.parameters(), *decoder.parameters()))
         for grad in gradients:
             self.assertTrue(torch.isfinite(grad).all() and grad.norm() > 0)
 
@@ -421,7 +428,8 @@ class EmbeddingTests(unittest.TestCase):
         events_no_sw = history_ops.collect_window_events([past, snapshot([(0, 0, 3)])], self.ent.device)
         c_no_sw, _ = m._contexts(self.ent, self.rel, k, events_no_sw, torch.tensor([[0, 0]]))
         self.assertFalse(torch.allclose(c["same"][0], c_no_sw["same"][0]))
-        self.assertFalse(torch.allclose(c["same_modes"][0], c_no_sw["same_modes"][0]))
+        self.assertFalse(torch.allclose(c["pole_evidence"][0], c_no_sw["pole_evidence"][0]))
+        self.assertFalse(torch.allclose(c["same_modes_log_prior"][0], c_no_sw["same_modes_log_prior"][0]))
         # 2. Identity anchor gate preserves exact initial spherical state for unseen entities
         model = self.ns["Model"](10, 4, 8, L=1, max_global_len=2).eval()
         q = torch.tensor([[0, 0, 3, 3]])
@@ -868,7 +876,7 @@ class EmbeddingTests(unittest.TestCase):
             role_signatures=phi, sub_role_sig=phi[[0, 0]], target_receptivity=psi_b,
         )
         torch.testing.assert_close(lw_a, lw_b, atol=1e-12, rtol=0)
-        q_rec_same_rel, _ = dec._inductive_rec_query(rel[[0, 0]], temp[[0, 0]], has_rec_space=True)
+        q_rec_same_rel = dec._inductive_rec_query(rel[[0, 0]], temp[[0, 0]], has_rec_space=True)
         torch.testing.assert_close(q_rec_same_rel[0], q_rec_same_rel[1], atol=0, rtol=0)
 
     def test_query_guided_hop2_recalls_target_beyond_hub_cap_and_decays_stale_same_poles(self):
@@ -906,7 +914,9 @@ class EmbeddingTests(unittest.TestCase):
         p_stale = ctx_out["same_modes"][1, 0]
         self.assertAlmostEqual(F.cosine_similarity(p_fresh.unsqueeze(0), ent[3].unsqueeze(0)).item(), 1.0, places=12)
         self.assertAlmostEqual(F.cosine_similarity(p_stale.unsqueeze(0), ent[3].unsqueeze(0)).item(), 1.0, places=12)
-        self.assertGreater(p_stale.norm().item(), ent[3].norm().item())
+        torch.testing.assert_close(p_fresh.norm(), ent[3].norm())
+        torch.testing.assert_close(p_stale.norm(), ent[3].norm())
+        self.assertGreater(ctx_out["same_modes_log_prior"][0, 0].item(), ctx_out["same_modes_log_prior"][1, 0].item())
 
         # Verify flat single-pool `compose_modes` preserves exact log-probability normalization (`logsumexp == 0`) under pole priors:
         dec = self.ns["SphericalQueryDecoder"](embedding_dim=8, num_same_modes=4, num_cross_modes=4, num_peer_modes=8).double().eval()
@@ -1250,19 +1260,22 @@ class EmbeddingTests(unittest.TestCase):
             use_sphere=True, stream_role_mem=rm_probe, kernel=k_probe,
         )
         r_lam = F.softplus(comp.out_decay_rate(comp.event_relation(rel_g)))
+        r_gam = F.softplus(comp.out_count_rate(comp.event_relation(rel_g)))
         t_vec_ref = comp._lag_vector_at_gap(rm_probe[1], rm_probe[3], 4, r_lam)
         rm_dec_ref = torch.exp(-r_lam[rm_probe[1]] * torch.log1p(rm_probe[3].unsqueeze(-1) / 4.0))
-        rm_mass_ref = (rm_probe[2].unsqueeze(-1) / (rm_probe[2].unsqueeze(-1) + rm_probe[3].unsqueeze(-1))) * rm_dec_ref
-        sig_act_ref = torch.tanh(torch.log1p(rm_mass_ref)) * F.softplus(comp.sig_role_act_time(t_vec_ref))
+        rm_mass_ref = (torch.pow(rm_probe[2].unsqueeze(-1), r_gam[rm_probe[1]]) / 4.0) * rm_dec_ref
+        log1p_rm_ref = torch.log1p(rm_mass_ref)
+        sig_act_ref = torch.tanh(log1p_rm_ref) * F.softplus(comp.sig_role_act_time(t_vec_ref))
         role_sal_ref = F.softplus(rel_g @ comp.sig_role_salience)
         role_poles_ref = comp.role_spectrum_basis.to(rel_g.dtype) + (rel_g @ comp.sig_role_proj)
         w_ref = role_sal_ref[rm_probe[1]] * sig_act_ref
         spec_tot_ref = ent_g.new_zeros(ent_g.shape).index_add(0, rm_probe[0], w_ref * role_poles_ref[rm_probe[1]])
         spec_den_ref = ent_g.new_zeros((len(ent_g), 1)).index_add(0, rm_probe[0], w_ref)
         base_raw_ref = self.ns["spherical_project"](comp.sig_ent_drop(F.gelu(comp.sig_ent_1(ent_g))) @ comp.sig_ent_2)
-        base_sig_ref = torch.sigmoid(comp.sig_base_gate(ent_g)) * base_raw_ref
         for u_act in (1, 2):
-            comb_u = base_sig_ref[u_act] + torch.tanh(torch.log1p(spec_den_ref[u_act])) * (spec_tot_ref[u_act] / spec_den_ref[u_act])
+            spec_m_u = spec_tot_ref[u_act] / spec_den_ref[u_act]
+            fg_u = torch.sigmoid(comp.sig_fuse_gate(torch.cat((base_raw_ref[u_act], spec_m_u), dim=-1)))
+            comb_u = (1.0 - fg_u) * base_raw_ref[u_act] + fg_u * spec_m_u
             exp_u = self.ns["spherical_project"](comb_u.unsqueeze(0)).squeeze(0)
             torch.testing.assert_close(phi_f[u_act], exp_u, atol=1e-12, rtol=1e-12)
         grads_rm = torch.autograd.grad(
