@@ -20,7 +20,7 @@ from training import losses
     for cell in cells:
         src = ''.join(cell['source'])
         if src.startswith(('class BaseRelationEmbedding', 'def _as_dtype', 'class GlobalRelationDynamics',
-                           'class InductiveRepresentationComposer', 'class ConvTransBase',
-                           'class Model(', 'model_config =')):
+                           'class InductiveRepresentationComposer', 'def orthogonal_to_same',
+                           'class SphericalQueryDecoder', 'class Model(', 'model_config =')):
             exec(src, namespace)
     return namespace

@@ -265,46 +265,33 @@ class SnapshotReuseTests(unittest.TestCase):
             self.assertEqual(test[0][4], [10, 40])
             self.assertEqual(test[0][7], [20, 40, 70])
 
-    def test_entity_only_default_and_d4_relation_supervision(self):
-        from analysis.ablation import build_ablation_suite
-        d4 = next(v for v in build_ablation_suite("decoder") if v.variant_id == "D4_with_rel_aux_loss")
+    def test_entity_only_prediction_contract_and_flat_config_forwarding(self):
         ns = notebook_model()
+        self.assertNotIn('ConvTransBase', ns)
+        self.assertNotIn('ConvTransE', ns)
+        self.assertNotIn('ConvTransR', ns)
         ds = TKGDataset(**self.cfg)
         batch = ds.collate_fn([ds[1]])
         logger = SimpleNamespace(get_log_dir=lambda: self.root, log=lambda *args: None)
-        for enabled in (False, True):
-            with self.subTest(enabled=enabled), torch.random.fork_rng():
-                torch.manual_seed(17)
-                cfg = dict(ns['model_config'])
-                train = dict(ns['train_config'], device='cpu')
-                if enabled:
-                    cfg.update(d4.model_overrides)
-                    train.update(d4.train_overrides)
-                model = ns['Model'].from_config(cfg, self.cfg, ds.num_nodes, ds.num_rels)
-                trainer = Trainer(model, logger, cfg, train, self.cfg)
-                self.assertEqual(any(k.startswith('rel_decoder.') for k in model.state_dict()), enabled)
-                _, rel, q = trainer._forward_batch(batch, return_pair_only=True)
-                aux = trainer._last_auxiliary
-                loss, parts = trainer.loss_composer(None, rel, q, aux)
-                self.assertEqual(rel is not None, enabled)
-                self.assertEqual('relation_nll' in parts, enabled)
-                expected = parts['post_objective']
-                if enabled:
-                    expected = expected + 0.2 * parts['relation_nll']
-                    with self.assertRaisesRegex(ValueError, 'ConvTransR'):
-                        trainer.loss_composer(None, None, q, aux)
-                torch.testing.assert_close(loss.detach(), expected)
-                loss.backward()
-                if enabled:
-                    self.assertTrue(any(p.grad is not None and p.grad.norm() > 0
-                                        for p in model.rel_decoder.parameters()))
-                model.eval()
-                with torch.no_grad():
-                    ranks = trainer.evaluator.rank_batch(*trainer._forward_batch(batch))
-                keys = {'ent_raw', 'ent_filter'}
-                if enabled:
-                    keys.update({'rel_raw', 'rel_filter'})
-                self.assertEqual(set(ranks), keys)
+        with torch.random.fork_rng():
+            torch.manual_seed(17)
+            cfg = dict(ns['model_config'], use_cross_channel=False)
+            train = dict(ns['train_config'], device='cpu')
+            model = ns['Model'].from_config(cfg, self.cfg, ds.num_nodes, ds.num_rels)
+            self.assertIsNone(model.rel_decoder)
+            self.assertIsNone(model.inductive_composer.cross)
+            trainer = Trainer(model, logger, cfg, train, self.cfg)
+            _, rel, q = trainer._forward_batch(batch, return_pair_only=True)
+            aux = trainer._last_auxiliary
+            self.assertIsNone(rel)
+            loss, parts = trainer.loss_composer(None, rel, q, aux)
+            self.assertNotIn('relation_nll', parts)
+            torch.testing.assert_close(loss.detach(), parts['post_objective'])
+            loss.backward()
+            model.eval()
+            with torch.no_grad():
+                ranks = trainer.evaluator.rank_batch(*trainer._forward_batch(batch))
+            self.assertEqual(set(ranks), {'ent_raw', 'ent_filter'})
 
     def test_bias_policy_for_neural_layers_and_role_projections(self):
         ns = notebook_model()

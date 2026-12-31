@@ -126,7 +126,7 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
       - `"geometry"` : `Reference` + 4-step Riemannian ladder (`A1`, `A4`, `A2`, `A3`)
       - `"dynamics"` : `Reference` + `2x2` RATK relation-state/kernel factorial (`B1`, `B1a`, `B1b`)
       - `"channels"` : `Reference` + historical channels (`C1_without_same`, `C2_without_cross`, `C3_without_peer`, `C4_no_inductive_composer`)
-      - `"decoder"`  : `Reference` + auxiliary relation supervision (`D4_with_rel_aux_loss`)
+      - `"decoder"`  : `Reference` + multi-pole vMF decoder ablations (`D1_single_centroid_decoder`, `D2_wo_survival_and_antirepeat`)
       - `"horizons"` : `Reference` + temporal horizon sensitivity (`E1..E3`)
       - `"paper"`    : `Reference` + 13 canonical 4-group paper ablations (`A: Geometry`, `B: RATK & Object Memory`, `C: Dual-Sphere & Causal Channels`, `D: Unblurred Multi-Pole vMF`)
     """
@@ -278,16 +278,26 @@ def build_ablation_suite(preset: str = "full") -> list[AblationSpec]:
 
     group_d = [
         AblationSpec(
-            variant_id="D4_with_rel_aux_loss",
-            display_name="With ConvTransR Auxiliary Supervision (lambda_r = 0.2)",
-            contribution_group="C4: Auxiliary Supervision",
-            research_hypothesis="Tests whether auxiliary relation prediction improves filtered entity ranking.",
-            target_regimes=("all", "unseen_pair", "cross_relation"),
-            manipulation_check_metric="active_trainable_params",
+            variant_id="D1_single_centroid_decoder",
+            display_name="Single-Centroid Decoder (w/o Unblurred Multi-Pole vMF)",
+            contribution_group="D: Multi-Pole vMF Decoder",
+            research_hypothesis="Exact unblurred multi-evidence vMF mixtures eliminate centroid blurring.",
+            target_regimes=("repeat_in_window", "cross_relation", "all"),
+            manipulation_check_metric="mrr",
             primary_evidence_metric="mrr",
-            expected_mechanistic_signature="ConvTransR receives gradients on the auxiliary task.",
-            model_overrides={"predict_relations": True},
-            train_overrides={"rel_weight": 0.2},
+            expected_mechanistic_signature="Collapses multi-target unified poles into a single pooled centroid.",
+            model_overrides={"use_multi_pole_vmf": False},
+        ),
+        AblationSpec(
+            variant_id="D2_wo_survival_and_antirepeat",
+            display_name="w/o Survival Prior alpha^(0) & Persistence Anti-Repeat",
+            contribution_group="D: Multi-Pole vMF Decoder",
+            research_hypothesis="Competitive survival priors and turnover-driven anti-repeat repulsion sharpen target transitions.",
+            target_regimes=("repeat_in_window", "new_tail", "all"),
+            manipulation_check_metric="mrr",
+            primary_evidence_metric="mrr",
+            expected_mechanistic_signature="Removes unified pole survival log-priors and continuous base anti-repeat repulsion.",
+            model_overrides={"use_survival_and_anti_repeat": False},
         ),
     ]
 
