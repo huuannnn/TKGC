@@ -77,7 +77,10 @@ class EmbeddingTests(unittest.TestCase):
         recency = F.softmax(rec_logits, dim=0)
         torch.testing.assert_close(c["same"][0], (dst * amp * recency).sum(0))
         self.assertFalse(c["same"][1:].any())
-        self.assertFalse(c["same_modes"][1:].any())
+        # Queries 3..5 (`subjects 6, 7`) have zero Same/Cross/Peer history -> strictly zero unified poles!
+        self.assertFalse(c["same_modes"][3:].any())
+        # Queries 1..2 (`subject 0`, `rels 2, 3`) have no Same facts, yet inherit Cross candidate poles `{1, 4}` from `(0, 0, {1, 4})`!
+        self.assertTrue(c["same_modes"][1:3].norm(dim=-1).gt(0).any())
         self.assertFalse(c["cross"][0].any())
         self.assertFalse(c["cross_aligned"][0].any())
 
@@ -106,13 +109,24 @@ class EmbeddingTests(unittest.TestCase):
         amp = torch.sigmoid(amp_logit)
         # Competitive group softmax equals 1.0 on a unique historical target in (0, 2)!
         torch.testing.assert_close(c["same"][1], self.ent[4] * amp)
-        torch.testing.assert_close(c["same_modes"][1, 0], self.ent[4] + self.ent[4] * amp)
+        # Unified pole `same_modes[1, 0]` preserves exact 0-deg spherical alignment (`cosine == 1.0`) with `ent[4]`
+        # and Query 0 (`(0, 0)`) ALSO receives `ent[4]` as an unblurred Cross pole from `(0, 2, 4)`!
+        self.assertAlmostEqual(
+            F.cosine_similarity(c["same_modes"][1, 0].unsqueeze(0), self.ent[4].unsqueeze(0)).item(), 1.0, places=12
+        )
+        self.assertAlmostEqual(
+            F.cosine_similarity(c["same_modes"][0, 0].unsqueeze(0), self.ent[4].unsqueeze(0)).item(), 1.0, places=12
+        )
         torch.testing.assert_close(
             c["same_modes"][1, 1:], torch.zeros_like(c["same_modes"][1, 1:]), atol=0, rtol=0
         )
         torch.testing.assert_close(activity[1], t_lag)
+        # Query 2 (`(0, 3)`) ALSO receives `ent[4]` as an unblurred Cross pole from `(0, 2, 4)`, while Queries 3..5 (`subjects 6, 7`) have zero unified poles!
+        self.assertAlmostEqual(
+            F.cosine_similarity(c["same_modes"][2, 0].unsqueeze(0), self.ent[4].unsqueeze(0)).item(), 1.0, places=12
+        )
         self.assertFalse(
-            activity[0].any() or c["same"][0].any() or c["same_modes"][0].any()
+            activity[0].any() or c["same"][0].any() or c["same_modes"][3:].any()
             or c["cross"][1].any() or c["cross_aligned"][1].any() or c["peer"].any()
         )
 
@@ -325,7 +339,7 @@ class EmbeddingTests(unittest.TestCase):
         decoder = self.ns["SphericalQueryDecoder"](8).double().eval()
         loss = -decoder(
             h, r, history, ent, temporal=temporal, same=same, same_modes=same_modes,
-            same_log_priors=same_log_priors, cross=cross,
+            same_log_priors=same_log_priors, pole_evidence=self.comp.last_pole_evidence, cross=cross,
             cross_modes=self.comp.last_cross_modes, cross_log_priors=self.comp.last_cross_log_priors,
             peer=peer_aligned, peer_ent=peer_ent_aligned,
             peer_modes=self.comp.last_peer_modes, peer_log_priors=self.comp.last_peer_log_priors,
@@ -516,9 +530,10 @@ class EmbeddingTests(unittest.TestCase):
         self.assertTrue(same_modes[0].norm() > 0)
         self.assertFalse(same_modes[1].any())
         target_receptivity = decode.call_args.kwargs.get("target_receptivity")
+        pole_evidence = decode.call_args.kwargs.get("pole_evidence")
         modes, log_w, _, q_ind_sig, q_ind_rec = model.ent_decoder.compose_modes(
             subject, relation, history, temporal=temporal, same=same, same_modes=same_modes,
-            same_log_priors=same_log_priors, cross=cross,
+            same_log_priors=same_log_priors, pole_evidence=pole_evidence, cross=cross,
             cross_modes=cross_modes, cross_log_priors=cross_log_priors,
             peer=peer, peer_ent=peer_ent,
             peer_modes=decode.call_args.kwargs.get("peer_modes"),
@@ -643,7 +658,7 @@ class EmbeddingTests(unittest.TestCase):
         )
         torch.testing.assert_close(scores_vmf[1], scores_single_mode[1])
         self.assertFalse(torch.allclose(scores_vmf[0], scores_single_mode[0]))
-        # Verify hierarchical survival prior redistributes within-Same sub-mode weights without changing Same-vs-Inductive family mass!
+        # Verify flat single-pool mixture weights normalize to 1 (`logsumexp == 0`) and boost prioritized poles monotonically!
         priors_a = ent.new_zeros(3, dec.num_same_modes + 1)
         priors_b = priors_a.clone()
         priors_b[0, 1] = 2.0
@@ -658,9 +673,8 @@ class EmbeddingTests(unittest.TestCase):
             cross=cross, peer=peer_vec, range_aligned=range_vec, activity=act,
             role_signatures=phi, sub_role_sig=sub_phi,
         )
-        # Inductive family weight `lw[:, -1]` and total Same family weight `logsumexp(lw[:, :-1])` are 100% invariant to `same_log_priors`!
-        torch.testing.assert_close(lw_a[:, -1], lw_b[:, -1], atol=1e-12, rtol=0)
-        torch.testing.assert_close(lw_a[:, :-1].logsumexp(dim=-1), lw_b[:, :-1].logsumexp(dim=-1), atol=1e-12, rtol=0)
+        torch.testing.assert_close(lw_a.logsumexp(dim=-1), lw_a.new_zeros(3), atol=1e-12, rtol=0)
+        torch.testing.assert_close(lw_b.logsumexp(dim=-1), lw_b.new_zeros(3), atol=1e-12, rtol=0)
         self.assertGreater((lw_b[0, 0] - lw_b[0, 1]).item(), (lw_a[0, 0] - lw_a[0, 1]).item())
         # Verify exact unblurred poles keep full radius on active targets `0..k-1`, zero norm on excess poles `h >= k`, and relation persistence differentiates persistent vs one-shot turnover histories!
         comp = self.ns["InductiveRepresentationComposer"](num_rels=4, dim=8, max_history_len=4, num_same_modes=12).double().eval()
@@ -690,25 +704,26 @@ class EmbeddingTests(unittest.TestCase):
         self.assertGreater(rel_pers_out[1].norm().item(), 0.0)
         self.assertFalse(torch.allclose(rel_pers_out[0], rel_pers_out[1]))
 
-        # Verify unblurred cross-relation poles preserve 0-degree alignment with cross-only objects and strictly exclude Same(s, r)!
+        # Verify unified multi-evidence pole pool fuses `Same` `{1}` and `Cross` `{1, 4, 7}` into exact `3` unique 0-deg poles `{1, 4, 7}`!
         g_cross = snapshot([(0, 0, 1), (0, 2, 1), (0, 2, 4), (0, 3, 7)])
         log_k1 = rel_s.new_zeros((4, 1))
-        _ = comp(
+        out_uc = comp(
             ent_s, rel_s, log_k1, [g_cross], torch.tensor([[0, 0]], dtype=torch.long),
             relation_delta=torch.zeros_like(rel_s), return_aligned=True,
         )
-        cm_out = comp.last_cross_modes
-        clp_out = comp.last_cross_log_priors
-        # Target 1 is in Same(0, 0), so only non-repeat cross targets {4, 7} may appear as active cross poles (exact 2 poles)!
-        act_cm = cm_out[0].norm(dim=-1) > 1e-6
-        self.assertEqual(int(act_cm.sum().item()), 2)
-        self.assertTrue(torch.isinf(clp_out[0, 2:]).all())
-        for h_idx in range(2):
-            cos_1 = F.cosine_similarity(cm_out[0, h_idx].unsqueeze(0), ent_s[1].unsqueeze(0)).item()
-            cos_4 = F.cosine_similarity(cm_out[0, h_idx].unsqueeze(0), ent_s[4].unsqueeze(0)).item()
-            cos_7 = F.cosine_similarity(cm_out[0, h_idx].unsqueeze(0), ent_s[7].unsqueeze(0)).item()
-            self.assertLess(cos_1, 0.999999)
-            self.assertAlmostEqual(max(cos_4, cos_7), 1.0, places=12)
+        um_out, ulp_out = out_uc[5], out_uc[12][:, 1:]
+        act_um = um_out[0].norm(dim=-1) > 1e-6
+        self.assertEqual(int(act_um.sum().item()), 3)
+        self.assertTrue(torch.isinf(ulp_out[0, 3:]).all())
+        matched_ids = set()
+        for h_idx in range(3):
+            best_c, best_id = max(
+                (F.cosine_similarity(um_out[0, h_idx].unsqueeze(0), ent_s[eid].unsqueeze(0)).item(), eid)
+                for eid in (1, 4, 7)
+            )
+            self.assertAlmostEqual(best_c, 1.0, places=12)
+            matched_ids.add(best_id)
+        self.assertEqual(matched_ids, {1, 4, 7})
 
     def test_out_of_window_same_activity_and_near_context_triggers(self):
         comp = self.ns["InductiveRepresentationComposer"](num_rels=4, dim=8, max_history_len=2, num_same_modes=4).double().eval()
@@ -766,30 +781,24 @@ class EmbeddingTests(unittest.TestCase):
         log_k = rel.new_full((4, 3), float(-torch.tensor(3.0, dtype=torch.double).log()))
         pairs = torch.tensor([[0, 0], [3, 0], [9, 1]], dtype=torch.long)
         out = comp(ent, rel, log_k, [g1, g2, g3], pairs, relation_delta=torch.zeros_like(rel), return_aligned=True)
-        cm = comp.last_cross_modes
-        pm = comp.last_peer_modes
+        um = out[5]
         sr_p = comp.last_sr_persist
         # 1. Pair-specific `sr_persist` differentiates persistent `(0, 0)` from exploratory turnover `(3, 0)` on the SAME relation 0, while cold `(9, 1)` is exact 0:
         self.assertGreater(sr_p[0].norm().item(), 0.0)
         self.assertGreater(sr_p[1].norm().item(), 0.0)
         self.assertFalse(torch.allclose(sr_p[0], sr_p[1]))
         torch.testing.assert_close(sr_p[2], torch.zeros_like(sr_p[2]), atol=0, rtol=0)
-        # 2. For query `(0, 0)`: Same={1}, Cross={4} (1 active cross pole), Peer/2-hop={5, 6, 8} (strictly disjoint from {1, 4}, exact 0-deg alignment!):
-        act_c0 = cm[0].norm(dim=-1) > 1e-6
-        act_p0 = pm[0].norm(dim=-1) > 1e-6
-        self.assertEqual(int(act_c0.sum().item()), 1)
-        self.assertAlmostEqual(F.cosine_similarity(cm[0, 0].unsqueeze(0), ent[4].unsqueeze(0)).item(), 1.0, places=12)
-        self.assertGreaterEqual(int(act_p0.sum().item()), 2)
-        for m_i in range(int(act_p0.sum().item())):
-            p_dir = pm[0, m_i].unsqueeze(0)
-            best_allowed = max(F.cosine_similarity(p_dir, ent[k].unsqueeze(0)).item() for k in (5, 6, 8))
+        # 2. For query `(0, 0)`: Unified `(S + C + P)` pool fuses Same `{1}`, Cross `{4}`, and Peer/2-Hop `{5, 6, 8}` (`5` distinct 0-deg poles, excluding self `0`!):
+        act_u0 = um[0].norm(dim=-1) > 1e-6
+        self.assertGreaterEqual(int(act_u0.sum().item()), 4)
+        for m_i in range(int(act_u0.sum().item())):
+            p_dir = um[0, m_i].unsqueeze(0)
+            best_allowed = max(F.cosine_similarity(p_dir, ent[k].unsqueeze(0)).item() for k in (1, 4, 5, 6, 8))
             self.assertAlmostEqual(best_allowed, 1.0, places=12)
-            for forbidden in (0, 1, 4):
-                self.assertLess(F.cosine_similarity(p_dir, ent[forbidden].unsqueeze(0)).item(), 0.999999)
-        # 3. Cold subject `(9, 1)` has 0 Same/Cross/2-hop edges, yet receives exact unblurred active range-burst pole `ent[8]` from `(4, 1, 8)`:
-        act_p2 = pm[2].norm(dim=-1) > 1e-6
-        self.assertEqual(int(act_p2.sum().item()), 1)
-        self.assertAlmostEqual(F.cosine_similarity(pm[2, 0].unsqueeze(0), ent[8].unsqueeze(0)).item(), 1.0, places=12)
+            self.assertLess(F.cosine_similarity(p_dir, ent[0].unsqueeze(0)).item(), 0.999999)
+        # 3. Cold subject `(9, 1)` has 0 Same/Cross/2-hop discrete poles (`act_u2 == 0`) so 100% mass stays cleanly on Dual-Sphere `ind_base_pt`:
+        act_u2 = um[2].norm(dim=-1) > 1e-6
+        self.assertEqual(int(act_u2.sum().item()), 0)
 
     def test_step2_partner_dedup_in_causal_stream(self):
         from datasets import Quadruple, TemporalKnowledgeGraph
@@ -906,33 +915,21 @@ class EmbeddingTests(unittest.TestCase):
         self.assertAlmostEqual(F.cosine_similarity(p_stale.unsqueeze(0), ent[3].unsqueeze(0)).item(), 1.0, places=12)
         self.assertGreater(p_stale.norm().item(), ent[3].norm().item())
 
-        # Verify prior-weighted logsumexp (`log E_pi[exp(e)]`) is strictly invariant to pole replication under normalized log_softmax priors:
+        # Verify flat single-pool `compose_modes` preserves exact log-probability normalization (`logsumexp == 0`) under pole priors:
         dec = self.ns["SphericalQueryDecoder"](embedding_dim=8, num_same_modes=4, num_cross_modes=4, num_peer_modes=8).double().eval()
-        ctx_d = torch.randn(1, 8, dtype=torch.double)
-        base_e = torch.zeros(1, 1, dtype=torch.double)
-        cm_1 = torch.zeros(1, 4, 8, dtype=torch.double)
-        cm_1[0, 0] = ent[2]
-        clp_1 = ent.new_full((1, 4), -torch.inf)
-        clp_1[0, 0] = 0.0
-        act_c1 = torch.tensor([[True, False, False, False]])
-
-        pm_2 = torch.zeros(1, 8, 8, dtype=torch.double)
-        pm_2[0, 0] = ent[4]
-        pm_2[0, 1] = ent[4]
-        plp_2 = ent.new_full((1, 8), -torch.inf)
-        plp_2[0, :2] = -torch.tensor(2.0, dtype=torch.double).log()
-        act_p2 = torch.tensor([[True, True, False, False, False, False, False, False]])
-
-        pm_8 = torch.zeros(1, 8, 8, dtype=torch.double)
-        pm_8[0, :] = ent[4]
-        plp_8 = ent.new_full((1, 8), -torch.tensor(8.0, dtype=torch.double).log())
-        act_p8 = torch.ones((1, 8), dtype=torch.bool)
-
-        lwb_2, clw_2, plw_2 = dec._score_inductive_pole_families(ctx_d, base_e, cm_1, clp_1, act_c1, pm_2, plp_2, act_p2)
-        lwb_8, clw_8, plw_8 = dec._score_inductive_pole_families(ctx_d, base_e, cm_1, clp_1, act_c1, pm_8, plp_8, act_p8)
-        torch.testing.assert_close(lwb_2, lwb_8, atol=1e-12, rtol=0)
-        torch.testing.assert_close(clw_2.logsumexp(dim=-1), clw_8.logsumexp(dim=-1), atol=1e-12, rtol=0)
-        torch.testing.assert_close(plw_2.logsumexp(dim=-1), plw_8.logsumexp(dim=-1), atol=1e-12, rtol=0)
+        sm_p = torch.zeros(1, 4, 8, dtype=torch.double)
+        sm_p[0, 0] = ent[2]
+        sm_p[0, 1] = ent[4]
+        ev_p = torch.randn(1, 4, 8, dtype=torch.double)
+        lp_p = ent.new_tensor([[0.0, 0.5, -0.5, -torch.inf, -torch.inf]])
+        _, lw_flat, _ = dec.compose_modes(
+            ent[:1], rel[:1], torch.zeros(1, 8, dtype=torch.double),
+            temporal=torch.zeros(1, 8, dtype=torch.double),
+            same=ent[2:3], same_modes=sm_p, same_log_priors=lp_p, pole_evidence=ev_p,
+        )
+        torch.testing.assert_close(lw_flat.logsumexp(dim=-1), lw_flat.new_zeros(1), atol=1e-12, rtol=0)
+        self.assertTrue(torch.isneginf(lw_flat[0, 2:4]).all().item())
+        self.assertTrue(torch.isfinite(lw_flat[0, -1]).item())
 
     def test_unified_multipole_kernel_and_indexed_autograd_exactness(self):
         ent = self.ns["spherical_project"](torch.randn(10, 8, dtype=torch.double))
@@ -947,33 +944,29 @@ class EmbeddingTests(unittest.TestCase):
         phi = self.ns["spherical_project"](torch.randn(10, 8, dtype=torch.double))
         psi = torch.randn(10, 8, dtype=torch.double)
         sub_phi = phi[[0, 1, 2]]
-        # Row 0 has Same + Cross; Row 1 has Peer only; Row 2 is completely cold (0 discrete poles):
-        cm = torch.zeros(3, 4, 8, dtype=torch.double)
-        cm[0, 0] = ent[4]
-        clp_d = ent.new_full((3, 4), -torch.inf)
-        clp_d[0, 0] = 0.0
-        pm = torch.zeros(3, 4, 8, dtype=torch.double)
-        pm[1, 0] = ent[8]
-        plp_d = ent.new_full((3, 4), -torch.inf)
-        plp_d[1, 0] = 0.0
+        # Row 0 has unified multi-evidence poles `{6, 4}`; Row 1 has Peer pole `{8}`; Row 2 is completely cold (0 discrete poles):
         same = torch.stack((ent[6], torch.zeros_like(ent[0]), torch.zeros_like(ent[0])))
         sm = torch.zeros(3, 4, 8, dtype=torch.double)
         sm[0, 0] = ent[6]
+        sm[0, 1] = ent[4]
+        sm[1, 0] = ent[8]
+        ev_u = torch.zeros(3, 4, 8, dtype=torch.double)
+        ev_u[0, :2] = torch.randn(2, 8, dtype=torch.double)
+        ev_u[1, 0] = torch.randn(8, dtype=torch.double)
 
-        expected_cols = dec.num_same_modes + 1 + dec.num_cross_modes + dec.num_peer_modes
+        expected_cols = dec.num_same_modes + 1
         sub_g = sub.clone().requires_grad_(True)
         q_rel_g = q_rel.clone().requires_grad_(True)
         ent_g = ent.clone().requires_grad_(True)
         phi_g = phi.clone().requires_grad_(True)
         psi_g = psi.clone().requires_grad_(True)
+        ev_g = ev_u.clone().requires_grad_(True)
         scores_u = dec(
-            sub_g, q_rel_g, hist, ent_g, temporal=temp, same=same, same_modes=sm,
-            cross_modes=cm, cross_log_priors=clp_d, peer_modes=pm, peer_log_priors=plp_d,
+            sub_g, q_rel_g, hist, ent_g, temporal=temp, same=same, same_modes=sm, pole_evidence=ev_g,
             role_signatures=phi_g, sub_role_sig=sub_phi, target_receptivity=psi_g,
         )
         modes_g, lw_g, _, q_sig_g, q_rec_g = dec.compose_modes(
-            sub_g, q_rel_g, hist, temporal=temp, same=same, same_modes=sm,
-            cross_modes=cm, cross_log_priors=clp_d, peer_modes=pm, peer_log_priors=plp_d,
+            sub_g, q_rel_g, hist, temporal=temp, same=same, same_modes=sm, pole_evidence=ev_g,
             role_signatures=phi_g, sub_role_sig=sub_phi, target_receptivity=psi_g, return_rec_query=True,
         )
         self.assertEqual(modes_g.size(1), expected_cols)
@@ -989,26 +982,10 @@ class EmbeddingTests(unittest.TestCase):
         ref_u = torch.logsumexp(F.log_softmax(pt_log + pad_aux, dim=-1) + lw_g.unsqueeze(-1), dim=1)
         torch.testing.assert_close(scores_u, ref_u, atol=1e-12, rtol=1e-12)
         w_probe = torch.randn_like(scores_u)
-        grads_actual = torch.autograd.grad((scores_u * w_probe).sum(), (sub_g, q_rel_g, ent_g, phi_g, psi_g), retain_graph=True)
-        grads_ref = torch.autograd.grad((ref_u * w_probe).sum(), (sub_g, q_rel_g, ent_g, phi_g, psi_g))
+        grads_actual = torch.autograd.grad((scores_u * w_probe).sum(), (sub_g, q_rel_g, ent_g, phi_g, psi_g, ev_g), retain_graph=True)
+        grads_ref = torch.autograd.grad((ref_u * w_probe).sum(), (sub_g, q_rel_g, ent_g, phi_g, psi_g, ev_g))
         for ga, gr in zip(grads_actual, grads_ref, strict=True):
             torch.testing.assert_close(ga, gr, atol=1e-11, rtol=1e-11)
-
-        # Verify `Same` vs `Inductive` family routing is invariant to `Same` pole replication (`log-mean-exp` removes `+log(k_q)` bias):
-        sm_rep = torch.zeros(1, 4, 8, dtype=torch.double)
-        sm_rep[0, :3] = ent[6]
-        _, lw_k1, _ = dec.compose_modes(
-            sub[:1], q_rel[:1], hist[:1], temporal=temp[:1], same=same[:1], same_modes=sm[:1],
-            role_signatures=phi, sub_role_sig=sub_phi[:1],
-        )
-        _, lw_k3, _ = dec.compose_modes(
-            sub[:1], q_rel[:1], hist[:1], temporal=temp[:1], same=same[:1], same_modes=sm_rep,
-            role_signatures=phi, sub_role_sig=sub_phi[:1],
-        )
-        torch.testing.assert_close(
-            lw_k1[:, :n_s].logsumexp(dim=-1), lw_k3[:, :n_s].logsumexp(dim=-1), atol=1e-12, rtol=0
-        )
-        torch.testing.assert_close(lw_k1[:, n_s:], lw_k3[:, n_s:], atol=1e-12, rtol=0)
 
         # Verify `_IndexedDotFn` and `_IndexedWeightedPoolFn` pass `torch.autograd.gradcheck` to machine precision:
         dot_fn = self.ns["_IndexedDotFn"]
@@ -1123,13 +1100,18 @@ class EmbeddingTests(unittest.TestCase):
             range_c, act_c, phi_c, priors_c, rel_p_c, range_b_c,
         ) = out_cf
         self.assertEqual(same_c[0].norm().item(), 0.0)
-        self.assertEqual(sm_c[0].norm().item(), 0.0)
-        self.assertTrue(torch.isneginf(priors_c[0, 1:]).all().item())
+        # Counterfactual Same drop masks ONLY direct `Same` target `2`, while keeping `Cross` `{3}` and `Peer` `{5}` poles alive in `sm_c`!
+        act_cf = sm_c[0].norm(dim=-1) > 1e-6
+        self.assertEqual(int(act_cf.sum().item()), 2)
+        for m_i in range(2):
+            self.assertLess(F.cosine_similarity(sm_c[0, m_i].unsqueeze(0), ent_g[2].unsqueeze(0)).item(), 0.999999)
+        self.assertTrue(torch.isneginf(priors_c[0, 3:]).all().item())
         self.assertGreater(cross_c[0].norm().item(), 0.0)
         self.assertGreater(peer_c[0].norm().item(), 0.0)
         scores_cf = dec(
             sub_c, rel_c, hist_c, ent_g, temporal=temp_c, same=same_c, same_modes=sm_c,
-            same_log_priors=priors_c, cross=cross_c, cross_modes=comp.last_cross_modes,
+            same_log_priors=priors_c, pole_evidence=comp.last_pole_evidence,
+            cross=cross_c, cross_modes=comp.last_cross_modes,
             cross_log_priors=comp.last_cross_log_priors, peer=peer_c, peer_ent=peer_ent_c,
             peer_modes=comp.last_peer_modes, peer_log_priors=comp.last_peer_log_priors,
             range_aligned=range_c, range_ent_burst=range_b_c, activity=act_c,
@@ -1169,11 +1151,10 @@ class EmbeddingTests(unittest.TestCase):
         )
         c_idle, act_idle = comp._contexts(ent, rel, k_unif, ev_idle, pairs_q0, causal_prefix=(same_out, None, None, None))
         c_dyad, act_dyad = comp._contexts(ent, rel, k_unif, ev_dyad, pairs_q0, causal_prefix=(same_out, None, None, None))
-        # Without dyadic trigger, 3 and 4 tie identically; with `(0, 2, 3)`, Cross excludes 3 (`0` cross poles) while Same strictly ranks 3 above 4!
+        # Without dyadic trigger, 3 and 4 tie identically; with `(0, 2, 3)`, unified `(S + C + P)` fusion boosts 3 strictly above 4 (top-1 pole == `ent[3]`)!
         torch.testing.assert_close(c_idle["same_modes_log_prior"][0, 0], c_idle["same_modes_log_prior"][0, 1])
         self.assertGreater(c_dyad["same_modes_log_prior"][0, 0].item(), c_dyad["same_modes_log_prior"][0, 1].item())
-        self.assertEqual(int((c_dyad["cross_modes"][0].norm(dim=-1) > 1e-6).sum().item()), 0)
-        self.assertFalse(torch.allclose(act_dyad[0], act_idle[0]))
+        self.assertFalse(torch.allclose(c_dyad["pole_evidence"][0, 0], c_dyad["pole_evidence"][0, 1]))
 
         # Symmetric in-window check: `(0, 0, 3)` and `(0, 0, 4)` at the same lag tie without `(0, 2, 3)`, and `(0, 2, 3)` strictly boosts 3:
         ev_in_tie = history_ops.collect_window_events([snapshot([(0, 0, 3), (0, 0, 4)]), snapshot([(6, 1, 7)])], ent.device)
@@ -1183,9 +1164,9 @@ class EmbeddingTests(unittest.TestCase):
         torch.testing.assert_close(c_in_tie["same_modes_log_prior"][0, 0], c_in_tie["same_modes_log_prior"][0, 1])
         self.assertGreater(c_in_dy["same_modes_log_prior"][0, 0].item(), c_in_dy["same_modes_log_prior"][0, 1].item())
 
-        # 2) Suggestion 2 — Subject-Personalized `(s, r_q, o)` Inductive Pole Scoring (`0` extra parameters):
+        # 2) Suggestion 2 — Subject-Personalized `(s, r_q, o)` Unified Pole Scoring (`0` extra parameters):
         # Distinct subjects `0` and `1` query the SAME relation `r_q = 0` and share the exact same Cross candidate set `{5, 6, 7}`
-        # with identical event masses (`(0, 2, 5..7)` and `(1, 2, 5..7)`). Subject personalization differentiates their Cross pole priors,
+        # with identical event masses (`(0, 2, 5..7)` and `(1, 2, 5..7)`). Subject personalization differentiates their unified pole priors,
         # including under `use_same_channel=False` (`C1_without_same`)!
         ent_distinct = self.ns["spherical_project"](torch.randn(8, 8, dtype=torch.double))
         g_shared_cands = snapshot([(0, 2, 5), (0, 2, 6), (0, 2, 7), (1, 2, 5), (1, 2, 6), (1, 2, 7)])
@@ -1198,7 +1179,7 @@ class EmbeddingTests(unittest.TestCase):
                 use_same_channel=use_same,
             ).double().eval()
             c_01, _ = comp_p._contexts(ent_distinct, rel, k_1, ev_shared, pairs_01)
-            self.assertFalse(torch.allclose(c_01["cross_log_priors"][0], c_01["cross_log_priors"][1]))
+            self.assertFalse(torch.allclose(c_01["same_modes_log_prior"][0], c_01["same_modes_log_prior"][1]))
 
         # 3) Pre-window cumulative frequency continuity (`prewin_triple` + `rolemem`) & out-of-window dyadic revival (`out_dyad`):
         from datasets import Quadruple, TemporalKnowledgeGraph
