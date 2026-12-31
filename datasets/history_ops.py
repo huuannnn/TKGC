@@ -386,6 +386,7 @@ def build_triple_structure_from_events(events, horizon: int, num_nodes: int, num
         objects, ro = torch.unique(keys % (r * n), return_inverse=True)
         ro_counts = group_counts(ro, len(objects))
         other_ro_cnt = (ro_counts[ro] - 1).unsqueeze(1)
+        win_ents, ent_inv = torch.unique_consecutive(groups // r, return_inverse=True)
         return (
             keys,
             groups,
@@ -401,6 +402,8 @@ def build_triple_structure_from_events(events, horizon: int, num_nodes: int, num
             objects,
             ro,
             other_ro_cnt,
+            win_ents,
+            ent_inv,
         )
 
 
