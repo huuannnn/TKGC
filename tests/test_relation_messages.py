@@ -340,9 +340,7 @@ class EmbeddingTests(unittest.TestCase):
         loss = -decoder(
             h, r, history, ent, temporal=temporal, same=same, same_modes=same_modes,
             same_log_priors=same_log_priors, pole_evidence=self.comp.last_pole_evidence, cross=cross,
-            cross_modes=self.comp.last_cross_modes, cross_log_priors=self.comp.last_cross_log_priors,
             peer=peer_aligned, peer_ent=peer_ent_aligned,
-            peer_modes=self.comp.last_peer_modes, peer_log_priors=self.comp.last_peer_log_priors,
             range_aligned=range_aligned, range_ent_burst=range_ent_burst,
             activity=activity, rel_persist=rel_persist, sr_persist=self.comp.last_sr_persist,
             role_signatures=role_signatures, sub_role_sig=sub_role_sig,
@@ -514,8 +512,6 @@ class EmbeddingTests(unittest.TestCase):
         same_modes = decode.call_args.kwargs["same_modes"]
         same_log_priors = decode.call_args.kwargs["same_log_priors"]
         cross = decode.call_args.kwargs["cross"]
-        cross_modes = decode.call_args.kwargs.get("cross_modes")
-        cross_log_priors = decode.call_args.kwargs.get("cross_log_priors")
         peer = decode.call_args.kwargs["peer"]
         peer_ent = decode.call_args.kwargs["peer_ent"]
         range_aligned = decode.call_args.kwargs["range_aligned"]
@@ -534,10 +530,7 @@ class EmbeddingTests(unittest.TestCase):
         modes, log_w, _, q_ind_sig, q_ind_rec = model.ent_decoder.compose_modes(
             subject, relation, history, temporal=temporal, same=same, same_modes=same_modes,
             same_log_priors=same_log_priors, pole_evidence=pole_evidence, cross=cross,
-            cross_modes=cross_modes, cross_log_priors=cross_log_priors,
             peer=peer, peer_ent=peer_ent,
-            peer_modes=decode.call_args.kwargs.get("peer_modes"),
-            peer_log_priors=decode.call_args.kwargs.get("peer_log_priors"),
             range_aligned=range_aligned, range_ent_burst=range_ent_burst,
             activity=activity, rel_persist=rel_persist,
             sr_persist=decode.call_args.kwargs.get("sr_persist"),
@@ -1105,15 +1098,13 @@ class EmbeddingTests(unittest.TestCase):
         self.assertEqual(int(act_cf.sum().item()), 2)
         for m_i in range(2):
             self.assertLess(F.cosine_similarity(sm_c[0, m_i].unsqueeze(0), ent_g[2].unsqueeze(0)).item(), 0.999999)
-        self.assertTrue(torch.isneginf(priors_c[0, 3:]).all().item())
+        self.assertTrue(torch.isneginf(priors_c[0, 2:]).all().item())
         self.assertGreater(cross_c[0].norm().item(), 0.0)
         self.assertGreater(peer_c[0].norm().item(), 0.0)
         scores_cf = dec(
             sub_c, rel_c, hist_c, ent_g, temporal=temp_c, same=same_c, same_modes=sm_c,
             same_log_priors=priors_c, pole_evidence=comp.last_pole_evidence,
-            cross=cross_c, cross_modes=comp.last_cross_modes,
-            cross_log_priors=comp.last_cross_log_priors, peer=peer_c, peer_ent=peer_ent_c,
-            peer_modes=comp.last_peer_modes, peer_log_priors=comp.last_peer_log_priors,
+            cross=cross_c, peer=peer_c, peer_ent=peer_ent_c,
             range_aligned=range_c, range_ent_burst=range_b_c, activity=act_c,
             rel_persist=rel_p_c, sr_persist=comp.last_sr_persist,
             role_signatures=phi_c, sub_role_sig=phi_c[pairs[:, 0]],
