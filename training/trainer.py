@@ -213,6 +213,7 @@ class Trainer:
         self,
         batch,
         return_pair_only: bool = False,
+        sparse_targets: bool = False,
     ):
         (
             history_graphs,
@@ -227,6 +228,10 @@ class Trainer:
         kw = {}
         if return_pair_only and getattr(self.model, "_supports_pair_only", False):
             kw["_return_pair_only"] = True
+            if sparse_targets and getattr(self.model, "_supports_sparse_target_nll", False):
+                kw["_sparse_target_mask_true"] = bool(
+                    getattr(self.loss_composer, "mask_true_answers", True)
+                )
 
         if self._diagnostics is not None and self.model.training:
             kw["_capture_eta"] = True
@@ -271,8 +276,12 @@ class Trainer:
         if train:
             self.optimizer.zero_grad(set_to_none=True)
 
+        use_sparse_nll = (
+            bool(train)
+            and float(getattr(self.loss_composer, "rel_weight", 0.0)) == 0.0
+        )
         ent_score, rel_score, target_quads = self._forward_batch(
-            batch, return_pair_only=True
+            batch, return_pair_only=True, sparse_targets=use_sparse_nll
         )
 
         trace = {} if train and self._diagnostics is not None else None

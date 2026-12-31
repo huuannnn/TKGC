@@ -1336,6 +1336,114 @@ class EmbeddingTests(unittest.TestCase):
         for tg in traj_grads:
             self.assertTrue(torch.isfinite(tg).all().item() and tg.norm().item() > 0.0)
 
+    def test_sparse_target_multipole_nll_matches_dense_forward_and_gradients_fp64(self):
+        from training.losses import PredictionNLL, TrueAnswerMasker
+
+        with torch.random.fork_rng():
+            torch.manual_seed(31415)
+            model_sp = self.ns["Model"](14, 6, 8, L=2, max_global_len=3, dropout=0.0).double()
+            model_dn = self.ns["Model"](14, 6, 8, L=2, max_global_len=3, dropout=0.0).double()
+            model_dn.load_state_dict(model_sp.state_dict(), strict=True)
+
+            g1 = snapshot([(0, 0, 2), (0, 0, 3), (0, 1, 5), (1, 2, 6), (4, 0, 7)])
+            g2 = snapshot([(0, 0, 2), (0, 2, 8), (5, 0, 9), (1, 0, 10), (11, 3, 12)])
+            # Includes multi-answer pair (0, 0) -> {2, 3, 9} with duplicate quad, single-answer seen pair (1, 0) -> {10},
+            # and cold-subject pair (13, 4) -> {7}:
+            q_target = torch.tensor(
+                [
+                    [0, 0, 2, 30],
+                    [0, 0, 3, 30],
+                    [0, 0, 3, 30],
+                    [0, 0, 9, 30],
+                    [1, 0, 10, 30],
+                    [13, 4, 7, 30],
+                ],
+                dtype=torch.long,
+            )
+
+            for mask_true in (True, False):
+                loss_fn = PredictionNLL({"mask_true_answers": mask_true})
+                model_sp.zero_grad(set_to_none=True)
+                model_dn.zero_grad(set_to_none=True)
+
+                e_sp, r_sp = model_sp(
+                    [g1, g2], q_target, [10, 20], 30, [g1, g2], [10, 20],
+                    _return_pair_only=True, _sparse_target_mask_true=mask_true, _capture_eta=True,
+                )
+                self.assertIsNone(e_sp)
+                self.assertIn("sparse_per_query_nll", model_sp.last_auxiliary)
+                self.assertNotIn("pair_ent_score", model_sp.last_auxiliary)
+                loss_sp, parts_sp = loss_fn(e_sp, r_sp, q_target, model_sp.last_auxiliary)
+                loss_sp.backward()
+
+                e_dn, r_dn = model_dn(
+                    [g1, g2], q_target, [10, 20], 30, [g1, g2], [10, 20],
+                    _return_pair_only=True, _capture_eta=True,
+                )
+                self.assertIsNone(e_dn)
+                self.assertIn("pair_ent_score", model_dn.last_auxiliary)
+                loss_dn, parts_dn = loss_fn(e_dn, r_dn, q_target, model_dn.last_auxiliary)
+                loss_dn.backward()
+
+                torch.testing.assert_close(loss_sp, loss_dn, atol=1e-13, rtol=1e-13)
+                torch.testing.assert_close(parts_sp["eval_nll"], parts_dn["eval_nll"], atol=1e-13, rtol=1e-13)
+                torch.testing.assert_close(
+                    model_sp.last_auxiliary["_eta"], model_dn.last_auxiliary["_eta"], atol=0.0, rtol=0.0
+                )
+                for (name, p_sp), (_, p_dn) in zip(
+                    model_sp.named_parameters(), model_dn.named_parameters(), strict=True
+                ):
+                    if p_sp.grad is None and p_dn.grad is None:
+                        continue
+                    self.assertIsNotNone(p_sp.grad, name)
+                    self.assertIsNotNone(p_dn.grad, name)
+                    torch.testing.assert_close(p_sp.grad, p_dn.grad, atol=1e-12, rtol=1e-12, msg=name)
+
+            # Also test extreme multi-answer saturation fallback (`1 - sum_{a in A_p} P(a | p) <= 1e-11` in FP64):
+            dec_sat = self.ns["SphericalQueryDecoder"](
+                embedding_dim=8, num_same_modes=4, num_cross_modes=4, num_peer_modes=4, dropout=0.0
+            ).double().eval()
+            ent_sat = self.ns["spherical_project"](torch.randn(10, 8, dtype=torch.double))
+            # Make targets 2 and 3 orthogonal to others and boost pole energy/scale so > 1 - 1e-13 mass sits on {2, 3}:
+            with torch.no_grad():
+                dec_sat.same_query_scale.bias.fill_(38.0)
+                dec_sat.uni_base_ctx.bias.fill_(-45.0)
+            sm_sat = torch.zeros(1, 4, 8, dtype=torch.double)
+            sm_sat[0, 0] = ent_sat[2]
+            sm_sat[0, 1] = ent_sat[3]
+            q_sat = torch.tensor([[0, 0, 2, 10], [0, 0, 3, 10]], dtype=torch.long)
+            q2p_sat = torch.zeros(2, dtype=torch.long)
+            st_meta = TrueAnswerMasker.cached_sparse_target_meta(q_sat, q2p_sat, 1, mask_true_answers=True)
+
+            sub_a = ent_sat[:1].clone().requires_grad_(True)
+            rel_a = ent_sat[1:2].clone().requires_grad_(True)
+            ent_a = ent_sat.clone().requires_grad_(True)
+            sm_a = sm_sat.clone().requires_grad_(True)
+            nll_sp_sat = dec_sat(
+                sub_a, rel_a, torch.zeros_like(sub_a), ent_a,
+                temporal=torch.zeros_like(sub_a), same=ent_sat[2:3], same_modes=sm_a,
+                sparse_target_meta=st_meta,
+            )
+            l_sp_sat = nll_sp_sat.mean()
+            g_sp_sat = torch.autograd.grad(l_sp_sat, (sub_a, rel_a, ent_a, sm_a))
+
+            sub_b = ent_sat[:1].clone().requires_grad_(True)
+            rel_b = ent_sat[1:2].clone().requires_grad_(True)
+            ent_b = ent_sat.clone().requires_grad_(True)
+            sm_b = sm_sat.clone().requires_grad_(True)
+            sc_dn_sat = dec_sat(
+                sub_b, rel_b, torch.zeros_like(sub_b), ent_b,
+                temporal=torch.zeros_like(sub_b), same=ent_sat[2:3], same_modes=sm_b,
+            )
+            l_dn_sat, _ = PredictionNLL({"mask_true_answers": True})(
+                None, None, q_sat, {"pair_ent_score": sc_dn_sat, "q_to_pair": q2p_sat}
+            )
+            g_dn_sat = torch.autograd.grad(l_dn_sat, (sub_b, rel_b, ent_b, sm_b))
+            torch.testing.assert_close(l_sp_sat, l_dn_sat, atol=1e-11, rtol=1e-11)
+            for ga, gb in zip(g_sp_sat, g_dn_sat, strict=True):
+                torch.testing.assert_close(ga, gb, atol=1e-10, rtol=1e-10)
+
+
 
 
 
