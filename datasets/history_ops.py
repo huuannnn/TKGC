@@ -551,7 +551,6 @@ class CausalStreamIndex:
                 self.sr_deg = empty64
                 self.sr_first_snap = empty32
                 self.sr_occ_snap = empty32
-                self.sr_occ_obj = empty64
                 self.sr_occ_starts = empty64
                 self.sr_occ_counts = empty32
                 self.sub_starts = torch.zeros(n, dtype=torch.int64)
@@ -593,12 +592,9 @@ class CausalStreamIndex:
 
             rep_tr = torch.repeat_interleave(torch.arange(len(u_triples), dtype=torch.int64), tr_counts)
             sr_occ_key = tr_sr[rep_tr] * max(n_snaps, 1) + occ_snap.to(torch.int64)
-            u_sr_occ, sr_occ_inv = torch.unique(sr_occ_key, return_inverse=True)
+            u_sr_occ = torch.unique(sr_occ_key)
             sr_occ_grp = u_sr_occ // max(n_snaps, 1)
             self.sr_occ_snap = (u_sr_occ % max(n_snaps, 1)).to(torch.int32)
-            self.sr_occ_obj = torch.zeros(len(u_sr_occ), dtype=torch.int64).scatter_reduce(
-                0, sr_occ_inv, self.tr_o[rep_tr], reduce="amax", include_self=False
-            )
             _, sr_occ_c = torch.unique_consecutive(sr_occ_grp, return_counts=True)
             self.sr_occ_starts = (sr_occ_c.cumsum(0) - sr_occ_c).to(torch.int64)
             self.sr_occ_counts = sr_occ_c.to(torch.int32)
@@ -655,15 +651,11 @@ class CausalStreamIndex:
             return None
         r = self.num_rels
         act_sr_keys = self.u_sr[out_sr]
-        last_occ_idx = (self.sr_occ_starts[out_sr] + (cnt64[out_sr] - 1).clamp_min(0)).clamp_max(
-            max(len(self.sr_occ_obj) - 1, 0)
-        )
         return (
             act_sr_keys // r,
             act_sr_keys % r,
             cnt_sr[out_sr].to(dtype=torch.float32),
             (max_hist_snap + 1 - last_sr[out_sr]).clamp_min(1).to(dtype=torch.float32),
-            self.sr_occ_obj[last_occ_idx],
         )
 
     def _build_prewin_triple_stats(self, keys_cpu: torch.Tensor, max_hist_snap: int, win_first_snap: int):

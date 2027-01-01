@@ -557,7 +557,6 @@ class _SparseTargetMultiPoleNLLFn(torch.autograd.Function):
         fb_mask_rows: torch.Tensor,
         fb_mask_cols: torch.Tensor,
         q_n: int,
-        k_ind: int,
         ind_q: torch.Tensor,
         ind_lw: torch.Tensor,
         lse_i: torch.Tensor,
@@ -571,7 +570,6 @@ class _SparseTargetMultiPoleNLLFn(torch.autograd.Function):
         comb_t: torch.Tensor,
         ent_t: torch.Tensor,
         blk_poles: int,
-        include_same: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Bounded-memory fallback returning `(lse_masked_fb64, lse_all_fb64)` of shape `[n_fb]` without `[n_fb, |V|]` saves."""
         n_fb = int(fb_pids.numel())
@@ -579,21 +577,9 @@ class _SparseTargetMultiPoleNLLFn(torch.autograd.Function):
         has_aux = (query_aux is not None) and (cand_aux is not None)
         use_f64 = ent_scaled.dtype == torch.float64
         floor = 1e-300 if use_f64 else 1e-37
-        max_fb_rows = max(8, min(128, 4_194_304 // max(v_num * max(k_ind, 1), 1)))
-        d_ent = int(ind_q.size(-1))
-        d_aux = int(query_aux.size(-1)) if has_aux else 0
-        iq_3d = ind_q.view(q_n, k_ind, d_ent)
-        ilw_2d = ind_lw.view(q_n, k_ind)
-        lse_i_3d = lse_i.view(q_n, k_ind, 1)
-        qa_per_q = has_aux and (int(query_aux.size(0)) == q_n)
-        aux_t = cand_aux.T.contiguous() if (has_aux and qa_per_q and k_ind > 1) else None
-        qa_3d = (
-            None
-            if qa_per_q
-            else (query_aux.view(q_n, k_ind, d_aux) if has_aux else None)
-        )
+        max_fb_rows = max(8, min(128, 4_194_304 // max(v_num, 1)))
 
-        if include_same and same_rows.numel() > 0:
+        if same_rows.numel() > 0:
             p_map = torch.full((q_n,), -1, device=fb_pids.device, dtype=torch.long).index_copy(
                 0, fb_pids, torch.arange(n_fb, device=fb_pids.device, dtype=torch.long)
             )
@@ -602,8 +588,8 @@ class _SparseTargetMultiPoleNLLFn(torch.autograd.Function):
             ms_all = ms[ks_all]
             s_cnt_fb = group_counts(ms_all, n_fb).cpu().tolist() if ks_all.numel() > 0 else [0] * n_fb
         else:
-            ks_all = same_rows.new_empty(0)
-            ms_all = ks_all
+            ks_all = same_rows
+            ms_all = same_rows
             s_cnt_fb = [0] * n_fb
 
         if fb_mask_rows.numel() > 0:
@@ -620,7 +606,7 @@ class _SparseTargetMultiPoleNLLFn(torch.autograd.Function):
         acc_p = 0
         acc_s = 0
         for r_i, sc in enumerate(s_cnt_fb):
-            p_i = k_ind + sc
+            p_i = 1 + sc
             if r_i > r_st and ((acc_p + p_i > blk_poles) or (r_i - r_st >= max_fb_rows)):
                 cuts.append((r_st, r_i, s_st, s_st + acc_s))
                 r_st = r_i
@@ -645,43 +631,23 @@ class _SparseTargetMultiPoleNLLFn(torch.autograd.Function):
         lse_all_parts = []
         for c_idx, (f_st, f_ed, k_st, k_ed) in enumerate(cuts):
             sub_pids = fb_pids[f_st:f_ed]
-            c_rows = int(sub_pids.numel())
-            iq_s = iq_3d[sub_pids].reshape(c_rows * k_ind, d_ent)
-            if has_aux and qa_per_q and k_ind > 1:
-                aux_sub = query_aux[sub_pids] @ aux_t
-                ti_3d = (
-                    (iq_s @ ent_t).view(c_rows, k_ind, v_num)
-                    + aux_sub.unsqueeze(1)
-                    + (ilw_2d[sub_pids].unsqueeze(-1) - lse_i_3d[sub_pids])
-                )
+            if has_aux:
+                qf_sub = torch.cat((ind_q[sub_pids], query_aux[sub_pids]), dim=-1)
             else:
-                if has_aux:
-                    qa_sub = query_aux[sub_pids] if qa_per_q else qa_3d[sub_pids].reshape(c_rows * k_ind, d_aux)
-                    qf_sub = torch.cat((iq_s, qa_sub), dim=-1)
-                else:
-                    qf_sub = iq_s
-                ti_3d = (
-                    (qf_sub @ comb_t).view(c_rows, k_ind, v_num)
-                    + (ilw_2d[sub_pids].unsqueeze(-1) - lse_i_3d[sub_pids])
-                )
-            if k_ind == 1:
-                rm = ti_3d.squeeze(1)
-                se_i = torch.ones_like(rm)
-            else:
-                rm = ti_3d.amax(dim=1)
-                se_i = (ti_3d - rm.unsqueeze(1)).exp().sum(dim=1)
+                qf_sub = ind_q[sub_pids]
+            ti = (qf_sub @ comb_t) + (ind_lw[sub_pids].unsqueeze(-1) - lse_i[sub_pids])
 
             if k_ed > k_st:
                 ks_c = ks_all[k_st:k_ed]
                 ms_c = ms_all[k_st:k_ed] - f_st
                 ts_c = (same_q[ks_c] @ ent_t) + (same_lw[ks_c].unsqueeze(-1) - lse_s[ks_c])
-                rm2 = rm.scatter_reduce(
+                rm = ti.scatter_reduce(
                     0, ms_c[:, None].expand(ts_c.size(0), v_num), ts_c, reduce="amax", include_self=True
                 )
-                se = (se_i * (rm - rm2).exp()).index_add(0, ms_c, (ts_c - rm2[ms_c]).exp())
-                row_logp64 = rm2.to(torch.float64) + se.to(torch.float64).clamp_min(floor).log()
+                se = (ti - rm).exp().index_add(0, ms_c, (ts_c - rm[ms_c]).exp())
+                row_logp64 = rm.to(torch.float64) + se.to(torch.float64).clamp_min(floor).log()
             else:
-                row_logp64 = rm.to(torch.float64) + se_i.to(torch.float64).clamp_min(floor).log()
+                row_logp64 = ti.to(torch.float64)
 
             lse_all_parts.append(torch.logsumexp(row_logp64, dim=-1))
             m_lo, m_hi = m_offs[c_idx], m_offs[c_idx + 1]
@@ -698,36 +664,120 @@ class _SparseTargetMultiPoleNLLFn(torch.autograd.Function):
         return lse_fb64, lse_all_fb64
 
     @staticmethod
-    def _masked_nll_from_logp64(
-        log_p_po64: torch.Tensor,
-        n_mp: int,
-        multi_pids: torch.Tensor,
-        m_po_idx: torch.Tensor,
-        m_po_mp: torch.Tensor,
-        u_o: torch.Tensor,
-        q_n: int,
-        k_ind: int,
+    def forward(
+        ctx,
         ind_q: torch.Tensor,
         ind_lw: torch.Tensor,
-        lse_i: torch.Tensor,
         same_q: torch.Tensor,
         same_lw: torch.Tensor,
         same_rows: torch.Tensor,
-        lse_s: torch.Tensor,
         query_aux: Optional[torch.Tensor],
         cand_aux: Optional[torch.Tensor],
         ent_scaled: torch.Tensor,
-        comb_t: torch.Tensor,
-        ent_t: torch.Tensor,
-        blk: int,
-        include_same: bool,
-    ):
+        u_p: torch.Tensor,
+        u_o: torch.Tensor,
+        q_to_po: torch.Tensor,
+        is_multi_po: torch.Tensor,
+        multi_pids: torch.Tensor,
+        m_po_idx: torch.Tensor,
+        m_po_mp: torch.Tensor,
+        p_po_starts: torch.Tensor,
+        p_po_deg: torch.Tensor,
+    ) -> torch.Tensor:
+        n_q = int(q_to_po.numel())
+        q_n = int(ind_q.size(0))
+        n_s = int(same_q.size(0))
+        v_num = int(ent_scaled.size(0))
+        has_aux = (query_aux is not None) and (cand_aux is not None)
+        if n_q == 0 or q_n == 0:
+            ctx.empty = True
+            ctx.has_aux = has_aux
+            ctx.shapes = (
+                ind_q.shape,
+                ind_lw.shape,
+                same_q.shape,
+                same_lw.shape,
+                query_aux.shape if has_aux else None,
+                cand_aux.shape if has_aux else None,
+                ent_scaled.shape,
+            )
+            ctx.dtype = ent_scaled.dtype
+            ctx.device = ent_scaled.device
+            return ent_scaled.new_empty(0)
+
+        blk = max(256, min(4096, 16_777_216 // max(v_num, 1)))
+
+        comb_bank = torch.cat((ent_scaled, cand_aux), dim=-1) if has_aux else ent_scaled
+        comb_t = comb_bank.T.contiguous()
+        qf_all = torch.cat((ind_q, query_aux), dim=-1) if has_aux else ind_q
+        lse_i_parts = []
+        for st in range(0, q_n, blk):
+            ed = min(st + blk, q_n)
+            lse_i_parts.append(torch.logsumexp(qf_all[st:ed] @ comb_t, dim=-1, keepdim=True))
+        lse_i = torch.cat(lse_i_parts, dim=0) if len(lse_i_parts) > 1 else lse_i_parts[0]
+
+        ent_t = ent_scaled.T.contiguous()
+        if n_s > 0:
+            lse_s_parts = []
+            for st in range(0, n_s, blk):
+                ed = min(st + blk, n_s)
+                lse_s_parts.append(torch.logsumexp(same_q[st:ed] @ ent_t, dim=-1, keepdim=True))
+            lse_s = torch.cat(lse_s_parts, dim=0) if len(lse_s_parts) > 1 else lse_s_parts[0]
+        else:
+            lse_s = ent_scaled.new_empty((0, 1))
+
+        base_dot = (ind_q[u_p] * ent_scaled[u_o]).sum(dim=-1)
+        if has_aux:
+            base_dot = base_dot + (query_aux[u_p] * cand_aux[u_o]).sum(dim=-1)
+        t_base64 = (
+            ind_lw[u_p].to(torch.float64)
+            + base_dot.to(torch.float64)
+            - lse_i[u_p, 0].to(torch.float64)
+        )
+
+        if n_s > 0:
+            if int(u_p.numel()) == q_n:
+                m_idx = torch.arange(n_s, device=same_rows.device, dtype=torch.long)
+                po_hit = same_rows
+            else:
+                deg_m = p_po_deg[same_rows]
+                m_idx = torch.repeat_interleave(
+                    torch.arange(n_s, device=same_rows.device, dtype=torch.long), deg_m
+                )
+                off_m = torch.arange(m_idx.numel(), device=same_rows.device, dtype=torch.long) - (
+                    deg_m.cumsum(0) - deg_m
+                )[m_idx]
+                po_hit = p_po_starts[same_rows[m_idx]] + off_m
+
+            if m_idx.numel() > 0:
+                o_for_m = u_o[po_hit]
+                s_dot = (same_q[m_idx] * ent_scaled[o_for_m]).sum(dim=-1)
+                t_pole64 = (
+                    same_lw[m_idx].to(torch.float64)
+                    + s_dot.to(torch.float64)
+                    - lse_s[m_idx, 0].to(torch.float64)
+                )
+                max_po64 = t_base64.scatter_reduce(0, po_hit, t_pole64, reduce="amax", include_self=True)
+                sum_po64 = (t_base64 - max_po64).exp().index_add(
+                    0, po_hit, (t_pole64 - max_po64[po_hit]).exp()
+                )
+                log_p_po64 = max_po64 + sum_po64.clamp_min(1e-300).log()
+            else:
+                t_pole64 = t_base64.new_empty(0)
+                log_p_po64 = t_base64
+        else:
+            m_idx = u_p.new_empty(0)
+            po_hit = m_idx
+            t_pole64 = t_base64.new_empty(0)
+            log_p_po64 = t_base64
+
         nll_po64 = -log_p_po64
-        fb_loc = u_o.new_empty(0)
-        lse_all_fb64 = log_p_po64.new_empty(0)
-        lse_neg64 = log_p_po64.new_empty(0)
-        lse_denom_mpo64 = log_p_po64.new_empty(0)
-        multi_finite = torch.empty(0, dtype=torch.bool, device=u_o.device)
+        n_mp = int(multi_pids.numel())
+        fb_loc = u_p.new_empty(0)
+        lse_all_fb64 = t_base64.new_empty(0)
+        lse_neg64 = t_base64.new_empty(0)
+        lse_denom_mpo64 = t_base64.new_empty(0)
+        multi_finite = is_multi_po.new_empty(0)
 
         if n_mp > 0 and m_po_idx.numel() > 0:
             p_mpo64 = log_p_po64[m_po_idx].exp()
@@ -739,8 +789,8 @@ class _SparseTargetMultiPoleNLLFn(torch.autograd.Function):
             fb_loc = torch.where(rem_ratio64 <= tol)[0]
             if fb_loc.numel() > 0:
                 fb_pids = multi_pids[fb_loc]
-                mp_to_fb = torch.full((n_mp,), -1, device=u_o.device, dtype=torch.long).index_copy(
-                    0, fb_loc, torch.arange(fb_loc.numel(), device=u_o.device, dtype=torch.long)
+                mp_to_fb = torch.full((n_mp,), -1, device=u_p.device, dtype=torch.long).index_copy(
+                    0, fb_loc, torch.arange(fb_loc.numel(), device=u_p.device, dtype=torch.long)
                 )
                 rel_fb = mp_to_fb[m_po_mp]
                 keep_fb = rel_fb >= 0
@@ -749,7 +799,6 @@ class _SparseTargetMultiPoleNLLFn(torch.autograd.Function):
                     rel_fb[keep_fb],
                     u_o[m_po_idx[keep_fb]],
                     q_n,
-                    k_ind,
                     ind_q,
                     ind_lw,
                     lse_i,
@@ -763,7 +812,6 @@ class _SparseTargetMultiPoleNLLFn(torch.autograd.Function):
                     comb_t,
                     ent_t,
                     blk,
-                    include_same=include_same,
                 )
                 lse_neg64 = lse_neg64.index_copy(0, fb_loc, lse_fb64)
 
@@ -777,26 +825,63 @@ class _SparseTargetMultiPoleNLLFn(torch.autograd.Function):
                 pos_mpo64.new_zeros(pos_mpo64.shape),
             )
             nll_po64 = nll_po64.index_copy(0, m_po_idx, multi_nll64)
-        return nll_po64, lse_neg64, lse_denom_mpo64, multi_finite, fb_loc, lse_all_fb64
+
+        per_query = nll_po64[q_to_po].to(ent_scaled.dtype)
+
+        empty = ent_scaled.new_empty(0)
+        ctx.empty = False
+        ctx.has_aux = has_aux
+        ctx.blk = blk
+        ctx.save_for_backward(
+            ind_q, ind_lw, lse_i,
+            same_q, same_lw, same_rows, lse_s,
+            query_aux if has_aux else empty,
+            cand_aux if has_aux else empty,
+            ent_scaled,
+            u_p, u_o, q_to_po, is_multi_po, multi_pids, m_po_idx, m_po_mp,
+            m_idx, po_hit, t_base64, t_pole64, log_p_po64,
+            lse_neg64, lse_denom_mpo64, multi_finite, fb_loc, lse_all_fb64,
+        )
+        return per_query
 
     @staticmethod
-    def _logp_grads64(
-        go_po64: torch.Tensor,
-        is_multi_po: torch.Tensor,
-        q_n: int,
-        u_p: torch.Tensor,
-        n_mp: int,
-        multi_pids: torch.Tensor,
-        m_po_idx: torch.Tensor,
-        m_po_mp: torch.Tensor,
-        log_p_po64: torch.Tensor,
-        lse_neg64: torch.Tensor,
-        lse_denom_mpo64: torch.Tensor,
-        multi_finite: torch.Tensor,
-        fb_loc: torch.Tensor,
-        lse_all_fb64: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    def backward(ctx, grad_out: torch.Tensor):
+        if ctx.empty:
+            s_iq, s_ilw, s_sq, s_slw, s_qa, s_ca, s_ent = ctx.shapes
+            dt, dev = ctx.dtype, ctx.device
+            return (
+                torch.zeros(s_iq, dtype=dt, device=dev),
+                torch.zeros(s_ilw, dtype=dt, device=dev),
+                torch.zeros(s_sq, dtype=dt, device=dev),
+                torch.zeros(s_slw, dtype=dt, device=dev),
+                None,
+                torch.zeros(s_qa, dtype=dt, device=dev) if ctx.has_aux else None,
+                torch.zeros(s_ca, dtype=dt, device=dev) if ctx.has_aux else None,
+                torch.zeros(s_ent, dtype=dt, device=dev),
+                None, None, None, None, None, None, None, None, None,
+            )
+
+        (
+            ind_q, ind_lw, lse_i,
+            same_q, same_lw, same_rows, lse_s,
+            query_aux, cand_aux, ent_scaled,
+            u_p, u_o, q_to_po, is_multi_po, multi_pids, m_po_idx, m_po_mp,
+            m_idx, po_hit, t_base64, t_pole64, log_p_po64,
+            lse_neg64, lse_denom_mpo64, multi_finite, fb_loc, lse_all_fb64,
+        ) = ctx.saved_tensors
+        has_aux = ctx.has_aux
+        blk = ctx.blk
+        q_n = int(ind_q.size(0))
+        n_s = int(same_q.size(0))
+        d = int(ent_scaled.size(1))
+        n_po = int(u_p.numel())
+        n_mp = int(multi_pids.numel())
+        dt = ent_scaled.dtype
+
+        go64 = grad_out.to(torch.float64)
+        go_po64 = go64.new_zeros(n_po).index_add(0, q_to_po, go64)
         g_logp_po64 = torch.where(is_multi_po, torch.zeros_like(go_po64), -go_po64)
+
         if n_mp > 0 and m_po_idx.numel() > 0:
             go_mpo64 = torch.where(multi_finite, go_po64[m_po_idx], torch.zeros_like(lse_denom_mpo64))
             if fb_loc.numel() == 0:
@@ -836,290 +921,18 @@ class _SparseTargetMultiPoleNLLFn(torch.autograd.Function):
                 mp_scale64 = mp_scale_reg64 + mp_scale_fb64
                 g_logp_po64 = g_logp_po64.index_copy(0, m_po_idx, g_reg64 + g_fb64)
         else:
-            mp_scale64 = go_po64.new_empty(0)
+            mp_scale64 = go64.new_empty(0)
 
         go_single_po64 = torch.where(is_multi_po, torch.zeros_like(go_po64), go_po64)
         c_pair64 = go_single_po64.new_zeros(q_n).index_add(0, u_p, go_single_po64)
         if n_mp > 0 and mp_scale64.numel() > 0:
             c_pair64 = c_pair64.index_add(0, multi_pids, mp_scale64)
-        return g_logp_po64, c_pair64
 
-    @staticmethod
-    def forward(
-        ctx,
-        ind_q: torch.Tensor,
-        ind_lw: torch.Tensor,
-        ind_prior_lw: torch.Tensor,
-        q_n_in: int,
-        return_prior_nll: bool,
-        same_q: torch.Tensor,
-        same_lw: torch.Tensor,
-        same_rows: torch.Tensor,
-        query_aux: Optional[torch.Tensor],
-        cand_aux: Optional[torch.Tensor],
-        ent_scaled: torch.Tensor,
-        u_p: torch.Tensor,
-        u_o: torch.Tensor,
-        q_to_po: torch.Tensor,
-        is_multi_po: torch.Tensor,
-        multi_pids: torch.Tensor,
-        m_po_idx: torch.Tensor,
-        m_po_mp: torch.Tensor,
-        p_po_starts: torch.Tensor,
-        p_po_deg: torch.Tensor,
-    ):
-        n_q = int(q_to_po.numel())
-        q_n = int(q_n_in)
-        n_i = int(ind_q.size(0))
-        n_s = int(same_q.size(0))
-        v_num = int(ent_scaled.size(0))
-        has_aux = (query_aux is not None) and (cand_aux is not None)
-        want_prior = bool(return_prior_nll)
-        if n_q == 0 or q_n == 0 or n_i == 0:
-            ctx.empty = True
-            ctx.has_aux = has_aux
-            ctx.want_prior = want_prior
-            ctx.shapes = (
-                ind_q.shape,
-                ind_lw.shape,
-                ind_prior_lw.shape,
-                same_q.shape,
-                same_lw.shape,
-                query_aux.shape if has_aux else None,
-                cand_aux.shape if has_aux else None,
-                ent_scaled.shape,
-            )
-            ctx.dtype = ent_scaled.dtype
-            ctx.device = ent_scaled.device
-            e_out = ent_scaled.new_empty(0)
-            return (e_out, e_out) if want_prior else e_out
-
-        k_ind = n_i // q_n
-        blk = max(256, min(4096, 16_777_216 // max(v_num, 1)))
-        n_po = int(u_p.numel())
-        d_ent = int(ent_scaled.size(1))
-        d_aux = int(cand_aux.size(1)) if has_aux else 0
-        qa_per_q = has_aux and (int(query_aux.size(0)) == q_n)
-
-        ent_t = ent_scaled.T.contiguous()
-        comb_bank = (
-            torch.cat((ent_scaled, cand_aux), dim=-1)
-            if (has_aux and not (qa_per_q and k_ind > 1))
-            else ent_scaled
-        )
-        comb_t = comb_bank.T.contiguous() if (has_aux and not (qa_per_q and k_ind > 1)) else ent_t
-
-        if qa_per_q and k_ind > 1:
-            aux_t = cand_aux.T.contiguous()
-            q_blk = max(32, blk // k_ind)
-            iq_3d_fwd = ind_q.view(q_n, k_ind, d_ent)
-            lse_i_parts = []
-            for q_st in range(0, q_n, q_blk):
-                q_ed = min(q_st + q_blk, q_n)
-                q_c = q_ed - q_st
-                aux_c = query_aux[q_st:q_ed] @ aux_t
-                pt_c = (iq_3d_fwd[q_st:q_ed].reshape(q_c * k_ind, d_ent) @ ent_t).view(q_c, k_ind, v_num)
-                lse_i_parts.append(torch.logsumexp(pt_c + aux_c.unsqueeze(1), dim=-1).reshape(q_c * k_ind, 1))
-            lse_i = torch.cat(lse_i_parts, dim=0) if len(lse_i_parts) > 1 else lse_i_parts[0]
-        else:
-            qf_all = torch.cat((ind_q, query_aux), dim=-1) if has_aux else ind_q
-            lse_i_parts = []
-            for st in range(0, n_i, blk):
-                ed = min(st + blk, n_i)
-                lse_i_parts.append(torch.logsumexp(qf_all[st:ed] @ comb_t, dim=-1, keepdim=True))
-            lse_i = torch.cat(lse_i_parts, dim=0) if len(lse_i_parts) > 1 else lse_i_parts[0]
-
-        if n_s > 0:
-            lse_s_parts = []
-            for st in range(0, n_s, blk):
-                ed = min(st + blk, n_s)
-                lse_s_parts.append(torch.logsumexp(same_q[st:ed] @ ent_t, dim=-1, keepdim=True))
-            lse_s = torch.cat(lse_s_parts, dim=0) if len(lse_s_parts) > 1 else lse_s_parts[0]
-        else:
-            lse_s = ent_scaled.new_empty((0, 1))
-
-        iq_3d = ind_q.view(q_n, k_ind, d_ent)
-        lse_i_2d = lse_i[:, 0].view(q_n, k_ind).to(torch.float64)
-        ilw_2d = ind_lw.view(q_n, k_ind).to(torch.float64)
-        iplw_2d = ind_prior_lw.view(q_n, k_ind).to(torch.float64)
-        dot_k = (iq_3d[u_p] * ent_scaled[u_o].unsqueeze(1)).sum(dim=-1)
-        if has_aux:
-            if qa_per_q:
-                dot_k = dot_k + (query_aux[u_p] * cand_aux[u_o]).sum(dim=-1, keepdim=True)
-            else:
-                qa_3d = query_aux.view(q_n, k_ind, d_aux)
-                dot_k = dot_k + (qa_3d[u_p] * cand_aux[u_o].unsqueeze(1)).sum(dim=-1)
-        log_vmf_k64 = dot_k.to(torch.float64) - lse_i_2d[u_p]
-        t_ind_k64 = ilw_2d[u_p] + log_vmf_k64
-        t_base64 = torch.logsumexp(t_ind_k64, dim=-1) if k_ind > 1 else t_ind_k64.squeeze(-1)
-
-        if want_prior:
-            t_pr_k64 = iplw_2d[u_p] + log_vmf_k64
-            log_p_pr64 = torch.logsumexp(t_pr_k64, dim=-1) if k_ind > 1 else t_pr_k64.squeeze(-1)
-        else:
-            t_pr_k64 = t_ind_k64.new_empty((0, k_ind))
-            log_p_pr64 = t_base64.new_empty(0)
-
-        if n_s > 0:
-            if n_po == q_n:
-                m_idx = torch.arange(n_s, device=same_rows.device, dtype=torch.long)
-                po_hit = same_rows
-            else:
-                deg_m = p_po_deg[same_rows]
-                m_idx = torch.repeat_interleave(
-                    torch.arange(n_s, device=same_rows.device, dtype=torch.long), deg_m
-                )
-                off_m = torch.arange(m_idx.numel(), device=same_rows.device, dtype=torch.long) - (
-                    deg_m.cumsum(0) - deg_m
-                )[m_idx]
-                po_hit = p_po_starts[same_rows[m_idx]] + off_m
-
-            if m_idx.numel() > 0:
-                o_for_m = u_o[po_hit]
-                s_dot = (same_q[m_idx] * ent_scaled[o_for_m]).sum(dim=-1)
-                t_pole64 = (
-                    same_lw[m_idx].to(torch.float64)
-                    + s_dot.to(torch.float64)
-                    - lse_s[m_idx, 0].to(torch.float64)
-                )
-                max_po64 = t_base64.scatter_reduce(0, po_hit, t_pole64, reduce="amax", include_self=True)
-                sum_po64 = (t_base64 - max_po64).exp().index_add(
-                    0, po_hit, (t_pole64 - max_po64[po_hit]).exp()
-                )
-                log_p_po64 = max_po64 + sum_po64.clamp_min(1e-300).log()
-            else:
-                t_pole64 = t_base64.new_empty(0)
-                log_p_po64 = t_base64
-        else:
-            m_idx = u_p.new_empty(0)
-            po_hit = m_idx
-            t_pole64 = t_base64.new_empty(0)
-            log_p_po64 = t_base64
-
-        n_mp = int(multi_pids.numel())
-        nll_po64, lse_neg64, lse_denom_mpo64, multi_finite, fb_loc, lse_all_fb64 = (
-            _SparseTargetMultiPoleNLLFn._masked_nll_from_logp64(
-                log_p_po64, n_mp, multi_pids, m_po_idx, m_po_mp, u_o,
-                q_n, k_ind, ind_q, ind_lw, lse_i, same_q, same_lw, same_rows, lse_s,
-                query_aux, cand_aux, ent_scaled, comb_t, ent_t, blk, include_same=True,
-            )
-        )
-        per_query = nll_po64[q_to_po].to(ent_scaled.dtype)
-
-        if want_prior:
-            nll_pr64, pr_lse_neg64, pr_lse_denom64, pr_multi_fin, pr_fb_loc, pr_lse_all_fb64 = (
-                _SparseTargetMultiPoleNLLFn._masked_nll_from_logp64(
-                    log_p_pr64, n_mp, multi_pids, m_po_idx, m_po_mp, u_o,
-                    q_n, k_ind, ind_q, ind_prior_lw, lse_i, same_q, same_lw, same_rows, lse_s,
-                    query_aux, cand_aux, ent_scaled, comb_t, ent_t, blk, include_same=False,
-                )
-            )
-            per_query_prior = nll_pr64[q_to_po].to(ent_scaled.dtype)
-        else:
-            pr_lse_neg64 = lse_neg64.new_empty(0)
-            pr_lse_denom64 = lse_denom_mpo64.new_empty(0)
-            pr_multi_fin = multi_finite.new_empty(0)
-            pr_fb_loc = fb_loc.new_empty(0)
-            pr_lse_all_fb64 = lse_all_fb64.new_empty(0)
-            per_query_prior = None
-
-        empty = ent_scaled.new_empty(0)
-        ctx.empty = False
-        ctx.has_aux = has_aux
-        ctx.want_prior = want_prior
-        ctx.q_n = q_n
-        ctx.k_ind = k_ind
-        ctx.blk = blk
-        ctx.save_for_backward(
-            ind_q, ind_lw, ind_prior_lw, lse_i,
-            same_q, same_lw, same_rows, lse_s,
-            query_aux if has_aux else empty,
-            cand_aux if has_aux else empty,
-            ent_scaled,
-            u_p, u_o, q_to_po, is_multi_po, multi_pids, m_po_idx, m_po_mp,
-            m_idx, po_hit, t_ind_k64, t_base64, t_pole64, log_p_po64,
-            lse_neg64, lse_denom_mpo64, multi_finite, fb_loc, lse_all_fb64,
-            t_pr_k64, log_p_pr64, pr_lse_neg64, pr_lse_denom64, pr_multi_fin, pr_fb_loc, pr_lse_all_fb64,
-        )
-        return (per_query, per_query_prior) if want_prior else per_query
-
-    @staticmethod
-    def backward(ctx, *grad_outputs):
-        grad_out = grad_outputs[0]
-        grad_out_prior = grad_outputs[1] if (ctx.want_prior and len(grad_outputs) > 1) else None
-        if ctx.empty:
-            s_iq, s_ilw, s_iplw, s_sq, s_slw, s_qa, s_ca, s_ent = ctx.shapes
-            dt, dev = ctx.dtype, ctx.device
-            return (
-                torch.zeros(s_iq, dtype=dt, device=dev),
-                torch.zeros(s_ilw, dtype=dt, device=dev),
-                torch.zeros(s_iplw, dtype=dt, device=dev),
-                None,
-                None,
-                torch.zeros(s_sq, dtype=dt, device=dev),
-                torch.zeros(s_slw, dtype=dt, device=dev),
-                None,
-                torch.zeros(s_qa, dtype=dt, device=dev) if ctx.has_aux else None,
-                torch.zeros(s_ca, dtype=dt, device=dev) if ctx.has_aux else None,
-                torch.zeros(s_ent, dtype=dt, device=dev),
-                None, None, None, None, None, None, None, None, None,
-            )
-
-        (
-            ind_q, ind_lw, ind_prior_lw, lse_i,
-            same_q, same_lw, same_rows, lse_s,
-            query_aux, cand_aux, ent_scaled,
-            u_p, u_o, q_to_po, is_multi_po, multi_pids, m_po_idx, m_po_mp,
-            m_idx, po_hit, t_ind_k64, t_base64, t_pole64, log_p_po64,
-            lse_neg64, lse_denom_mpo64, multi_finite, fb_loc, lse_all_fb64,
-            t_pr_k64, log_p_pr64, pr_lse_neg64, pr_lse_denom64, pr_multi_fin, pr_fb_loc, pr_lse_all_fb64,
-        ) = ctx.saved_tensors
-        has_aux = ctx.has_aux
-        want_prior = ctx.want_prior
-        q_n = ctx.q_n
-        k_ind = ctx.k_ind
-        n_i = q_n * k_ind
-        blk = ctx.blk
-        n_s = int(same_q.size(0))
-        d = int(ent_scaled.size(1))
-        d_aux = int(cand_aux.size(1)) if has_aux else 0
-        n_po = int(u_p.numel())
-        n_mp = int(multi_pids.numel())
-        dt = ent_scaled.dtype
-
-        go64 = grad_out.to(torch.float64) if grad_out is not None else log_p_po64.new_zeros(q_to_po.numel())
-        go_po64 = go64.new_zeros(n_po).index_add(0, q_to_po, go64)
-        g_logp_po64, c_pair64 = _SparseTargetMultiPoleNLLFn._logp_grads64(
-            go_po64, is_multi_po, q_n, u_p, n_mp, multi_pids, m_po_idx, m_po_mp,
-            log_p_po64, lse_neg64, lse_denom_mpo64, multi_finite, fb_loc, lse_all_fb64,
-        )
-
-        # Responsibility of each of the `k_ind` inductive modes under the full mixture posterior:
-        w_ind_k_po64 = g_logp_po64.unsqueeze(-1) * (t_ind_k64 - log_p_po64.unsqueeze(-1)).exp()
-        W_ind_2d64 = w_ind_k_po64.new_zeros((q_n, k_ind)).index_add(0, u_p, w_ind_k_po64)
-        grad_ind_lw = (W_ind_2d64.reshape(n_i) + (c_pair64.unsqueeze(-1) * ind_lw.view(q_n, k_ind).to(torch.float64).exp()).reshape(n_i)).to(dt)
-
-        if want_prior and grad_out_prior is not None:
-            go_pr64 = grad_out_prior.to(torch.float64)
-            go_pr_po64 = go_pr64.new_zeros(n_po).index_add(0, q_to_po, go_pr64)
-            g_logp_pr64, c_pair_pr64 = _SparseTargetMultiPoleNLLFn._logp_grads64(
-                go_pr_po64, is_multi_po, q_n, u_p, n_mp, multi_pids, m_po_idx, m_po_mp,
-                log_p_pr64, pr_lse_neg64, pr_lse_denom64, pr_multi_fin, pr_fb_loc, pr_lse_all_fb64,
-            )
-            w_pr_k_po64 = g_logp_pr64.unsqueeze(-1) * (t_pr_k64 - log_p_pr64.unsqueeze(-1)).exp()
-            W_pr_2d64 = w_pr_k_po64.new_zeros((q_n, k_ind)).index_add(0, u_p, w_pr_k_po64)
-            grad_ind_prior_lw = (
-                W_pr_2d64.reshape(n_i)
-                + (c_pair_pr64.unsqueeze(-1) * ind_prior_lw.view(q_n, k_ind).to(torch.float64).exp()).reshape(n_i)
-            ).to(dt)
-            w_tot_k_po = (w_ind_k_po64 + w_pr_k_po64).to(dt)
-            W_tot_i = (W_ind_2d64 + W_pr_2d64).reshape(n_i).to(dt)
-        else:
-            grad_ind_prior_lw = ind_prior_lw.new_zeros(ind_prior_lw.shape)
-            w_tot_k_po = w_ind_k_po64.to(dt)
-            W_tot_i = W_ind_2d64.reshape(n_i).to(dt)
-        w_post_k_po = w_ind_k_po64.to(dt)
-        W_post_i = W_ind_2d64.reshape(n_i).to(dt)
+        w_base_po64 = g_logp_po64 * (t_base64 - log_p_po64).exp()
+        W_base64 = w_base_po64.new_zeros(q_n).index_add(0, u_p, w_base_po64)
+        grad_ind_lw = (W_base64 + c_pair64 * ind_lw.to(torch.float64).exp()).to(dt)
+        w_base_po = w_base_po64.to(dt)
+        W_base = W_base64.to(dt)
 
         if n_s > 0 and m_idx.numel() > 0:
             w_pole_ma64 = g_logp_po64[po_hit] * (t_pole64 - log_p_po64[po_hit]).exp()
@@ -1135,26 +948,14 @@ class _SparseTargetMultiPoleNLLFn(torch.autograd.Function):
         W_pole = W_pole64.to(dt)
 
         ent_uo = ent_scaled[u_o]
-        wk_col = w_tot_k_po.unsqueeze(-1)
-        iq_3d = ind_q.view(q_n, k_ind, d)
-        grad_iq_3d = ind_q.new_zeros((q_n, k_ind, d)).index_add(0, u_p, wk_col * ent_uo.unsqueeze(1))
-        grad_ind_q = grad_iq_3d.reshape(n_i, d)
-        pos_ent_from_ind = (wk_col * iq_3d[u_p]).sum(dim=1)
-        grad_ent = ent_scaled.new_zeros(ent_scaled.shape).index_add(0, u_o, pos_ent_from_ind)
+        wb_col = w_base_po.unsqueeze(-1)
+        grad_ind_q = ind_q.new_zeros(ind_q.shape).index_add(0, u_p, wb_col * ent_uo)
+        grad_ent = ent_scaled.new_zeros(ent_scaled.shape).index_add(0, u_o, wb_col * ind_q[u_p])
 
-        qa_per_q = has_aux and (int(query_aux.size(0)) == q_n)
         if has_aux:
             ca_uo = cand_aux[u_o]
-            if qa_per_q:
-                w_sum_po = w_tot_k_po.sum(dim=1, keepdim=True)
-                grad_q_aux = query_aux.new_zeros(query_aux.shape).index_add(0, u_p, w_sum_po * ca_uo)
-                grad_cand_aux = cand_aux.new_zeros(cand_aux.shape).index_add(0, u_o, w_sum_po * query_aux[u_p])
-            else:
-                qa_3d = query_aux.view(q_n, k_ind, d_aux)
-                grad_qa_3d = query_aux.new_zeros((q_n, k_ind, d_aux)).index_add(0, u_p, wk_col * ca_uo.unsqueeze(1))
-                grad_q_aux = grad_qa_3d.reshape(n_i, d_aux)
-                pos_ca_from_ind = (wk_col * qa_3d[u_p]).sum(dim=1)
-                grad_cand_aux = cand_aux.new_zeros(cand_aux.shape).index_add(0, u_o, pos_ca_from_ind)
+            grad_q_aux = query_aux.new_zeros(query_aux.shape).index_add(0, u_p, wb_col * ca_uo)
+            grad_cand_aux = cand_aux.new_zeros(cand_aux.shape).index_add(0, u_o, wb_col * query_aux[u_p])
         else:
             grad_q_aux = None
             grad_cand_aux = None
@@ -1168,89 +969,48 @@ class _SparseTargetMultiPoleNLLFn(torch.autograd.Function):
             grad_same_q = same_q.new_zeros(same_q.shape)
 
         pole_thr = 0.0 if dt == torch.float64 else 1e-11
-        ent_t = None
-        if qa_per_q and k_ind > 1:
-            W_tot_2d = W_tot_i.view(q_n, k_ind)
-            act_q = torch.where((W_tot_2d.abs() > pole_thr).any(dim=1))[0]
-            n_aq = int(act_q.numel())
-            if n_aq > 0:
-                v_num = int(ent_scaled.size(0))
-                ent_t = ent_scaled.T.contiguous()
-                aux_t = cand_aux.T.contiguous()
-                lse_i_3d = lse_i.view(q_n, k_ind, 1)
-                q_blk = max(32, blk // k_ind)
-                neg_iq_parts = []
-                neg_qa_parts = []
-                for st in range(0, n_aq, q_blk):
-                    ed = min(st + q_blk, n_aq)
-                    q_idx = act_q[st:ed]
-                    q_c = int(q_idx.numel())
-                    qa_c = query_aux[q_idx]
-                    iq_c_3d = iq_3d[q_idx]
-                    iq_c_flat = iq_c_3d.reshape(q_c * k_ind, d)
-                    wb_3d = W_tot_2d[q_idx].unsqueeze(-1)
-                    wb_flat = wb_3d.reshape(q_c * k_ind, 1)
-                    aux_c = qa_c @ aux_t
-                    pt_c = (iq_c_flat @ ent_t).view(q_c, k_ind, v_num)
-                    pm_3d = (pt_c + aux_c.unsqueeze(1) - lse_i_3d[q_idx]).exp()
-                    pm_flat = pm_3d.reshape(q_c * k_ind, v_num)
-                    neg_iq_parts.append(((-wb_flat) * (pm_flat @ ent_scaled)).view(q_c, k_ind, d))
-                    grad_ent = grad_ent - (pm_flat.T @ (wb_flat * iq_c_flat))
-                    pm_q = (wb_3d * pm_3d).sum(dim=1)
-                    neg_qa_parts.append(-(pm_q @ cand_aux))
-                    grad_cand_aux = grad_cand_aux - (pm_q.T @ qa_c)
-                neg_iq = torch.cat(neg_iq_parts, dim=0) if len(neg_iq_parts) > 1 else neg_iq_parts[0]
-                neg_qa = torch.cat(neg_qa_parts, dim=0) if len(neg_qa_parts) > 1 else neg_qa_parts[0]
-                if n_aq == q_n:
-                    grad_ind_q = grad_ind_q + neg_iq.reshape(n_i, d)
-                    grad_q_aux = grad_q_aux + neg_qa
-                else:
-                    grad_ind_q = grad_ind_q.view(q_n, k_ind, d).index_add(0, act_q, neg_iq).reshape(n_i, d)
-                    grad_q_aux = grad_q_aux.index_add(0, act_q, neg_qa)
-        else:
-            comb_bank = torch.cat((ent_scaled, cand_aux), dim=-1) if has_aux else ent_scaled
-            comb_t = comb_bank.T.contiguous()
-            qf_all = torch.cat((ind_q, query_aux), dim=-1) if has_aux else ind_q
-            act_b = torch.where(W_tot_i.abs() > pole_thr)[0]
-            n_ab = int(act_b.numel())
-            grad_comb_neg = comb_bank.new_zeros(comb_bank.shape)
-            if n_ab > 0:
-                neg_qf_act_parts = []
-                for st in range(0, n_ab, blk):
-                    ed = min(st + blk, n_ab)
-                    idx_c = act_b[st:ed]
-                    qf_c = qf_all[idx_c]
-                    wb_c = W_tot_i[idx_c].unsqueeze(-1)
-                    pm_i = ((qf_c @ comb_t) - lse_i[idx_c]).exp()
-                    neg_qf_act_parts.append((-wb_c) * (pm_i @ comb_bank))
-                    grad_comb_neg = grad_comb_neg - (pm_i.T @ (wb_c * qf_c))
-                neg_qf_act = (
-                    torch.cat(neg_qf_act_parts, dim=0) if len(neg_qf_act_parts) > 1 else neg_qf_act_parts[0]
-                )
-                if n_ab == n_i:
-                    if has_aux:
-                        grad_ind_q = grad_ind_q + neg_qf_act[:, :d]
-                        grad_q_aux = grad_q_aux + neg_qf_act[:, d:]
-                    else:
-                        grad_ind_q = grad_ind_q + neg_qf_act
-                else:
-                    if has_aux:
-                        grad_ind_q = grad_ind_q.index_add(0, act_b, neg_qf_act[:, :d])
-                        grad_q_aux = grad_q_aux.index_add(0, act_b, neg_qf_act[:, d:])
-                    else:
-                        grad_ind_q = grad_ind_q.index_add(0, act_b, neg_qf_act)
+        comb_bank = torch.cat((ent_scaled, cand_aux), dim=-1) if has_aux else ent_scaled
+        comb_t = comb_bank.T.contiguous()
+        qf_all = torch.cat((ind_q, query_aux), dim=-1) if has_aux else ind_q
+        act_b = torch.where(W_base.abs() > pole_thr)[0]
+        n_ab = int(act_b.numel())
+        grad_comb_neg = comb_bank.new_zeros(comb_bank.shape)
+        if n_ab > 0:
+            neg_qf_act_parts = []
+            for st in range(0, n_ab, blk):
+                ed = min(st + blk, n_ab)
+                idx_c = act_b[st:ed]
+                qf_c = qf_all[idx_c]
+                wb_c = W_base[idx_c].unsqueeze(-1)
+                pm_i = ((qf_c @ comb_t) - lse_i[idx_c]).exp()
+                neg_qf_act_parts.append((-wb_c) * (pm_i @ comb_bank))
+                grad_comb_neg = grad_comb_neg - (pm_i.T @ (wb_c * qf_c))
+            neg_qf_act = (
+                torch.cat(neg_qf_act_parts, dim=0) if len(neg_qf_act_parts) > 1 else neg_qf_act_parts[0]
+            )
+            if n_ab == q_n:
                 if has_aux:
-                    grad_ent = grad_ent + grad_comb_neg[:, :d]
-                    grad_cand_aux = grad_cand_aux + grad_comb_neg[:, d:]
+                    grad_ind_q = grad_ind_q + neg_qf_act[:, :d]
+                    grad_q_aux = grad_q_aux + neg_qf_act[:, d:]
                 else:
-                    grad_ent = grad_ent + grad_comb_neg
+                    grad_ind_q = grad_ind_q + neg_qf_act
+            else:
+                if has_aux:
+                    grad_ind_q = grad_ind_q.index_add(0, act_b, neg_qf_act[:, :d])
+                    grad_q_aux = grad_q_aux.index_add(0, act_b, neg_qf_act[:, d:])
+                else:
+                    grad_ind_q = grad_ind_q.index_add(0, act_b, neg_qf_act)
+            if has_aux:
+                grad_ent = grad_ent + grad_comb_neg[:, :d]
+                grad_cand_aux = grad_cand_aux + grad_comb_neg[:, d:]
+            else:
+                grad_ent = grad_ent + grad_comb_neg
 
         if n_s > 0:
             act_s = torch.where(W_pole.abs() > pole_thr)[0]
             n_as = int(act_s.numel())
             if n_as > 0:
-                if ent_t is None:
-                    ent_t = ent_scaled.T.contiguous()
+                ent_t = ent_scaled.T.contiguous()
                 neg_sq_act_parts = []
                 for st in range(0, n_as, blk):
                     ed = min(st + blk, n_as)
@@ -1271,16 +1031,21 @@ class _SparseTargetMultiPoleNLLFn(torch.autograd.Function):
         return (
             grad_ind_q,
             grad_ind_lw,
-            grad_ind_prior_lw,
-            None,
-            None,
             grad_same_q,
             grad_same_lw,
             None,
             grad_q_aux,
             grad_cand_aux,
             grad_ent,
-            None, None, None, None, None, None, None, None, None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
         )
 
 
@@ -1413,27 +1178,11 @@ class PredictionNLL(nn.Module):
         else:
             per_query = F.nll_loss(ent_score, target, reduction="none")
 
-        eval_base = per_query.mean()
+        prediction = per_query.mean()
         trace = aux.get("loss_trace")
-        prior_per_q = aux.get("sparse_prior_per_query_nll")
-        if prior_per_q is not None:
-            prior_nll = prior_per_q.mean()
-            with torch.no_grad():
-                w_prior = (eval_base.detach() / (eval_base.detach() + prior_nll.detach()).clamp_min(1e-8)).clamp(max=0.5)
-            # Additive residual co-training (`1.0 * eval_base + w_prior * prior_nll`): preserves 100% of the exact
-            # mixture posterior gradient `d(eval_base)/d(theta)` while curing `P_ind` gradient starvation!
-            prediction = eval_base + w_prior * prior_nll
-            parts = dict(
-                entity_nll=eval_base.detach(),
-                prior_nll=prior_nll.detach(),
-                prior_weight=w_prior,
-                post_objective=prediction.detach(),
-            )
-        else:
-            prediction = eval_base
-            parts = dict(entity_nll=prediction.detach(), post_objective=prediction.detach())
         if trace is not None:
             trace["filtered"] = prediction
+        parts = dict(entity_nll=prediction.detach(), post_objective=prediction.detach())
         total = prediction
         # Optional relation-prediction control. The default model only predicts entities.
         if self.rel_weight > 0:
@@ -1443,8 +1192,7 @@ class PredictionNLL(nn.Module):
                 rows, cols = TrueAnswerMasker.relation_mask(target_quads, True)
                 rel_score = TrueAnswerMasker.exclude(rel_score, rows, cols)
             relation = F.cross_entropy(rel_score, target_quads[:, 1])
-            total = total + self.rel_weight * relation
+            total = prediction + self.rel_weight * relation
             parts["relation_nll"] = relation.detach()
-        eval_nll = eval_base + (self.rel_weight * parts["relation_nll"] if "relation_nll" in parts else 0.0)
-        parts.update(predictive=total.detach(), eval_nll=eval_nll.detach(), total=total.detach())
+        parts.update(predictive=total.detach(), eval_nll=total.detach(), total=total.detach())
         return total, parts
