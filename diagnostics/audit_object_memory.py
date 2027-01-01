@@ -57,15 +57,6 @@ def snapshot(model, ns, batch, answers, evaluator, start, errors):
     device = next(model.parameters()).device
     ratk, comp = model.ratk, model.inductive_composer
     captured = {}
-    write = ratk._object_memory
-
-    def trace(writes, kernel):
-        memory = write(writes, kernel)
-        if memory is None:
-            raise ValueError("No event writes for this YAGO test snapshot")
-        captured["writes"], captured["memory"] = writes, memory
-        return memory
-
     def gate_hook(module, args, out):
         captured["gate"] = out.sigmoid()
 
@@ -73,13 +64,8 @@ def snapshot(model, ns, batch, answers, evaluator, start, errors):
         captured["decoder_kwargs"] = kwargs
         captured["decoder"] = args
 
-    def composer_hook(module, args, kwargs):
-        captured["step"] = kwargs["object_step"]
-
     with ExitStack() as stack:
-        stack.enter_context(patch.object(ratk, "_object_memory", side_effect=trace))
         stack.enter_context(comp.object_query_gate.register_forward_hook(gate_hook))
-        stack.enter_context(comp.register_forward_pre_hook(composer_hook, with_kwargs=True))
         stack.enter_context(model.ent_decoder.register_forward_pre_hook(decoder_hook, with_kwargs=True))
         model(local, q.to(device), lt, t, glob, gt, _return_pair_only=True,
               _capture_qualitative=True)
@@ -87,63 +73,53 @@ def snapshot(model, ns, batch, answers, evaluator, start, errors):
     pairs, inv = aux["_qual_pair_queries"], aux["q_to_pair"]
     torch.testing.assert_close(pairs[inv], q[:, :2].to(device), rtol=0, atol=0)
     e, conditioned, hist, table = captured["decoder"]
-    gate, moved = captured["gate"], captured["step"]
+    gate = captured["gate"]
     s, r = pairs.unbind(1)
     base, rel = aux["base_rel_state"], aux["_qual_rel_state"]
     pole, dyn = base[r], rel[r]
     log_k = aux["evidence_log_kernel"]
-    keys, heads, idx, values = captured["writes"]
-    _, by_sr, total, m_sr, m_tot, c_sr, c_tot = captured["memory"]
-    ids = s*len(base)+r
-    pos = torch.searchsorted(keys, ids).clamp_max(len(keys)-1)
-    found = keys[pos] == ids
-    raw_sum = total[r] - torch.where(found[:, None], by_sr[pos], 0.)
+    range_ent_burst = captured["decoder_kwargs"]["range_ent_burst"]
     project, retract = ns["tangent_project"], ns["spherical_retract"]
-    # One occurrence per native directed write. Compute the denominator in FP64.
-    def exclusive(weights):
-        per_sr = weights.new_zeros(len(keys)).index_add(0, heads, weights)
-        per_r = weights.new_zeros(len(base)).index_add(0, keys % len(base), per_sr)
-        return per_r[r] - torch.where(found, per_sr[pos], 0.)
-    mass = exclusive(log_k.exp().flatten()[idx].double())
-    count = exclusive(torch.ones_like(idx))
-    check(errors, "mass", m_tot[r] - torch.where(found, m_sr[pos], 0.), mass)
-    check(errors, "count", (c_tot[r] - torch.where(found, c_sr[pos], 0)).double(), count.double())
-    if ((mass <= 0) & (count > 0)).any():
-        raise ArithmeticError("Nonpositive kernel mass for a nonempty history")
-    denom = torch.where(count > 0, mass, 1.).to(raw_sum.dtype)
-    raw = torch.where((count > 0)[:, None], raw_sum / denom[:, None], 0.)
-    tangent = project(pole, raw)
-    moved_ref = ns["spherical_parallel_transport"](pole, dyn, tangent)
-    check(errors, "transport", moved, moved_ref)
-    gated = gate*moved
+    moved = project(dyn, range_ent_burst)
+    gated = gate * moved
     update = project(dyn, gated)
     check(errors, "relation", conditioned, retract(dyn, gated))
-    unnorm_moved = ns["spherical_parallel_transport"](pole, dyn, project(pole, raw_sum))
-    # Count distinct objects after removing all events of this subject.
-    # Unique (subject, role, object) from forward rows, mirrored once.
+    # Count distinct LSO objects and kernel mass after removing all events of this subject.
+    k_vals = log_k.exp().double()
     triples = set()
-    for g in glob:
+    mass_list = []
+    count_list = []
+    raw_by_pair = [torch.zeros_like(dyn[0]) for _ in range(len(pairs))]
+    for step_idx, g in enumerate(glob):
+        slot_lag = len(glob) - 1 - step_idx
         for a, b, j in torch.cat((g.edge_index, g.edge_attr.reshape(1, -1))).T.tolist():
             if j < ratk.raw_num_rels:
-                triples.add((a,j,b))
-                triples.add((b,j+ratk.raw_num_rels,a))
+                triples.add((a, j, b))
+                triples.add((b, j + ratk.raw_num_rels, a))
     owners, objects, by_pair = defaultdict(set), defaultdict(set), defaultdict(set)
     for a, j, b in triples:
-        owners[j,b].add(a)
+        owners[j, b].add(a)
         objects[j].add(b)
-        by_pair[a,j].add(b)
+        by_pair[a, j].add(b)
     pair_data = torch.cat((pairs.flatten(), inv)).detach().cpu().numpy()
     pair_list = pair_data[:pairs.numel()].reshape(-1, 2)
     query_pairs = pair_data[pairs.numel():]
-    nobj = [len(objects[j])-sum(len(owners[j,b]) == 1 for b in by_pair[a,j])
-            for a,j in pair_list]
+    nobj = []
+    for a, j in pair_list:
+        other_objs = [b for b in objects[j] if not (b in by_pair[a, j] and len(owners[j, b]) == 1)]
+        nobj.append(len(other_objs))
+        count_list.append(len(other_objs))
+        mass_list.append(float(k_vals[j].sum().item()) * float(len(other_objs)))
+    count = torch.tensor(count_list, device=device, dtype=torch.long)
+    mass = torch.tensor(mass_list, device=device, dtype=torch.float64)
+    unnorm_moved = moved * count.clamp_min(1)[:, None].to(moved.dtype)
     variants = dict(Full=conditioned, NoMemory=dyn,
-                    UnnormalizedSum=retract(dyn, gate*unnorm_moved), NoGate=retract(dyn, moved))
+                    UnnormalizedSum=retract(dyn, gate * unnorm_moved), NoGate=retract(dyn, moved))
     quads = q.tolist()
-    filters = [answers[a,j,time] for a,j,b,time in quads]
-    if any(row[2] not in filt for row,filt in zip(quads, filters)):
+    filters = [answers[a, j, time] for a, j, b, time in quads]
+    if any(row[2] not in filt for row, filt in zip(quads, filters)):
         raise ValueError("Missing simultaneous true answer")
-    target = q[:,2].to(device)
+    target = q[:, 2].to(device)
     ranks = {}
     finite = []
     for name, relation in variants.items():
@@ -153,8 +129,9 @@ def snapshot(model, ns, batch, answers, evaluator, start, errors):
             scores = aux["pair_ent_score"]
         finite.append(scores.isfinite().all())
         ranks[name] = compute_filtered_ranks(scores[inv], target, filters)
-    fields = dict(events=count, mass=mass, raw=raw.norm(dim=1), raw_sum=raw_sum.norm(dim=1),
-                  tangent=tangent.norm(dim=1), transported=moved.norm(dim=1), gated=gated.norm(dim=1),
+    fields = dict(events=count, mass=mass, raw=range_ent_burst.norm(dim=1),
+                  raw_sum=(range_ent_burst * count.clamp_min(1)[:, None].to(range_ent_burst.dtype)).norm(dim=1),
+                  tangent=moved.norm(dim=1), transported=moved.norm(dim=1), gated=gated.norm(dim=1),
                   update=update.norm(dim=1), rotation=angle(dyn, conditioned),
                   unnorm_rotation=angle(dyn, variants["UnnormalizedSum"]),
                   nogate_rotation=angle(dyn, variants["NoGate"]), gate_mean=gate.mean(1))
@@ -297,8 +274,8 @@ def audit(checkpoint, device=None):
     model.load_state_dict(state, strict=True)
     del state
     if not (model.spherical_manifold and model.use_parallel_transport and
-            hasattr(model.ratk, "object_memory_gate") and hasattr(model.inductive_composer, "object_query_gate")):
-        raise ValueError("Expected spherical RATK object memory with parallel transport")
+            hasattr(model.inductive_composer, "object_query_gate")):
+        raise ValueError("Expected spherical unified LSO object distribution with parallel transport")
     model.to(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     answers,_ = build_filter_answers_from_quads(ds.train_quads,ds.valid_quads,ds.test_quads,
                            raw_num_rels=ds.raw_num_rels,add_inverse=True,include_relations=False)

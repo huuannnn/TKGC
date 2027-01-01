@@ -312,7 +312,7 @@ def audit_core_representations(
             all_modes, log_w, _, q_ind_sig, q_ind_rec = dec.compose_modes(
                 subject, relation, history, return_rec_query=True, **cm_kw
             )
-            n_same_m = int(dec.num_same_modes) if (sm is not None and getattr(dec, "use_multi_pole_vmf", True)) else (1 if same_v is not None else 0)
+            n_same_m = int(sm.size(1)) if (sm is not None and getattr(dec, "use_multi_pole_vmf", True)) else (1 if same_v is not None else 0)
             w_prob = log_w.to(torch.float64).exp()
             if n_same_m > 0 and all_modes.size(1) > n_same_m:
                 p_same_pair = w_prob[:, :n_same_m].sum(dim=1)

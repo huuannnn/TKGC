@@ -68,7 +68,7 @@ class EmbeddingTests(unittest.TestCase):
             m.event_object(dst) + m.event_relation(self.rel[0])
             + (tau @ m.event_time) + (lso @ m.event_lso)
         )
-        pair_vec_0 = m.triple_sub_proj(self.ent[0]) * torch.tanh(m.triple_rel_proj(self.rel[0]))
+        pair_vec_0 = (self.ent[0] @ m.query_subject) * (self.rel[0] @ m.query_relation).tanh()
         struct_c = (pair_vec_0 * (dst @ m.triple_obj_proj)).sum(dim=-1, keepdim=True) / (8.0 ** 0.5)
         amp = torch.sigmoid(m.same_amp_content(x) + struct_c)
         # Isotropic scalar binding preserves 0-degree spherical alignment with each candidate dst!
@@ -108,7 +108,7 @@ class EmbeddingTests(unittest.TestCase):
             self.ent[4:5], x[None], torch.zeros_like(self.rel[2:3]), self.rel[0:1], self.rel[2:3]
         )[0]
         torch.testing.assert_close(c["cross_aligned"][0], compat_20 * amp_cross * gate_cross * roet_4)
-        pair_vec_02 = m.triple_sub_proj(self.ent[0]) * torch.tanh(m.triple_rel_proj(self.rel[2]))
+        pair_vec_02 = (self.ent[0] @ m.query_subject) * (self.rel[2] @ m.query_relation).tanh()
         struct_024 = ((pair_vec_02 * (self.ent[4] @ m.triple_obj_proj)).sum() / (8.0 ** 0.5)).unsqueeze(0)
         amp_logit = m.same_amp_content(x) + struct_024
         amp = torch.sigmoid(amp_logit)
@@ -336,7 +336,6 @@ class EmbeddingTests(unittest.TestCase):
         _, _, _, _ = evo([early, late], ent, rel, [1, 2], 3, 1.0, return_all=False)
         ratk = self.ns["GlobalRelationDynamics"](2, 8).double()
         dyn, aux = ratk(rel, [early, late], entity_state=ent)
-        step = ratk.read_object_memory(aux["object_memory"], self.pairs, rel, dyn, True)
         comp_full = self.ns["InductiveRepresentationComposer"](4, 8, max_history_len=2).double().eval()
         (
             h, r, history, temporal,
@@ -345,7 +344,7 @@ class EmbeddingTests(unittest.TestCase):
             rel_persist, range_ent_burst,
         ) = comp_full(
             ent, dyn, kernel, [early, late], self.pairs,
-            relation_delta=aux["relation_delta"], object_step=step, return_aligned=True,
+            relation_delta=aux["relation_delta"], use_object_memory=True, return_aligned=True,
         )
         sub_role_sig = role_signatures[self.pairs[:, 0]]
         decoder = self.ns["SphericalQueryDecoder"](8).double().eval()
@@ -460,40 +459,38 @@ class EmbeddingTests(unittest.TestCase):
         torch.testing.assert_close(ent_star[8], base_init[8], atol=0, rtol=0)
 
     def test_object_memory_matches_direct_other_subject_writes(self):
+        # Verify unified Leave-Subject-Out (LSO) object distribution in Module 3 conditions `relation`
+        # via `object_query_gate(pair)` and `tangent_project(dyn[r], range_ent_burst)` when `use_object_memory=True`!
         ratk = self.ns["GlobalRelationDynamics"](2, 8).double()
-        # Duplicates count, explicit mirrors do not. Role 1 has just one sender.
+        comp = self.ns["InductiveRepresentationComposer"](4, 8, max_history_len=2).double().eval()
         rows = [[(0, 0, 1), (0, 0, 1), (2, 0, 3), (1, 2, 0)], [(2, 0, 1), (4, 1, 5)]]
+        snaps = list(map(snapshot, rows))
         pairs = torch.tensor([[0, 0], [2, 0], [9, 0], [1, 2], [9, 2], [4, 1]])
-        dyn, aux = ratk(self.rel, list(map(snapshot, rows)), entity_state=self.ent)
-        actual = ratk.read_object_memory(aux["object_memory"], pairs, self.rel, dyn, True)
-        kernel = aux["evidence_log_kernel"].exp()
-        expected = []
-        for s, r in pairs.tolist():
-            pole = self.rel[r]
-            total = torch.zeros_like(pole)
-            mass = 0.0
-            count = 0
-            for t, edges in enumerate(rows):
-                for a, j, b in edges:
-                    if j >= 2 or j != r % 2:
-                        continue
-                    head, tail = (a, b) if r < 2 else (b, a)
-                    if head == s:
-                        continue
-                    x, _ = self.ns["relation_log_map"](pole, self.ent[head])
-                    y, _ = self.ns["relation_log_map"](pole, self.ent[tail])
-                    event = F.softplus(ratk.subject_proj(x) * ratk.object_proj(y))
-                    w = kernel[r, t]
-                    total = total + w * ratk.object_memory_gate(event).sigmoid() * y
-                    mass = mass + float(w.item())
-                    count = count + 1
-            mean_other = total / mass if count > 0 else torch.zeros_like(pole)
-            v = self.ns["tangent_project"](pole, mean_other)
-            expected.append(self.ns["spherical_parallel_transport"](pole, dyn[r], v))
-        torch.testing.assert_close(actual, torch.stack(expected))
-        torch.testing.assert_close((actual * dyn[pairs[:, 1]]).sum(1), actual.new_zeros(len(pairs)))
-        self.assertFalse(actual[-1].any())
-        self.assertTrue(actual[2].norm() > 0)
+        dyn, aux = ratk(self.rel, snaps, entity_state=self.ent)
+        _, rel_no_mem, _, _ = comp(
+            self.ent, dyn, aux["evidence_log_kernel"], snaps, pairs,
+            relation_delta=aux["relation_delta"], use_object_memory=False,
+        )
+        out_mem = comp(
+            self.ent, dyn, aux["evidence_log_kernel"], snaps, pairs,
+            relation_delta=aux["relation_delta"], use_object_memory=True, return_aligned=True,
+        )
+        rel_mem = out_mem[1]
+        range_ent_burst = out_mem[14]
+        torch.testing.assert_close(rel_no_mem, dyn[pairs[:, 1]])
+        pair_proj = (self.ent[pairs[:, 0]] @ comp.query_subject) * (dyn[pairs[:, 1]] @ comp.query_relation).tanh()
+        step = self.ns["tangent_project"](dyn[pairs[:, 1]], range_ent_burst)
+        torch.testing.assert_close((step * dyn[pairs[:, 1]]).sum(1), step.new_zeros(len(pairs)), atol=1e-12, rtol=1e-12)
+        expected_rel = self.ns["spherical_retract"](
+            dyn[pairs[:, 1]], comp.object_query_gate(pair_proj).sigmoid() * step
+        )
+        torch.testing.assert_close(rel_mem, expected_rel)
+        # Role 1 has only sender 4, so LSO exclusion for `(4, 1)` leaves zero other-subject support:
+        self.assertFalse(step[-1].any())
+        torch.testing.assert_close(rel_mem[-1], dyn[1], atol=0, rtol=0)
+        # Cold subject `(9, 0)` sees all other subjects' writes on role 0:
+        self.assertTrue(step[2].norm() > 0)
+        self.assertFalse(torch.allclose(rel_mem[2], dyn[0]))
 
     def test_cold_subject_prediction_uses_memory_with_one_decoder(self):
         model = self.ns["Model"](10, 4, 8, L=1, max_global_len=2).eval()
@@ -512,7 +509,7 @@ class EmbeddingTests(unittest.TestCase):
         self.assertFalse(torch.allclose(relation[0], base[0]))
         torch.testing.assert_close(relation[1], base[1], atol=0, rtol=0)
         loss, _ = PredictionNLL({})(None, None, q, aux)
-        params = (*model.ratk.object_memory_gate.parameters(),
+        params = (*model.inductive_composer.range_amp.parameters(),
                   *model.inductive_composer.object_query_gate.parameters(), aux["evidence_log_kernel"])
         for grad in torch.autograd.grad(loss, params):
             self.assertTrue(grad.isfinite().all() and grad.norm() > 0)
@@ -1117,11 +1114,11 @@ class EmbeddingTests(unittest.TestCase):
         scores_test, _ = model(snaps, q_test, [1, 2], 3, snaps, [1, 2], _capture_qualitative=True)
         q_subs = model.last_auxiliary["_qual_q_sub_state"]
         # `pairs` sorts as `[(0, 0), (0, 2), (1, 0)]`: all stay strictly on S_d (`norm == sqrt(8)`),
-        # persistent recurrence differentiates subject `0` (partner `4` at `t=0`) vs subject `1` (partner `5` at `t=0`),
-        # and decoded scores differentiate query relation `0` vs `2` on subject `0`!
+        # under strict `L = 2` local fairness (Rule 2) symmetric `q_subs` does not sneak pre-(t-L) partner snapshots (`q_subs[0] == q_subs[2]`),
+        # while Module 3 causal out-of-window Cross ROET differentiates subject `0` (partner `4` at `t=0`) vs subject `1` (partner `5` at `t=0`) AND query relation `0` vs `2`!
         torch.testing.assert_close(q_subs.norm(dim=-1), q_subs.new_full((3,), 8.0 ** 0.5))
         torch.testing.assert_close(q_subs[0], q_subs[1], atol=0, rtol=0)
-        self.assertFalse(torch.allclose(q_subs[0], q_subs[2]))
+        torch.testing.assert_close(q_subs[0], q_subs[2], atol=1e-12, rtol=1e-12)
         self.assertFalse(torch.allclose(scores_test[0], scores_test[1]))
         self.assertFalse(torch.allclose(scores_test[0], scores_test[2]))
 
@@ -1375,12 +1372,12 @@ class EmbeddingTests(unittest.TestCase):
         exp_snd_1 = comp.relation_sender(self.rel[1]) + (self.rel[3] @ comp.relation_recip_sender)
         torch.testing.assert_close(had_full[0, 0], comp.relation_receiver(self.rel[0]).sigmoid() * exp_snd_1, atol=1e-12, rtol=1e-12)
 
-        # 3) (c) Module 1 `m = 3` multi-snapshot subject-active trajectory + cosine time-gap attention:
+        # 3) (c) Strict `L = 2` local-window fairness in Module 1 (Rule 2 & Rule 8) + Module 3 causal prefix recovery:
         # Discontinuous subjects 0 and 1 share identical initial embeddings, are BOTH absent from `L = 2` local window `[t=3, t=4]`,
-        # AND share the EXACT SAME latest active interaction `(u, 0, 5)` at `t = 2`, differing ONLY in their earlier trajectory (`t = 0` vs `t = 1`)!
+        # AND differ ONLY in their out-of-window interactions (`(0, 1, 4)` at `t = 0` vs `(1, 1, 9)` at `t = 1`)!
         quads_m3 = [
             Quadruple(0, 1, 4, 0),
-            Quadruple(1, 1, 4, 1),
+            Quadruple(1, 1, 9, 1),
             Quadruple(0, 0, 5, 2),
             Quadruple(1, 0, 5, 2),
             Quadruple(6, 2, 7, 3),
@@ -1396,22 +1393,20 @@ class EmbeddingTests(unittest.TestCase):
         snaps_34 = [tkg_m3.get_snapshot(3), tkg_m3.get_snapshot(4)]
         q_m3 = torch.tensor([[0, 0, 5, 5], [1, 0, 5, 5]], dtype=torch.long)
         sc_m3, _ = model_m3(snaps_34, q_m3, [3, 4], 5, snaps_34, [3, 4], _capture_qualitative=True)
-        q_sub_m3 = model_m3.last_auxiliary["_qual_q_sub_state"]
-        torch.testing.assert_close(q_sub_m3.norm(dim=-1), q_sub_m3.new_full((2,), 8.0 ** 0.5))
-        # Multi-snapshot time-gap attention differentiates subject 0 (`dt = [5, 3]`) from subject 1 (`dt = [4, 3]`) on S_d:
-        self.assertFalse(torch.allclose(q_sub_m3[0], q_sub_m3[1]))
-        evo_m3 = model_m3.evolution
-        traj_grads = torch.autograd.grad(
-            sc_m3[0, 5] - sc_m3[1, 4],
+        evo_ent_34 = model_m3.last_auxiliary["_qual_evolved_ent_state"]
+        # Strict L = 2 fairness in Module 1: local R-GCN states for dormant 0 and 1 must NOT sneak pre-(t-L) active snapshots!
+        torch.testing.assert_close(evo_ent_34[0], evo_ent_34[1], atol=1e-12, rtol=1e-12)
+        # Meanwhile Module 3 causal out-of-window Cross ROET transport cleanly differentiates subject 0 (`target 4`) from subject 1 (`target 9`)!
+        self.assertFalse(torch.allclose(sc_m3[0], sc_m3[1]))
+        roet_grads = torch.autograd.grad(
+            sc_m3[0, 4] - sc_m3[1, 9],
             (
-                evo_m3.time_gap_freq,
-                evo_m3.time_gap_phase,
-                *evo_m3.traj_q_proj.parameters(),
-                *evo_m3.traj_k_proj.parameters(),
-                *evo_m3.traj_v_proj.parameters(),
+                model_m3.inductive_composer.query_subject,
+                model_m3.inductive_composer.query_relation,
+                model_m3.ent_decoder.uni_pole_ev_energy,
             ),
         )
-        for tg in traj_grads:
+        for tg in roet_grads:
             self.assertTrue(torch.isfinite(tg).all().item() and tg.norm().item() > 0.0)
 
     def test_sparse_target_multipole_nll_matches_dense_forward_and_gradients_fp64(self):
@@ -1565,9 +1560,21 @@ class EmbeddingTests(unittest.TestCase):
             )
             priors_ord = out_ord[12]
             ev_ord = comp_w2.last_pole_evidence
-            # Non-commutative 3-step GRU strictly separates `(r1 -> r2 -> r3)` on 3 from `(r2 -> r1 -> r3)` on 4:
-            self.assertFalse(torch.allclose(priors_ord[0, 0], priors_ord[0, 1]))
+            # Non-commutative 3-step GRU strictly separates `(r1 -> r2 -> r3)` on 3 from `(r2 -> r1 -> r3)` on 4
+            # in `ev_ord`, and `SphericalQueryDecoder._score_and_scale_poles` evaluates evidence energy once via `uni_pole_ev_energy`:
             self.assertFalse(torch.allclose(ev_ord[0, 0], ev_ord[0, 1]))
+            dec_w2 = self.ns["SphericalQueryDecoder"](
+                embedding_dim=8, num_same_modes=6, num_inductive_modes=4, dropout=0.0
+            ).double().eval()
+            _, pole_w_ord, _ = dec_w2.compose_modes(
+                out_ord[0], out_ord[1], out_ord[2], temporal=out_ord[3],
+                same=out_ord[4], same_modes=out_ord[5], same_log_priors=priors_ord,
+                pole_evidence=ev_ord, cross=out_ord[6], peer=out_ord[7], peer_ent=out_ord[8],
+                range_aligned=out_ord[9], range_ent_burst=out_ord[14],
+                activity=out_ord[10], rel_persist=out_ord[13], sr_persist=comp_w2.last_sr_persist,
+                sub_role_sig=out_ord[11][pairs_q[:, 0]],
+            )
+            self.assertFalse(torch.allclose(pole_w_ord[0, 0], pole_w_ord[0, 1]))
 
             # Verify `_out_dyadic_bins` octave quantization and strict non-zero gradients across ALL Direction B parameters:
             bins = comp._out_dyadic_bins(torch.tensor([5, 6, 8, 12, 500], dtype=torch.long), horizon=4)

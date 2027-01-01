@@ -264,17 +264,16 @@ class TransportTests(unittest.TestCase):
             if param.grad is not None:
                 self.assertTrue(torch.isfinite(param.grad).all(), name)
 
-        # 4) Truncated-Mixture Selection (`|U_q| > K_q`): dropped candidate `y in U_q \ S_q` STILL receives live gradient!
+        # 4) Zero Hard Top-K on `U_q` (`|U_q| = 5 > num_same_modes = 3`): ALL 5 candidates `{4, 5, 6, 7, 8}` stay alive
+        # as active vMF poles (`0` dropped candidates!) and every low-ranked candidate receives direct live gradients:
         model_tr = self.ns["Model"](
             12, 6, 32, L=1, max_global_len=2,
             num_same_modes=3, num_inductive_modes=1, num_cross_modes=1, num_peer_modes=1,
         ).double().eval()
-        # Query `(0, 0)` has `0` Same edges (`K_q = min(3, 0 + 2) = 2`), while Cross supplies `5` distinct candidates `{4, 5, 6, 7, 8}`:
         snap_tr = SimpleNamespace(
             edge_index=torch.tensor([[0, 0, 0, 0, 0], [4, 5, 6, 7, 8]]),
             edge_attr=torch.tensor([1, 2, 3, 4, 5]),
         )
-        # Inspect which candidate is dropped (`not in S_q`) and make THAT dropped candidate the ground-truth answer `y`:
         with torch.no_grad():
             e_probe = self.ns["spherical_project"](model_tr.entity_table.weight)
             r_probe = self.ns["spherical_project"](model_tr.relation_embedding())
@@ -283,14 +282,20 @@ class TransportTests(unittest.TestCase):
                 torch.tensor([[0, 0]]), relation_delta=torch.zeros_like(r_probe), return_aligned=True,
             )
             kept_poles = out_probe[5][0]
-            dropped = [
-                cand for cand in (4, 5, 6, 7, 8)
-                if not (kept_poles == e_probe[cand]).all(-1).any().item()
-            ]
-        self.assertGreaterEqual(len(dropped), 3)
-        y_dropped = dropped[-1]
-        q_drop = torch.tensor([[0, 0, y_dropped, 2]], dtype=torch.long)
+            lowest_cand = int(out_probe[12][0, :5].argmin().item())
+            y_lowest = None
+            for cand in (4, 5, 6, 7, 8):
+                self.assertTrue((kept_poles == e_probe[cand]).all(-1).any().item())
+                if torch.allclose(kept_poles[lowest_cand], e_probe[cand]):
+                    y_lowest = cand
+        self.assertIsNotNone(y_lowest)
+        q_drop = torch.tensor([[0, 0, y_lowest, 2]], dtype=torch.long)
         scores_tr, _ = model_tr([snap_tr], q_drop, [1], 2, [snap_tr], [1])
-        loss_tr = -scores_tr[0, y_dropped]
-        g_ev_score, = torch.autograd.grad(loss_tr, (model_tr.inductive_composer.uni_ev_score,))
-        self.assertTrue(torch.isfinite(g_ev_score).all() and g_ev_score.norm().item() > 0.0)
+        scores_sp, _ = model_tr([snap_tr], q_drop, [1], 2, [snap_tr], [1], _return_pair_only=True)
+        torch.testing.assert_close(scores_tr[0], model_tr.last_auxiliary["pair_ent_score"][0], atol=1e-12, rtol=1e-12)
+        loss_tr = -scores_tr[0, y_lowest]
+        g_ev_energy, g_ev_fuse = torch.autograd.grad(
+            loss_tr, (model_tr.ent_decoder.uni_pole_ev_energy, model_tr.inductive_composer.uni_ev_fuse)
+        )
+        self.assertTrue(torch.isfinite(g_ev_energy).all() and g_ev_energy.norm().item() > 0.0)
+        self.assertTrue(torch.isfinite(g_ev_fuse).all() and g_ev_fuse.norm().item() > 0.0)
