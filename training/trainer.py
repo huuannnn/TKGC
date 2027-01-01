@@ -255,8 +255,8 @@ class Trainer:
         return ent_score, rel_score, target_quads
 
     @torch.no_grad()
-    def _clip_gradients(self, loss=None, batch=None) -> None:
-        """One scalar finite check per update, before changing gradients or Adam state."""
+    def _clip_gradients(self, loss=None, batch=None, *, defer_check=False):
+        """Return a device scalar for fused AdamW, or fail before a synchronous update."""
         named = [(name, p) for name, p in self.model.named_parameters() if p.grad is not None]
         params = [p for _, p in named]
         grads = [p.grad for p in params]
@@ -267,7 +267,7 @@ class Trainer:
         valid = torch.isfinite(total_norm)
         if loss is not None:
             valid = valid & torch.isfinite(loss)
-        if not bool(valid):
+        if not defer_check and not torch.is_nonzero(valid):
             bad = [name for (name, _), ok in zip(named, torch.isfinite(norms).tolist()) if not ok]
             timestamp = batch[5 if len(batch) == 8 else 4] if batch is not None else None
             raise FloatingPointError(
@@ -275,17 +275,39 @@ class Trainer:
                 f"loss={loss}, grad_norm={total_norm}, invalid_gradient_norms={bad[:8]}"
             )
         if not grads or not self.grad_norm or self.grad_norm <= 0:
-            return
+            return valid
         scale = (self.grad_norm / (total_norm + 1e-6)).clamp(max=1.0)
         for p, clipped in zip(params, torch._foreach_mul(grads, scale), strict=True):
             p.grad = clipped
+        return valid
+
+    def _guarded_update(self, loss, batch, failures):
+        # Fused AdamW consumes the AMP found_inf scalar on device, including
+        # weight decay, moments and step counters. Latch failures until epoch end.
+        opt = self.optimizer
+        fused = (failures is not None and isinstance(opt, torch.optim.AdamW)
+                 and getattr(opt, "_step_supports_amp_scaling", False)
+                 and all(group.get("fused") for group in opt.param_groups))
+        valid = self._clip_gradients(loss, batch, defer_check=fused)
+        if not fused:
+            opt.step()
+            return
+        failed = ~valid
+        if failures:
+            failed = failed | failures[-1]
+        failures.append(failed)
+        opt.found_inf = failed.float()
+        try:
+            opt.step()
+        finally:
+            del opt.found_inf
 
     def _clear_step_auxiliary(self) -> None:
         self._last_auxiliary = None
         if hasattr(self.model, "last_auxiliary"):
             self.model.last_auxiliary = None
 
-    def _step(self, batch, train: bool, _return_tensor: bool = False):
+    def _step(self, batch, train: bool, _return_tensor: bool = False, *, _failures=None):
         if train:
             self.optimizer.zero_grad(set_to_none=True)
 
@@ -315,15 +337,19 @@ class Trainer:
                 f"Non-finite loss encountered; components={self.last_loss_components}"
             )
 
+        standalone_cuda = train and _return_tensor and loss.is_cuda and _failures is None
+        if standalone_cuda:
+            _failures = []
         if train:
             loss.backward()
-            self._clip_gradients(loss.detach(), batch)
-            self.optimizer.step()
+            self._guarded_update(loss.detach(), batch, _failures)
             self.optimizer.zero_grad(set_to_none=True)
 
         # Preserve the legacy snapshot monitor independently of epoch diagnostics.
         eval_metric = components.get("eval_nll", loss)
         reported = eval_metric.detach()
+        if standalone_cuda and _failures:
+            reported = reported.masked_fill(_failures[-1], float("nan"))
         return reported if _return_tensor else reported.item()
 
     def _run_epoch(self, loader, desc: str, train: bool) -> float:
@@ -332,13 +358,22 @@ class Trainer:
         num_batches = 0
         iterator = tqdm(loader, desc=desc, leave=False, file=sys.stdout) if train else loader
         grad_context = torch.enable_grad() if train else torch.no_grad()
+        failures = [] if train and self.device.type == "cuda" else None
         with grad_context:
             for batch in iterator:
-                batch_loss = self._step(batch, train=train, _return_tensor=True)
+                batch_loss = self._step(batch, train=train, _return_tensor=True, _failures=failures)
                 total_loss = total_loss + batch_loss
                 num_batches = num_batches + 1
+        if failures:
+            total_loss = total_loss.masked_fill(failures[-1], float("nan"))
         mean_loss = total_loss.item() / max(num_batches, 1)
         if not (mean_loss == mean_loss and abs(mean_loss) != float("inf")):
+            if failures and torch.is_nonzero(failures[-1]):
+                first = torch.stack(failures).to(torch.int32).argmax().item()
+                raise FloatingPointError(
+                    f"Non-finite loss or gradient norm at batch {first + 1}. "
+                    "Skipped this and all subsequent optimizer updates."
+                )
             raise FloatingPointError(
                 f"Non-finite epoch loss encountered ({mean_loss}); last_components={self.last_loss_components}"
             )
@@ -379,22 +414,24 @@ class Trainer:
         num_pairs: int,
         num_candidates: int,
         ent_answers: dict,
+        cpu_quads=None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         key = (id(target_quads), target_quads._version, id(ent_answers))
         hit = self._val_pair_mask_cache.get(key)
         if hit is not None and hit[0]() is target_quads:
             return hit[1], hit[2]
 
-        q2p_list = q_to_pair.detach().cpu().tolist()
-        quads_list = target_quads.detach().cpu().tolist()
-        seen_pair = [False] * num_pairs
+        # Build answer coordinates from the original snapshot. Pair IDs stay on device.
+        source = target_quads if cpu_quads is None else cpu_quads
+        seen = set()
         p_rows: list[int] = []
         o_cols: list[int] = []
-        for p_idx, (s, r, o, t) in zip(q2p_list, quads_list):
-            if seen_pair[p_idx]:
+        for p_idx, (s, r, o, t) in enumerate(source.detach().cpu().numpy()):
+            pair = (int(s), int(r), int(t))
+            if pair in seen:
                 continue
-            seen_pair[p_idx] = True
-            ans_set = ent_answers.get((s, r, t))
+            seen.add(pair)
+            ans_set = ent_answers.get(pair)
             if ans_set:
                 for ans in ans_set:
                     ans_i = int(ans)
@@ -406,7 +443,7 @@ class Trainer:
                 o_cols.append(int(o))
 
         if p_rows:
-            p_t = torch.tensor(p_rows, device=target_quads.device, dtype=torch.long)
+            p_t = q_to_pair[torch.tensor(p_rows, device=target_quads.device, dtype=torch.long)]
             o_t = torch.tensor(o_cols, device=target_quads.device, dtype=torch.long)
         else:
             p_t = torch.empty(0, device=target_quads.device, dtype=torch.long)
@@ -422,6 +459,7 @@ class Trainer:
         target_quads: torch.Tensor,
         auxiliary: Optional[dict],
         ent_answers: Optional[dict],
+        cpu_quads=None,
     ) -> torch.Tensor:
         """Exact filtered reciprocal ranks `1 / rank_i` matching `RankingEvaluator` without `[Q, |V|]` expansion."""
         targets = target_quads[:, 2]
@@ -436,7 +474,7 @@ class Trainer:
             num_pairs, num_cand = pair_scores.shape
             if ent_answers is not None:
                 p_mask, o_mask = self._get_cached_pair_filter_indices(
-                    target_quads, q_to_pair, num_pairs, num_cand, ent_answers
+                    target_quads, q_to_pair, num_pairs, num_cand, ent_answers, cpu_quads
                 )
                 if p_mask.numel() > 0:
                     masked_ps = TrueAnswerMasker.exclude(pair_scores, p_mask, o_mask)
@@ -456,7 +494,7 @@ class Trainer:
                 rank_chunks.append(1.0 / rk_c.to(torch.float64))
             rr_fast = torch.cat(rank_chunks)
             invalid_ts = ~torch.isfinite(target_scores)
-            if not invalid_ts.is_cuda and not bool(invalid_ts.any()):
+            if not invalid_ts.is_cuda and not torch.is_nonzero(invalid_ts.any()):
                 return rr_fast
             if invalid_ts.is_cuda:
                 # Zero-sync normal path: when all `target_scores` are finite, `torch.where` keeps exact `rr_fast`;
@@ -470,7 +508,7 @@ class Trainer:
             else pair_scores[q_to_pair]
         )
         flt = (
-            RankingEvaluator.lookup_entity_answers(target_quads, ent_answers)
+            RankingEvaluator.lookup_entity_answers(target_quads if cpu_quads is None else cpu_quads, ent_answers)
             if ent_answers is not None
             else None
         )
@@ -517,6 +555,7 @@ class Trainer:
                         target_quads=target_quads,
                         auxiliary=self._last_auxiliary,
                         ent_answers=ent_answers,
+                        cpu_quads=batch[2][0],
                     )
                     if self._diagnostics is not None:
                         self._diagnostics.observe_eval(self, "val", batch, target_quads, components)

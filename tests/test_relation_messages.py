@@ -954,6 +954,48 @@ class EmbeddingTests(unittest.TestCase):
         self.assertTrue(torch.isneginf(lw_flat[0, 2:4]).all().item())
         self.assertTrue(torch.isfinite(lw_flat[0, -1]).item())
 
+    def test_mixture_tiles_and_masked_fallback_across_boundaries(self):
+        from training.losses import _SparseTargetMultiPoleNLLFn
+        with torch.random.fork_rng():
+            torch.manual_seed(203)
+            iq, sq, bank, qa, ca = [torch.randn(n, 3, dtype=torch.double, requires_grad=True)
+                                   for n in (3, 5, 11, 3, 11)]
+            iw, sw = [torch.randn(n, dtype=torch.double, requires_grad=True) for n in (3, 5)]
+            ir, sr = torch.arange(3), torch.tensor([0, 0, 0, 2, 2])
+            mix = self.ns["_UnifiedMultiPoleMixtureFn"].apply
+            actual = mix(iq, iw, ir, sq, sw, sr, qa, ca, bank, 3, 3)
+            comb = torch.cat((bank, ca), dim=1).T
+            a = torch.cat((iq, qa), dim=1) @ comb
+            b = sq @ bank.T
+            li, ls = a.log_softmax(1) + iw[:, None], b.log_softmax(1) + sw[:, None]
+            expected = torch.stack([torch.cat((li[k:k+1], ls[sr == k])).logsumexp(0) for k in range(3)])
+            torch.testing.assert_close(actual, expected)
+            inputs = (iq, sq, bank, qa, ca, iw, sw)
+            go = torch.randn_like(actual)
+            torch.testing.assert_close(torch.autograd.grad(actual, inputs, go),
+                                       torch.autograd.grad(expected, inputs, go))
+            ids = torch.tensor([0, 2])
+            rows, cols = torch.tensor([0, 1, 1]), torch.tensor([10, 0, 6])
+            masked, full = _SparseTargetMultiPoleNLLFn._eval_fallback_lse64(
+                ids, rows, cols, 3, iq, iw, a.logsumexp(1, keepdim=True),
+                sq, sw, sr, b.logsumexp(1, keepdim=True), qa, ca, bank, comb, bank.T, 2)
+            ref = expected[ids].flatten().index_fill(0, rows * 11 + cols, -torch.inf).view(2, 11)
+            torch.testing.assert_close(masked, ref.logsumexp(1))
+            torch.testing.assert_close(full, expected[ids].logsumexp(1))
+
+    def test_log_mixture_extreme_tail_matches_autograd(self):
+        mix = self.ns["_UnifiedMultiPoleMixtureFn"].apply
+        q = torch.tensor([[1.], [1.001]], requires_grad=True)
+        lw = torch.tensor([-0.4, -1.1], requires_grad=True)
+        ent = torch.tensor([[0.], [-200.], [-1000.]], requires_grad=True)
+        rows = torch.tensor([0])
+        actual = mix(q[:1], lw[:1], rows, q[1:], lw[1:], rows, None, None, ent, 1, 2)
+        ref = torch.logsumexp((q @ ent.T).log_softmax(1) + lw[:, None], 0, keepdim=True)
+        torch.testing.assert_close(actual, ref)
+        inputs = (q, lw, ent)
+        torch.testing.assert_close(torch.autograd.grad(actual.sum(), inputs),
+                                   torch.autograd.grad(ref.sum(), inputs), atol=1e-4, rtol=1e-4)
+
     def test_unified_multipole_kernel_and_indexed_autograd_exactness(self):
         ent = self.ns["spherical_project"](torch.randn(10, 8, dtype=torch.double))
         rel = self.ns["spherical_project"](torch.randn(4, 8, dtype=torch.double))
@@ -1238,6 +1280,22 @@ class EmbeddingTests(unittest.TestCase):
         priors_ody = out_ody[12]
         self.assertGreater(priors_ody[0, 1].item(), priors_ody[0, 2].item())
 
+    def test_causal_prefix_search_respects_group_boundaries(self):
+        from datasets import Quadruple, TemporalKnowledgeGraph
+        quads = [Quadruple(0, 0, 1, 10), Quadruple(0, 0, 1, 10),
+                 Quadruple(1, 0, 2, 20), Quadruple(0, 0, 1, 30)]
+        graph = TemporalKnowledgeGraph(quadruples=quads, num_nodes=3, num_rels=1, add_inverse=False)
+        index = history_ops.CausalStreamIndex(graph)
+        ids = torch.tensor([1, 0, 1])
+        for limit, counts, last in [(-1, [0, 0, 0], [0, 0, 0]),
+                                    (0, [0, 1, 0], [0, 0, 0]),
+                                    (1, [1, 1, 1], [1, 0, 1]),
+                                    (9, [1, 2, 1], [1, 2, 1])]:
+            valid, n, end = index._triple_stats_through(ids, limit)
+            self.assertEqual(n.tolist(), counts)
+            self.assertEqual(end.tolist(), last)
+            self.assertEqual(valid.tolist(), [c > 0 for c in counts])
+
     def test_strict_out_of_window_role_mem_m3_trajectory_and_reciprocal_hadamard(self):
         from datasets import Quadruple, TemporalKnowledgeGraph
 
@@ -1280,7 +1338,7 @@ class EmbeddingTests(unittest.TestCase):
             use_sphere=True, stream_role_mem=rm_probe, kernel=k_probe,
         )
         r_lam = F.softplus(comp.out_decay_rate(comp.event_relation(rel_g)))
-        r_gam = F.softplus(comp.out_count_rate(comp.event_relation(rel_g)))
+        r_gam = torch.sigmoid(comp.out_count_rate(comp.event_relation(rel_g)))
         t_vec_ref = comp._lag_vector_at_gap(rm_probe[1], rm_probe[3], 4, r_lam)
         rm_dec_ref = torch.exp(-r_lam[rm_probe[1]] * torch.log1p(rm_probe[3].unsqueeze(-1) / 4.0))
         rm_mass_ref = (torch.pow(rm_probe[2].unsqueeze(-1), r_gam[rm_probe[1]]) / 4.0) * rm_dec_ref

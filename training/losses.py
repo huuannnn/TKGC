@@ -461,13 +461,11 @@ class _PairMaskedNLLMultiFn(torch.autograd.Function):
                 rw = row_w64[st:ed].unsqueeze(-1)
                 p_c = (pair_scores[st:ed].to(torch.float64) - lse_all64[st:ed].unsqueeze(-1)).exp()
                 g_c = (rw * p_c).to(pair_scores.dtype)
-                in_c = (q_to_pair >= st) & (q_to_pair < ed)
-                q_c = torch.where(in_c)[0]
-                if q_c.numel():
-                    flat_c = (q_to_pair[q_c] - st) * num_ent + targets[q_c]
-                    g_c = g_c.flatten().index_add(0, flat_c, neg_go[q_c]).view_as(g_c)
                 grad_chunks.append(g_c)
             grad_ps = torch.cat(grad_chunks, dim=0) if len(grad_chunks) > 1 else grad_chunks[0]
+            del grad_chunks
+            flat = q_to_pair * num_ent + targets
+            grad_ps = grad_ps.flatten().index_add(0, flat, neg_go).view_as(grad_ps)
             return grad_ps, None, None, None, None, None, None, None
 
         (
@@ -503,44 +501,46 @@ class _PairMaskedNLLMultiFn(torch.autograd.Function):
         row_w64 = row_w64.index_add(0, multi_pids, mp_row_w64)
 
         # Subtract dense `mp_row_w64 * exp(s_{p, o} - lse_all_p)` on all masked true answers `(abs_m_p, m_o)`
-        # so masked siblings have exact 0 gradient, then add exact target derivatives inside each chunk (1x `[P, |V|]` buffer!):
+        # so masked siblings have exact 0 gradient, then add exact target derivatives.
         abs_m_p = multi_pids[m_rel_p]
         mask_p_prob64 = (pair_scores[abs_m_p, m_o].to(torch.float64) - lse_all64[abs_m_p]).exp()
         mask_cancel = (-mp_row_w64[m_rel_p] * mask_p_prob64).to(pair_scores.dtype)
 
         pos_mq_grad = (-go_mq64 * (lse_neg64[mq_loc] - lse_denom_mq64).exp()).to(pair_scores.dtype)
-        single_q_ids = torch.where(single_active)[0]
-        single_pos_grad = (-go_all64[single_q_ids]).to(pair_scores.dtype)
-
-        all_rows = torch.cat((abs_m_p, q_to_pair[mq_idx], q_to_pair[single_q_ids]), dim=0)
-        all_cols = torch.cat((m_o, targets[mq_idx], targets[single_q_ids]), dim=0)
-        all_delta = torch.cat((mask_cancel, pos_mq_grad, single_pos_grad), dim=0)
-        if all_rows.numel() > 0:
-            r_perm = torch.argsort(all_rows)
-            s_rows = all_rows[r_perm]
-            s_cols = all_cols[r_perm]
-            s_delta = all_delta[r_perm]
-            bounds = torch.arange(0, num_pairs + chunk_rows, chunk_rows, device=s_rows.device, dtype=s_rows.dtype)
-            cut_offs = torch.searchsorted(s_rows, bounds).cpu().tolist()
-        else:
-            s_rows = all_rows
-            s_cols = all_cols
-            s_delta = all_delta
-            cut_offs = [0] * ((num_pairs + chunk_rows - 1) // chunk_rows + 1)
-
+        # Apply sparse corrections once, after the bounded FP64 row computation.
+        flat = torch.cat((abs_m_p * num_ent + m_o, q_to_pair[mq_idx] * num_ent + targets[mq_idx],
+                          q_to_pair * num_ent + targets))
+        delta = torch.cat((mask_cancel, pos_mq_grad, (-go_single64).to(pair_scores.dtype)))
         grad_chunks = []
-        for c_i, st in enumerate(range(0, num_pairs, chunk_rows)):
+        for st in range(0, num_pairs, chunk_rows):
             ed = min(st + chunk_rows, num_pairs)
             rw = row_w64[st:ed].unsqueeze(-1)
             p_c = (pair_scores[st:ed].to(torch.float64) - lse_all64[st:ed].unsqueeze(-1)).exp()
-            g_c = (rw * p_c).to(pair_scores.dtype)
-            h_st, h_ed = cut_offs[c_i], cut_offs[c_i + 1]
-            if h_ed > h_st:
-                flat_c = (s_rows[h_st:h_ed] - st) * num_ent + s_cols[h_st:h_ed]
-                g_c = g_c.flatten().index_add(0, flat_c, s_delta[h_st:h_ed]).view_as(g_c)
-            grad_chunks.append(g_c)
+            grad_chunks.append((rw * p_c).to(pair_scores.dtype))
         grad_ps = torch.cat(grad_chunks, dim=0) if len(grad_chunks) > 1 else grad_chunks[0]
+        del grad_chunks
+        grad_ps = grad_ps.flatten().index_add(0, flat, delta).view_as(grad_ps)
         return grad_ps, None, None, None, None, None, None, None
+
+
+def mixture_tiles(iq, iw, ir, bank_i, norm_i, sq, sw, sr, bank_s, norm_s, n_rows, budget, dtype, raw=None):
+    """Reduce all poles for a candidate tile. Tile sizes depend only on tensor shapes."""
+    width = max(1, budget // max(len(iq) + len(sq), n_rows, 1))
+    for start in range(0, bank_i.size(1), width):
+        end = start + width
+        li = (raw[0] if raw is not None else iq @ bank_i[:, start:end]) + (iw[:, None] - norm_i)
+        peak = li.new_full((n_rows, li.size(1)), -torch.inf).scatter_reduce(
+            0, ir[:, None].expand_as(li), li, reduce="amax", include_self=True
+        )
+        if len(sq):
+            ls = (raw[1] if raw is not None else sq @ bank_s[:, start:end]) + (sw[:, None] - norm_s)
+            peak = peak.scatter_reduce(0, sr[:, None].expand_as(ls), ls, reduce="amax", include_self=True)
+        mass = peak.new_zeros(peak.shape).index_add(0, ir, (li - peak[ir]).exp())
+        del li
+        if len(sq):
+            mass = mass.index_add(0, sr, (ls - peak[sr]).exp())
+            del ls
+        yield start, peak.to(dtype) + mass.to(dtype).log()
 
 
 class _SparseTargetMultiPoleNLLFn(torch.autograd.Function):
@@ -575,10 +575,6 @@ class _SparseTargetMultiPoleNLLFn(torch.autograd.Function):
         n_fb = int(fb_pids.numel())
         v_num = int(ent_scaled.size(0))
         has_aux = (query_aux is not None) and (cand_aux is not None)
-        use_f64 = ent_scaled.dtype == torch.float64
-        floor = 1e-300 if use_f64 else 1e-37
-        max_fb_rows = max(8, min(128, 4_194_304 // max(v_num, 1)))
-
         if same_rows.numel() > 0:
             p_map = torch.full((q_n,), -1, device=fb_pids.device, dtype=torch.long).index_copy(
                 0, fb_pids, torch.arange(n_fb, device=fb_pids.device, dtype=torch.long)
@@ -586,81 +582,27 @@ class _SparseTargetMultiPoleNLLFn(torch.autograd.Function):
             ms = p_map[same_rows]
             ks_all = torch.where(ms >= 0)[0]
             ms_all = ms[ks_all]
-            s_cnt_fb = group_counts(ms_all, n_fb).cpu().tolist() if ks_all.numel() > 0 else [0] * n_fb
         else:
-            ks_all = same_rows
-            ms_all = same_rows
-            s_cnt_fb = [0] * n_fb
+            ks_all = ms_all = same_rows
 
-        if fb_mask_rows.numel() > 0:
-            m_perm = torch.argsort(fb_mask_rows)
-            m_rows_s = fb_mask_rows[m_perm]
-            m_cols_s = fb_mask_cols[m_perm]
-        else:
-            m_rows_s = fb_mask_rows
-            m_cols_s = fb_mask_cols
-
-        cuts: list[tuple[int, int, int, int]] = []
-        r_st = 0
-        s_st = 0
-        acc_p = 0
-        acc_s = 0
-        for r_i, sc in enumerate(s_cnt_fb):
-            p_i = 1 + sc
-            if r_i > r_st and ((acc_p + p_i > blk_poles) or (r_i - r_st >= max_fb_rows)):
-                cuts.append((r_st, r_i, s_st, s_st + acc_s))
-                r_st = r_i
-                s_st = s_st + acc_s
-                acc_p = p_i
-                acc_s = sc
-            else:
-                acc_p = acc_p + p_i
-                acc_s = acc_s + sc
-        if n_fb > r_st:
-            cuts.append((r_st, n_fb, s_st, s_st + acc_s))
-
-        if m_rows_s.numel() > 0:
-            b_tens = torch.tensor(
-                [cuts[0][0], *[c[1] for c in cuts]], device=m_rows_s.device, dtype=m_rows_s.dtype
-            )
-            m_offs = torch.searchsorted(m_rows_s, b_tens).cpu().tolist()
-        else:
-            m_offs = [0] * (len(cuts) + 1)
-
-        lse_mask_parts = []
-        lse_all_parts = []
-        for c_idx, (f_st, f_ed, k_st, k_ed) in enumerate(cuts):
-            sub_pids = fb_pids[f_st:f_ed]
-            if has_aux:
-                qf_sub = torch.cat((ind_q[sub_pids], query_aux[sub_pids]), dim=-1)
-            else:
-                qf_sub = ind_q[sub_pids]
-            ti = (qf_sub @ comb_t) + (ind_lw[sub_pids].unsqueeze(-1) - lse_i[sub_pids])
-
-            if k_ed > k_st:
-                ks_c = ks_all[k_st:k_ed]
-                ms_c = ms_all[k_st:k_ed] - f_st
-                ts_c = (same_q[ks_c] @ ent_t) + (same_lw[ks_c].unsqueeze(-1) - lse_s[ks_c])
-                rm = ti.scatter_reduce(
-                    0, ms_c[:, None].expand(ts_c.size(0), v_num), ts_c, reduce="amax", include_self=True
-                )
-                se = (ti - rm).exp().index_add(0, ms_c, (ts_c - rm[ms_c]).exp())
-                row_logp64 = rm.to(torch.float64) + se.to(torch.float64).clamp_min(floor).log()
-            else:
-                row_logp64 = ti.to(torch.float64)
-
-            lse_all_parts.append(torch.logsumexp(row_logp64, dim=-1))
-            m_lo, m_hi = m_offs[c_idx], m_offs[c_idx + 1]
-            if m_hi > m_lo:
-                masked_c64 = TrueAnswerMasker.exclude(
-                    row_logp64, m_rows_s[m_lo:m_hi] - f_st, m_cols_s[m_lo:m_hi]
-                )
-                lse_mask_parts.append(torch.logsumexp(masked_c64, dim=-1))
-            else:
-                lse_mask_parts.append(lse_all_parts[-1])
-
-        lse_fb64 = torch.cat(lse_mask_parts, dim=0) if len(lse_mask_parts) > 1 else lse_mask_parts[0]
-        lse_all_fb64 = torch.cat(lse_all_parts, dim=0) if len(lse_all_parts) > 1 else lse_all_parts[0]
+        qf = ind_q[fb_pids]
+        if has_aux:
+            qf = torch.cat((qf, query_aux[fb_pids]), dim=-1)
+        rows = torch.arange(n_fb, device=fb_pids.device)
+        lse_fb64 = lse_all_fb64 = qf.new_full((n_fb,), -torch.inf, dtype=torch.float64)
+        for start, logp in mixture_tiles(
+            qf, ind_lw[fb_pids], rows, comb_t, lse_i[fb_pids],
+            same_q[ks_all], same_lw[ks_all], ms_all, ent_t, lse_s[ks_all],
+            n_fb, min(4_194_304, blk_poles * v_num), torch.float64,
+        ):
+            width = logp.size(1)
+            local = fb_mask_cols - start
+            # Ignore masks belonging to other tiles by routing them to a sentinel.
+            flat = torch.where((local >= 0) & (local < width), fb_mask_rows * width + local, logp.numel())
+            padded = torch.cat((logp.flatten(), logp.new_empty(1)))
+            masked = padded.index_fill(0, flat, -torch.inf)[:-1].view_as(logp)
+            lse_fb64 = torch.logaddexp(lse_fb64, torch.logsumexp(masked, dim=1))
+            lse_all_fb64 = torch.logaddexp(lse_all_fb64, torch.logsumexp(logp, dim=1))
         return lse_fb64, lse_all_fb64
 
     @staticmethod

@@ -32,6 +32,30 @@ class TemporalEvidenceTests(unittest.TestCase):
         torch.testing.assert_close(states[1], slow*b + (1-slow)*v)
         torch.testing.assert_close(states[2], fast*c + (1-fast)*v*opening)
 
+    def test_memory_vectorization_matches_recurrence_and_gradients(self):
+        m = self.m
+        base = self.base.requires_grad_()
+        inputs = (base, m.burst_current, m.burst_history, m.burst_bias,
+                  *m.long_retention.parameters(), *m.short_fraction.parameters())
+        for length in (1, 16):
+            seq = torch.randn(4, length, 8, dtype=torch.double, requires_grad=True)
+            actual = m._memories(base, seq)
+            slow = m.long_retention(base).sigmoid()
+            fast = slow * m.short_fraction(base).sigmoid()
+            now, past = F.softplus(m.burst_current), F.softplus(m.burst_history)
+            short = long = burst = torch.zeros_like(base)
+            for u in seq.unbind(1):
+                gate = (torch.addmm(m.burst_bias, u, now.T) - long @ past.T).sigmoid()
+                burst = fast * burst + (1 - fast) * (u * gate)
+                short = fast * short + (1 - fast) * u
+                long = slow * long + (1 - slow) * u
+            expected = short, long, burst
+            torch.testing.assert_close(actual, expected, rtol=1e-11, atol=1e-12)
+            go = tuple(torch.randn_like(x) for x in actual)
+            torch.testing.assert_close(torch.autograd.grad(actual, (*inputs, seq), go),
+                                       torch.autograd.grad(expected, (*inputs, seq), go),
+                                       rtol=1e-11, atol=1e-12)
+
     def test_direct_sum_and_retraction(self):
         m, r = self.m, self.base
         states = [torch.randn_like(r, requires_grad=True) for _ in range(4)]

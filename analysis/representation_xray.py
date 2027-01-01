@@ -103,7 +103,7 @@ def _match_poles_to_targets(
 ) -> np.ndarray:
     """Check whether each row's ground-truth target `o_true` is among its active `0`-deg unblurred poles `[N, M, d]`."""
     n_q = int(targets_sub.numel())
-    if n_q == 0 or poles_sub is None or not bool(act_mask.any()):
+    if n_q == 0 or poles_sub is None:
         return np.zeros(n_q, dtype=bool)
     tgt_u = ent_unit[targets_sub].unsqueeze(1)  # [N, 1, d]
     p_u = F.normalize(poles_sub.to(ent_unit.dtype), dim=-1)
@@ -224,14 +224,14 @@ def audit_core_representations(
             targets = q[:, 2].long()
             n_q = int(len(q))
 
-            flt = RankingEvaluator.lookup_entity_answers(q, ent_answers) if ent_answers is not None else None
+            flt = RankingEvaluator.lookup_entity_answers(batch[2][0], ent_answers) if ent_answers is not None else None
             if flt is not None:
                 _, rk_t = compute_pair_ranks(pair_scores, q_to_pair, targets, flt, strict=True)
             else:
                 rk_t = compute_raw_ranks(pair_scores[q_to_pair], targets)
             ranks_list.append(rk_t.detach().cpu().numpy())
 
-            q_cpu = q[:, :4].detach().cpu().tolist()
+            q_cpu = batch[2][0][:, :4].tolist()
             reg_arr = np.empty(n_q, dtype=np.int64)
             seen_arr = np.empty(n_q, dtype=bool)
             for qi, (s_i, r_i, o_i, t_i) in enumerate(q_cpu):
@@ -564,13 +564,12 @@ def audit_core_representations(
         role_buckets: dict[int, set[int]] = {}
         for g in last_gh[-min(len(last_gh), 8) :]:
             if g.edge_index.numel():
-                s_l = g.edge_index[0].detach().cpu().tolist()
                 et_t = getattr(g, "edge_type", None)
                 if et_t is None:
                     et_t = getattr(g, "edge_attr", None)
                 if et_t is None:
                     continue
-                r_l = et_t.reshape(-1).detach().cpu().tolist()
+                s_l, r_l = torch.stack((g.edge_index[0], et_t.reshape(-1))).detach().cpu().numpy()
                 for u_i, r_j in zip(s_l, r_l):
                     b_set = role_buckets.setdefault(int(r_j), set())
                     if len(b_set) < 48:

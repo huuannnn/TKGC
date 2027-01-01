@@ -336,7 +336,7 @@ def evaluate_trained_checkpoint_proofs(
             cap["args"] = saved_args
             cap["kwargs"] = saved_kw
 
-            flt = RankingEvaluator.lookup_entity_answers(q, ent_answers) if ent_answers is not None else None
+            flt = RankingEvaluator.lookup_entity_answers(batch[2][0], ent_answers) if ent_answers is not None else None
             if flt is not None:
                 _, rk_full = compute_pair_ranks(pair_scores_full, q_to_pair, targets, flt, strict=True)
                 _, rk_cent = compute_pair_ranks(pair_scores_centroid, q_to_pair, targets, flt, strict=True)
@@ -354,12 +354,12 @@ def evaluate_trained_checkpoint_proofs(
             present_sets = []
             for g in local_graphs:
                 if g.edge_index.numel():
-                    nodes_g = set(g.edge_index[0].detach().cpu().tolist()) | set(g.edge_index[1].detach().cpu().tolist())
+                    nodes_g = set(g.edge_index.flatten().tolist())
                 else:
                     nodes_g = set()
                 present_sets.append(nodes_g)
 
-            q_cpu = q[:, :4].detach().cpu().tolist()
+            q_cpu = batch[2][0][:, :4].tolist()
             reg_arr = np.empty(len(q_cpu), dtype=np.int64)
             seen_arr = np.empty(len(q_cpu), dtype=bool)
             loc_arr = np.empty(len(q_cpu), dtype=np.int64)
@@ -435,8 +435,6 @@ def evaluate_trained_checkpoint_proofs(
 
             # Qualitative case capture (1 competing multi-target repeat + 1 cross/inductive Rank-1 win over centroid):
             if case_multi is None or case_ind is None:
-                p_top5_p, p_top5_i = pair_probs.topk(min(5, pair_probs.size(-1)), dim=-1)
-                q2p_list = q_to_pair.detach().cpu().tolist()
                 log_k_ratk = aux.get("evidence_log_kernel")
                 for qi, (s_i, r_i, o_i, t_i) in enumerate(q_cpu):
                     r_f = int(rk_full_np[qi])
@@ -444,12 +442,12 @@ def evaluate_trained_checkpoint_proofs(
                     reg_name = reg_order[int(reg_arr[qi])]
                     ks = int(kq_s_np[qi])
                     kc = int(kq_c_np[qi])
-                    p_row = q2p_list[qi]
                     need_multi = (case_multi is None and reg_name.startswith("repeat_") and ks >= 3 and r_f == 1 and r_c > 1)
                     need_ind = (case_ind is None and reg_name in ("cross_relation", "new_tail", "unseen_pair") and r_f == 1)
                     if need_multi or need_ind:
-                        row_p = pair_probs[p_row].clone()
-                        row_pc = pair_scores_centroid[p_row].float().exp().clone()
+                        p_row = q_to_pair[qi:qi+1]
+                        row_p = pair_probs.index_select(0, p_row).squeeze(0)
+                        row_pc = pair_scores_centroid.index_select(0, p_row).squeeze(0).float().exp()
                         if flt is not None:
                             other_true = [int(ans_id) for ans_id in flt[qi] if int(ans_id) != int(o_i)]
                             if other_true:
@@ -459,9 +457,10 @@ def evaluate_trained_checkpoint_proofs(
                                 row_pc[idx_ot] = 0.0
                                 row_pc = row_pc / row_pc.sum().clamp_min(1e-12)
                         t5_p, t5_i = row_p.topk(min(5, row_p.numel()))
+                        top = torch.stack((t5_i.double(), t5_p, row_pc[t5_i]), dim=1).detach().cpu().numpy()
                         cands = [
-                            (id2ent.get(int(eid), f"ent_{eid}"), float(ep), float(row_pc[int(eid)].item()), int(eid) == int(o_i))
-                            for eid, ep in zip(t5_i.cpu().tolist(), t5_p.cpu().tolist())
+                            (id2ent.get(int(eid), f"ent_{int(eid)}"), float(ep), float(cp), int(eid) == int(o_i))
+                            for eid, ep, cp in top
                         ]
                         k_w = (
                             log_k_ratk[int(r_i)].exp().detach().cpu().numpy()[::-1].tolist()
@@ -605,8 +604,7 @@ def evaluate_trained_checkpoint_proofs(
 
     # Same-role pairwise angle distributions on E* vs Phi (for clean 2-curve intuitive visual):
     if last_e_tbl is not None and last_phi_tbl is not None and last_snap is not None and last_snap.edge_index.numel():
-        src_n = last_snap.edge_index[0].detach().cpu().numpy().tolist()
-        rel_n = last_snap.edge_attr.reshape(-1).detach().cpu().numpy().tolist()
+        src_n, rel_n = torch.stack((last_snap.edge_index[0], last_snap.edge_attr.reshape(-1))).detach().cpu().numpy()
         rmap: dict[int, set[int]] = {}
         for u_id, r_id in zip(src_n, rel_n):
             rmap.setdefault(r_id, set()).add(u_id)

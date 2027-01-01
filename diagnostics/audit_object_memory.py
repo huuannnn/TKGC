@@ -123,7 +123,7 @@ def snapshot(model, ns, batch, answers, evaluator, start, errors):
     # Unique (subject, role, object) from forward rows, mirrored once.
     triples = set()
     for g in glob:
-        for a, b, j in zip(*g.edge_index.cpu().tolist(), g.edge_attr.cpu().tolist()):
+        for a, b, j in torch.cat((g.edge_index, g.edge_attr.reshape(1, -1))).T.tolist():
             if j < ratk.raw_num_rels:
                 triples.add((a,j,b))
                 triples.add((b,j+ratk.raw_num_rels,a))
@@ -132,33 +132,40 @@ def snapshot(model, ns, batch, answers, evaluator, start, errors):
         owners[j,b].add(a)
         objects[j].add(b)
         by_pair[a,j].add(b)
-    pair_list = pairs.cpu().tolist()
+    pair_data = torch.cat((pairs.flatten(), inv)).detach().cpu().numpy()
+    pair_list = pair_data[:pairs.numel()].reshape(-1, 2)
+    query_pairs = pair_data[pairs.numel():]
     nobj = [len(objects[j])-sum(len(owners[j,b]) == 1 for b in by_pair[a,j])
             for a,j in pair_list]
     variants = dict(Full=conditioned, NoMemory=dyn,
                     UnnormalizedSum=retract(dyn, gate*unnorm_moved), NoGate=retract(dyn, moved))
-    quads = q.cpu().tolist()
+    quads = q.tolist()
     filters = [answers[a,j,time] for a,j,b,time in quads]
     if any(row[2] not in filt for row,filt in zip(quads, filters)):
         raise ValueError("Missing simultaneous true answer")
     target = q[:,2].to(device)
     ranks = {}
+    finite = []
     for name, relation in variants.items():
         scores = model.ent_decoder(e, relation, hist, table, **captured["decoder_kwargs"])
         if name == "Full":
             check(errors, "decoder_logprob", scores, aux["pair_ent_score"])
             scores = aux["pair_ent_score"]
-        if not scores.isfinite().all():
-            raise ArithmeticError(f"Nonfinite scores: {name}")
-        ranks[name] = compute_filtered_ranks(scores[inv], target, filters).cpu().tolist()
+        finite.append(scores.isfinite().all())
+        ranks[name] = compute_filtered_ranks(scores[inv], target, filters)
     fields = dict(events=count, mass=mass, raw=raw.norm(dim=1), raw_sum=raw_sum.norm(dim=1),
                   tangent=tangent.norm(dim=1), transported=moved.norm(dim=1), gated=gated.norm(dim=1),
                   update=update.norm(dim=1), rotation=angle(dyn, conditioned),
                   unnorm_rotation=angle(dyn, variants["UnnormalizedSum"]),
                   nogate_rotation=angle(dyn, variants["NoGate"]), gate_mean=gate.mean(1))
-    arrays = {k:v.cpu().tolist() for k,v in fields.items()}
+    rank_table = torch.cat((torch.stack(finite)[:, None], torch.stack(list(ranks.values()))), dim=1).cpu().numpy()
+    for name, ok in zip(ranks, rank_table[:, 0]):
+        if not ok:
+            raise ArithmeticError(f"Nonfinite scores: {name}")
+    ranks = dict(zip(ranks, rank_table[:, 1:]))
+    arrays = dict(zip(fields, torch.stack(list(fields.values())).double().cpu().numpy()))
     rows = []
-    for i, ((a,j,b,time), p) in enumerate(zip(quads, inv.cpu().tolist())):
+    for i, ((a,j,b,time), p) in enumerate(zip(quads, query_pairs)):
         info = evaluator.classify_query(a,j,b,time,start)
         rows.append(dict(t=time,s=a,r=j,o=b,regime=info["regime"],seen=info["subject_seen"],
                          objects=nobj[p],supported=bool(owners[j,b]-{a}),

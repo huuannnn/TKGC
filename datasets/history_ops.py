@@ -540,17 +540,16 @@ class CausalStreamIndex:
                 empty32 = torch.empty(0, dtype=torch.int32)
                 self.tr_keys = empty64
                 self.tr_starts = empty64
-                self.tr_counts = empty32
-                self.occ_snap = empty32
+                self._snap_stride = 1
+                self._tr_occ_keys = empty64
                 self.tr_s = empty64
                 self.tr_r = empty64
                 self.tr_o = empty64
-                self.tr_first_snap = empty32
                 self.u_sr = empty64
                 self.sr_starts = empty64
                 self.sr_deg = empty64
                 self.sr_first_snap = empty32
-                self.sr_occ_snap = empty32
+                self._sr_occ_keys = empty64
                 self.sr_occ_starts = empty64
                 self.sr_occ_counts = empty32
                 self.sub_starts = torch.zeros(n, dtype=torch.int64)
@@ -572,90 +571,68 @@ class CausalStreamIndex:
             u_triples, tr_counts = torch.unique_consecutive(occ_triple, return_counts=True)
             self.tr_keys = u_triples.to(torch.int64)
             self.tr_starts = (tr_counts.cumsum(0) - tr_counts).to(torch.int64)
-            self.tr_counts = tr_counts.to(torch.int32)
-            self.occ_snap = occ_snap
+            self._snap_stride = n_snaps
+            self._tr_occ_keys = u_ts
 
             self.tr_s = (u_triples // (r * n)).to(torch.int64)
             self.tr_r = ((u_triples // n) % r).to(torch.int64)
             self.tr_o = (u_triples % n).to(torch.int64)
-            self.tr_first_snap = occ_snap[self.tr_starts]
 
             tr_sr = u_triples // n
-            self.u_sr, sr_inv, sr_deg = torch.unique_consecutive(
-                tr_sr, return_inverse=True, return_counts=True
-            )
+            self.u_sr, sr_deg = torch.unique_consecutive(tr_sr, return_counts=True)
             self.sr_starts = (sr_deg.cumsum(0) - sr_deg).to(torch.int64)
             self.sr_deg = sr_deg.to(torch.int64)
-            self.sr_first_snap = torch.full((len(self.u_sr),), n_snaps + 1, dtype=torch.int32).scatter_reduce(
-                0, sr_inv, self.tr_first_snap, reduce="amin", include_self=True
-            )
-
-            rep_tr = torch.repeat_interleave(torch.arange(len(u_triples), dtype=torch.int64), tr_counts)
-            sr_occ_key = tr_sr[rep_tr] * max(n_snaps, 1) + occ_snap.to(torch.int64)
+            sr_occ_key = (occ_triple // n) * n_snaps + occ_snap.to(torch.int64)
             u_sr_occ = torch.unique(sr_occ_key)
+            self._sr_occ_keys = u_sr_occ
             sr_occ_grp = u_sr_occ // max(n_snaps, 1)
-            self.sr_occ_snap = (u_sr_occ % max(n_snaps, 1)).to(torch.int32)
             _, sr_occ_c = torch.unique_consecutive(sr_occ_grp, return_counts=True)
             self.sr_occ_starts = (sr_occ_c.cumsum(0) - sr_occ_c).to(torch.int64)
             self.sr_occ_counts = sr_occ_c.to(torch.int32)
+            self.sr_first_snap = (u_sr_occ[self.sr_occ_starts] % n_snaps).to(torch.int32)
 
             sub_counts = group_counts(self.tr_s, n)
             self.sub_starts = sub_counts.cumsum(0) - sub_counts
             self.sub_deg = sub_counts
 
-    @staticmethod
-    def _bsearch_inclusive(
-        starts: torch.Tensor, cnts_i32: torch.Tensor, first_snap: torch.Tensor,
-        occ_arr: torch.Tensor, max_snap: int,
-    ):
-        """Vectorized binary search counting occurrences `<= max_snap` inside each CSR segment."""
-        if not len(starts) or max_snap < 0:
-            z = starts.new_zeros(len(starts), dtype=torch.int32)
-            return starts.new_zeros(len(starts), dtype=torch.bool), z, z
-        cnts = cnts_i32.to(torch.int64)
-        valid = first_snap <= max_snap
-        lo = torch.zeros_like(starts)
-        hi = cnts
-        max_c = int(cnts.amax().item())
-        for _ in range(max_c.bit_length()):
-            mid = (lo + hi) >> 1
-            act = lo < hi
-            probe = (starts + mid).clamp_max(max(len(occ_arr) - 1, 0))
-            is_le = occ_arr[probe] <= max_snap
-            lo = torch.where(act & is_le, mid + 1, lo)
-            hi = torch.where(act & (~is_le), mid, hi)
-        cnt_le = torch.where(valid, lo, torch.zeros_like(lo))
-        last_idx = (starts + (cnt_le - 1).clamp_min(0)).clamp_max(max(len(occ_arr) - 1, 0))
-        last_s = torch.where(valid, occ_arr[last_idx], torch.zeros_like(first_snap))
-        return valid, cnt_le.to(torch.int32), last_s
+    def _prefix_stats(self, keys, starts, occurrences, max_snap):
+        """One batched upper bound over sorted (group, snapshot) keys."""
+        if not keys.numel() or max_snap < 0:
+            zeros = starts.new_zeros(starts.shape, dtype=torch.int32)
+            return zeros.bool(), zeros, zeros
+        limit = keys * self._snap_stride + min(max_snap, self._snap_stride - 1)
+        end = torch.searchsorted(occurrences, limit, right=True)
+        valid = end > starts
+        last = occurrences[(end - 1).clamp_min(0)] % self._snap_stride
+        return valid, (end - starts).to(torch.int32), torch.where(valid, last, 0).to(torch.int32)
 
     def _triple_stats_through(self, tr_ids: torch.Tensor, max_snap: int):
-        return self._bsearch_inclusive(
-            self.tr_starts[tr_ids], self.tr_counts[tr_ids],
-            self.tr_first_snap[tr_ids], self.occ_snap, max_snap,
+        return self._prefix_stats(
+            self.tr_keys[tr_ids], self.tr_starts[tr_ids], self._tr_occ_keys, max_snap
         )
 
     def _build_out_of_window_role_mem(self, max_hist_snap: int, win_first_snap: int):
         if win_first_snap <= 0 or not len(self.u_sr):
             return None
-        val_sr, cnt_sr, last_sr = self._bsearch_inclusive(
-            self.sr_occ_starts, self.sr_occ_counts, self.sr_first_snap, self.sr_occ_snap, win_first_snap - 1
+        val_sr, cnt_sr, last_sr = self._prefix_stats(
+            self.u_sr, self.sr_occ_starts, self._sr_occ_keys, win_first_snap - 1
         )
         cnt64 = cnt_sr.to(torch.int64)
         tot64 = self.sr_occ_counts.to(torch.int64)
         has_more = cnt64 < tot64
-        next_idx = (self.sr_occ_starts + cnt64).clamp_max(max(len(self.sr_occ_snap) - 1, 0))
-        in_win_sr = has_more & (self.sr_occ_snap[next_idx] <= max_hist_snap)
+        next_idx = (self.sr_occ_starts + cnt64).clamp_max(max(len(self._sr_occ_keys) - 1, 0))
+        in_win_sr = has_more & (self._sr_occ_keys[next_idx] % self._snap_stride <= max_hist_snap)
         out_sr = val_sr & (cnt_sr > 0) & (~in_win_sr)
-        if not bool(out_sr.any()):
+        active = torch.where(out_sr)[0]
+        if not active.numel():
             return None
         r = self.num_rels
-        act_sr_keys = self.u_sr[out_sr]
+        act_sr_keys = self.u_sr[active]
         return (
             act_sr_keys // r,
             act_sr_keys % r,
-            cnt_sr[out_sr].to(dtype=torch.float32),
-            (max_hist_snap + 1 - last_sr[out_sr]).clamp_min(1).to(dtype=torch.float32),
+            cnt_sr[active].to(dtype=torch.float32),
+            (max_hist_snap + 1 - last_sr[active]).clamp_min(1).to(dtype=torch.float32),
         )
 
     def _build_prewin_triple_stats(self, keys_cpu: torch.Tensor, max_hist_snap: int, win_first_snap: int):
@@ -665,13 +642,13 @@ class CausalStreamIndex:
         matched = self.tr_keys[pos] == keys_cpu
         val_b, cnt_b, last_b = self._triple_stats_through(pos, win_first_snap - 1)
         ok = matched & val_b & (cnt_b > 0)
-        if not bool(ok.any()):
-            return None
         act_idx = torch.where(ok)[0]
+        if not act_idx.numel():
+            return None
         return (
             act_idx,
-            cnt_b[ok].to(dtype=torch.float32),
-            (max_hist_snap + 1 - last_b[ok]).clamp_min(1).to(dtype=torch.float32),
+            cnt_b[act_idx].to(dtype=torch.float32),
+            (max_hist_snap + 1 - last_b[act_idx]).clamp_min(1).to(dtype=torch.float32),
         )
 
     def _get_cached_prewin_triple_stats(
@@ -1007,10 +984,10 @@ class CausalStreamIndex:
                                     loc_zrq = torch.repeat_interleave(torch.arange(len(act_zrq)), dg_zrq)
                                     tr_zrq = st_zrq[loc_zrq] + (torch.arange(len(loc_zrq)) - (dg_zrq.cumsum(0) - dg_zrq)[loc_zrq])
                                     vb_q, cb_q, lb_q = self._triple_stats_through(tr_zrq, max_hist_snap)
-                                    if bool(vb_q.any()):
-                                        valid_q_idx = torch.where(vb_q)[0]
+                                    valid_q_idx = torch.where(vb_q)[0]
+                                    if valid_q_idx.numel():
                                         kp_q2 = self._top_k_per_group_lex(
-                                            loc_zrq[vb_q], len(act_zrq), lb_q[vb_q], cb_q[vb_q], g_h2_cap
+                                            loc_zrq[valid_q_idx], len(act_zrq), lb_q[valid_q_idx], cb_q[valid_q_idx], g_h2_cap
                                         )
                                         sel_q2 = valid_q_idx[kp_q2]
                                         tr_q_sel = tr_zrq[sel_q2]

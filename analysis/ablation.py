@@ -754,12 +754,13 @@ class AblationMechanismCollector:
                     pt_norm = m_pt.norm(dim=-1)
                     xd_norm = x_dst.norm(dim=-1)
                     v_pt = (m_norm > zero_norm_eps) & (pt_norm > zero_norm_eps) & (xd_norm > zero_norm_eps)
-                    if bool(v_pt.any().item()):
-                        m_pt_v = m_pt[v_pt]
-                        xd_v = x_dst[v_pt]
-                        mn_v = m_norm[v_pt]
-                        ptn_v = pt_norm[v_pt]
-                        xdn_v = xd_norm[v_pt]
+                    pt_idx = torch.where(v_pt)[0]
+                    if pt_idx.numel():
+                        m_pt_v = m_pt[pt_idx]
+                        xd_v = x_dst[pt_idx]
+                        mn_v = m_norm[pt_idx]
+                        ptn_v = pt_norm[pt_idx]
+                        xdn_v = xd_norm[pt_idx]
                         cos_dst = ((m_pt_v * xd_v).sum(dim=-1).abs() / (ptn_v * xdn_v)).clamp(0.0, 1.0)
                         iso_err = (ptn_v - mn_v).abs() / mn_v
 
@@ -779,8 +780,8 @@ class AblationMechanismCollector:
 
                         near_anti = tr.get("pt_near_antipodal")
                         if near_anti is not None:
-                            pt_near_antipodal_instances = pt_near_antipodal_instances + int(near_anti[v_pt].sum().item())
-                        pt_valid_instances = pt_valid_instances + int(v_pt.sum().item())
+                            pt_near_antipodal_instances = pt_near_antipodal_instances + int(near_anti[pt_idx].sum().item())
+                        pt_valid_instances = pt_valid_instances + pt_idx.numel()
                         max_pt_dst_abs_cos = max(max_pt_dst_abs_cos, float(cos_dst.max().item()))
                         max_pt_isometry_rel_err = max(max_pt_isometry_rel_err, float(iso_err.max().item()))
 
@@ -921,10 +922,13 @@ class AblationMechanismCollector:
                 log_k = aux["evidence_log_kernel"]
                 if log_k.size(1):
                     valid = torch.isfinite(log_k)
-                    if not bool(valid.any(1).all()) or not torch.isfinite(log_k.exp()).all():
+                    counts = valid.sum(1, keepdim=True)
+                    reference = valid.to(log_k.dtype) / counts.clamp_min(1)
+                    tv = (log_k.exp() - reference).abs().sum(1).mean() / 2
+                    value = tv.masked_fill((counts == 0).any(), float("nan")).item()
+                    if not math.isfinite(value):
                         raise ValueError("Invalid RATK lag distribution")
-                    reference = valid.to(log_k.dtype) / valid.sum(1, keepdim=True)
-                    kernel_tv_list.append(float((log_k.exp() - reference).abs().sum(1).mean() / 2))
+                    kernel_tv_list.append(value)
 
                 q2p_cpu = q_to_pair.detach().cpu().numpy()
                 if "_qual_history" in aux:

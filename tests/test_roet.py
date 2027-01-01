@@ -213,3 +213,84 @@ class TransportTests(unittest.TestCase):
         grads_o = torch.autograd.grad(loss_o, (*comp_odd.roet.parameters(), *comp_odd.uni_ev_query.parameters()))
         for g in grads_o:
             self.assertTrue(torch.isfinite(g).all() and g.norm() > 0)
+
+    def test_resultant_attenuation_sublinear_count_and_truncated_tail_gradient(self):
+        from datasets import history_ops
+
+        # 1) Float32 near-antipodal `relation_log_map` and `spherical_parallel_transport` stay finite with bounded gradients:
+        p32 = self.ns["spherical_project"](torch.randn(4, 32, dtype=torch.float32)).requires_grad_(True)
+        s32 = self.ns["spherical_project"](-p32.detach() + 1e-5 * torch.randn(4, 32, dtype=torch.float32)).requires_grad_(True)
+        v32 = self.ns["tangent_project"](p32.detach(), torch.randn(4, 32, dtype=torch.float32)).requires_grad_(True)
+        lm32, _ = self.ns["relation_log_map"](p32, s32)
+        pt32 = self.ns["spherical_parallel_transport"](p32, s32, v32)
+        for g in torch.autograd.grad(lm32.square().sum() + pt32.square().sum(), (p32, s32, v32)):
+            self.assertTrue(torch.isfinite(g).all() and g.abs().amax().item() < 1e4)
+
+        # 2) Sublinear count exponent `gamma in (0, 1)` prevents FP32 `c^gamma` overflow even at extreme count & bias:
+        comp_hi = self.ns["InductiveRepresentationComposer"](4, 32).eval()
+        with torch.no_grad():
+            comp_hi.out_count_rate.bias.fill_(40.0)
+        ent_hi = self.ns["spherical_project"](torch.randn(6, 32, dtype=torch.float32)).requires_grad_(True)
+        rel_hi = self.ns["spherical_project"](torch.randn(4, 32, dtype=torch.float32)).requires_grad_(True)
+        snap_hi = SimpleNamespace(edge_index=torch.tensor([[1], [2]]), edge_attr=torch.tensor([2]))
+        ev_hi = history_ops.collect_window_events([snap_hi], ent_hi.device)
+        same_hi = (
+            torch.tensor([0], dtype=torch.long),
+            torch.tensor([3], dtype=torch.long),
+            torch.tensor([1e6], dtype=torch.float32),
+            torch.tensor([2.0], dtype=torch.float32),
+        )
+        ctx_hi, _ = comp_hi._contexts(
+            ent_hi, rel_hi, ent_hi.new_ones(4, 1), ev_hi,
+            torch.tensor([[0, 0]]), causal_prefix=(same_hi, None, None, None),
+        )
+        self.assertTrue(torch.isfinite(ctx_hi["same_modes_log_prior"][0, 0]).all())
+        self.assertTrue(torch.isfinite(ctx_hi["pole_evidence"]).all())
+
+        # 3) Intermediate FP32 peer-mass underflow (`m ~ 1e-22 > tiny`) has finite backward without `1 / m` explosion:
+        comp_mid = self.ns["InductiveRepresentationComposer"](6, 32).eval()
+        ent_mid = self.ns["spherical_project"](torch.randn(8, 32, dtype=torch.float32)).requires_grad_(True)
+        triples_mid = torch.tensor([[0, 1, 2], [3, 1, 2], [0, 1, 5], [3, 1, 5], [3, 0, 4]])
+        snap_mid = SimpleNamespace(edge_index=triples_mid[:, [0, 2]].T, edge_attr=triples_mid[:, 1])
+        with torch.no_grad():
+            comp_mid.peer_align_anchor.bias.fill_(-25.0)
+        ctx_mid, _ = comp_mid._contexts(
+            ent_mid, self.r.float(), ent_mid.new_ones(6, 1),
+            history_ops.collect_window_events([snap_mid], ent_mid.device),
+            torch.tensor([[0, 0]]), edge_motion=self.motion.float(),
+        )
+        (ctx_mid["pole_evidence"].sum() + ctx_mid["same_modes_log_prior"][0, 0]).backward()
+        for name, param in comp_mid.named_parameters():
+            if param.grad is not None:
+                self.assertTrue(torch.isfinite(param.grad).all(), name)
+
+        # 4) Truncated-Mixture Selection (`|U_q| > K_q`): dropped candidate `y in U_q \ S_q` STILL receives live gradient!
+        model_tr = self.ns["Model"](
+            12, 6, 32, L=1, max_global_len=2,
+            num_same_modes=3, num_inductive_modes=1, num_cross_modes=1, num_peer_modes=1,
+        ).double().eval()
+        # Query `(0, 0)` has `0` Same edges (`K_q = min(3, 0 + 2) = 2`), while Cross supplies `5` distinct candidates `{4, 5, 6, 7, 8}`:
+        snap_tr = SimpleNamespace(
+            edge_index=torch.tensor([[0, 0, 0, 0, 0], [4, 5, 6, 7, 8]]),
+            edge_attr=torch.tensor([1, 2, 3, 4, 5]),
+        )
+        # Inspect which candidate is dropped (`not in S_q`) and make THAT dropped candidate the ground-truth answer `y`:
+        with torch.no_grad():
+            e_probe = self.ns["spherical_project"](model_tr.entity_table.weight)
+            r_probe = self.ns["spherical_project"](model_tr.relation_embedding())
+            out_probe = model_tr.inductive_composer(
+                e_probe, r_probe, e_probe.new_zeros(6, 1), [snap_tr],
+                torch.tensor([[0, 0]]), relation_delta=torch.zeros_like(r_probe), return_aligned=True,
+            )
+            kept_poles = out_probe[5][0]
+            dropped = [
+                cand for cand in (4, 5, 6, 7, 8)
+                if not (kept_poles == e_probe[cand]).all(-1).any().item()
+            ]
+        self.assertGreaterEqual(len(dropped), 3)
+        y_dropped = dropped[-1]
+        q_drop = torch.tensor([[0, 0, y_dropped, 2]], dtype=torch.long)
+        scores_tr, _ = model_tr([snap_tr], q_drop, [1], 2, [snap_tr], [1])
+        loss_tr = -scores_tr[0, y_dropped]
+        g_ev_score, = torch.autograd.grad(loss_tr, (model_tr.inductive_composer.uni_ev_score,))
+        self.assertTrue(torch.isfinite(g_ev_score).all() and g_ev_score.norm().item() > 0.0)

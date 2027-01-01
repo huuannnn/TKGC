@@ -20,7 +20,7 @@ def with_rows(base: np.ndarray, indices: np.ndarray, values: np.ndarray) -> np.n
 
 def as_quad_tuples(quadruples: Iterable) -> Iterable[tuple[int, int, int, int]]:
     if torch.is_tensor(quadruples):
-        for row in quadruples.detach().cpu().tolist():
+        for row in quadruples.detach().cpu().numpy():
             yield tuple(map(int, row[:4]))
         return
 
@@ -131,18 +131,14 @@ def mask_filtered_scores(
         return scores
 
     num_candidates = scores.size(1)
-    target_list = targets.detach().cpu().tolist()
 
     rows: list[int] = []
     cols: list[int] = []
     for i, answers in enumerate(filter_answers):
         if not answers:
             continue
-        target = int(target_list[i])
         for ans in answers:
             ans = int(ans)
-            if ans == target:
-                continue
             if 0 <= ans < num_candidates:
                 rows.append(i)
                 cols.append(ans)
@@ -154,7 +150,9 @@ def mask_filtered_scores(
     if rows:
         row_t = torch.tensor(rows, device=scores.device, dtype=torch.long)
         col_t = torch.tensor(cols, device=scores.device, dtype=torch.long)
-        return scores.flatten().index_fill(0, row_t * num_candidates + col_t, -torch.inf).view_as(scores)
+        masked = scores.flatten().index_fill(0, row_t * num_candidates + col_t, -torch.inf).view_as(scores)
+        idx = targets.to(device=scores.device, dtype=torch.long)[:, None]
+        return masked.scatter(1, idx, scores.gather(1, idx))
 
     return scores
 
@@ -205,14 +203,12 @@ def compute_pair_ranks(
     row_t = None
     col_t = None
     if filter_answers is not None:
-        target_list = cpu_targets_list if cpu_targets_list is not None else targets.detach().cpu().tolist()
         for i, answers in enumerate(filter_answers):
             if not answers:
                 continue
-            tgt_i = int(target_list[i])
             for ans in answers:
                 ans_i = int(ans)
-                if ans_i == tgt_i:
+                if cpu_targets_list is not None and ans_i == cpu_targets_list[i]:
                     continue
                 if 0 <= ans_i < num_candidates:
                     m_rows.append(i)
@@ -244,6 +240,8 @@ def compute_pair_ranks(
             if m_ed > m_st:
                 flat_idx = (row_t[m_st:m_ed] - st) * num_candidates + col_t[m_st:m_ed]
                 masked_c = sc_c.flatten().index_fill(0, flat_idx, -torch.inf).view_as(sc_c)
+                if cpu_targets_list is None:
+                    masked_c = masked_c.scatter(1, tg_c, ts_c)
                 flt_rk = ((masked_c > ts_c) | ((masked_c == ts_c) & (col_ids < tg_c))).sum(dim=1) + 1
                 flt_chunks.append(flt_rk.float())
             else:
@@ -284,12 +282,12 @@ class RankingEvaluator:
 
     @staticmethod
     def lookup_entity_answers(quads: torch.Tensor, ent_answers: dict) -> list[set[int]]:
-        quads_list = quads.detach().cpu().tolist()
+        quads_list = as_quad_tuples(quads)
         return [ent_answers.get((s, r, t), set()) for s, r, _, t in quads_list]
 
     @staticmethod
     def lookup_relation_answers(quads: torch.Tensor, rel_answers: dict) -> list[set[int]]:
-        quads_list = quads.detach().cpu().tolist()
+        quads_list = as_quad_tuples(quads)
         return [rel_answers.get((s, o, t), set()) for s, _, o, t in quads_list]
 
     def rank_batch(
@@ -307,7 +305,9 @@ class RankingEvaluator:
     ) -> dict[str, torch.Tensor]:
         ent_targets = target_quads[:, 2]
         rel_targets = target_quads[:, 1]
-        lookup_quads = cpu_quads if (cpu_quads is not None and not cpu_quads.is_cuda) else target_quads
+        lookup_quads = cpu_quads if cpu_quads is not None else target_quads
+        if ent_answers is not None or (rel_score is not None and rel_answers is not None):
+            lookup_quads = lookup_quads.detach().cpu()
         cpu_tgt_list = (
             lookup_quads[:, 2].tolist()
             if (not lookup_quads.is_cuda and ent_answers is not None)
@@ -454,7 +454,7 @@ class SnapshotCoverage:
                 or not torch.equal(rows[:, 0], snap_ei[0])
                 or not torch.equal(rows[:, 1], snap_ea)
                 or not torch.equal(rows[:, 2], snap_ei[1])
-                or not bool((rows[:, 3] == t).all())):
+                or not torch.equal(rows[:, 3], rows.new_full((len(rows),), t))):
             raise ValueError(f"Snapshot mismatch at {t}")
         histories = [(local, lt)]
         if len(batch) == 8:

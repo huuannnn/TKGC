@@ -1,3 +1,4 @@
+import copy
 import csv
 import tempfile
 import unittest
@@ -107,3 +108,28 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertFalse(trainer.optimizer.state)
             for original, param in zip(before, model.parameters(), strict=True):
                 torch.testing.assert_close(original, param, rtol=0, atol=0)
+
+    def test_fused_guard_latches_failure_and_preserves_adamw_state(self):
+        trainer = Trainer.__new__(Trainer)
+        trainer.model = torch.nn.Linear(2, 2)
+        trainer.grad_norm = 1.0
+        trainer.optimizer = torch.optim.AdamW(trainer.model.parameters(), fused=True)
+        failures = []
+
+        def update(grad, loss):
+            for param in trainer.model.parameters():
+                param.grad = torch.full_like(param, grad)
+            trainer._guarded_update(torch.tensor(loss), None, failures)
+
+        update(1., 1.)
+        before = [p.detach().clone() for p in trainer.model.parameters()]
+        state = copy.deepcopy(trainer.optimizer.state_dict())
+        update(float('nan'), 1.)
+        update(1., 1.)
+        self.assertEqual(torch.stack(failures).tolist(), [False, True, True])
+        failures.clear()
+        update(1., float('inf'))
+        self.assertFalse(hasattr(trainer.optimizer, 'found_inf'))
+        torch.testing.assert_close(trainer.optimizer.state_dict(), state, rtol=0, atol=0)
+        for old, param in zip(before, trainer.model.parameters(), strict=True):
+            torch.testing.assert_close(old, param, rtol=0, atol=0)
