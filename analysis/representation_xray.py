@@ -321,19 +321,9 @@ def audit_core_representations(
                 p_same_pair = w_prob.new_zeros(w_prob.size(0))
                 ind_w = w_prob
 
-            p_base_pair = ind_w[:, 0] if ind_w.size(1) >= 1 else p_same_pair.new_zeros(w_prob.size(0))
-            off_c = 1
-            n_cm = int(cm.size(1)) if (cm is not None and getattr(dec, "use_cross_modes", False) and getattr(dec, "use_multi_pole_vmf", True)) else 0
-            n_pm = int(pm.size(1)) if (pm is not None and getattr(dec, "use_cross_modes", False) and getattr(dec, "use_multi_pole_vmf", True)) else 0
-            if n_cm > 0 and ind_w.size(1) >= off_c + n_cm:
-                p_cross_pair = ind_w[:, off_c : off_c + n_cm].sum(dim=1)
-                off_c = off_c + n_cm
-            else:
-                p_cross_pair = p_same_pair.new_zeros(w_prob.size(0))
-            if n_pm > 0 and ind_w.size(1) >= off_c + n_pm:
-                p_peer_pair = ind_w[:, off_c : off_c + n_pm].sum(dim=1)
-            else:
-                p_peer_pair = p_same_pair.new_zeros(w_prob.size(0))
+            p_base_pair = ind_w.sum(dim=1) if ind_w.size(1) >= 1 else p_same_pair.new_zeros(w_prob.size(0))
+            p_cross_pair = p_same_pair.new_zeros(w_prob.size(0))
+            p_peer_pair = p_same_pair.new_zeros(w_prob.size(0))
 
             pi_same_list.append(p_same_pair[q_to_pair].cpu().numpy())
             pi_base_list.append(p_base_pair[q_to_pair].cpu().numpy())
@@ -341,7 +331,12 @@ def audit_core_representations(
             pi_peer_list.append(p_peer_pair[q_to_pair].cpu().numpy())
 
             # Find top-1 wrong rival `o_rival != o_true` (excluding filtered true answers!) in vectorized pair chunks:
-            q_ind_base0 = all_modes[:, n_same_m]  # [P, d]
+            ind_modes_p = all_modes[:, n_same_m:]  # [P, K_ind, d]
+            ind_beta_p = F.softmax(log_w[:, n_same_m:].to(all_modes.dtype), dim=-1) if ind_modes_p.size(1) > 1 else None
+            if ind_beta_p is not None:
+                q_ind_base0 = (ind_modes_p * ind_beta_p.unsqueeze(-1)).sum(dim=1)
+            else:
+                q_ind_base0 = ind_modes_p[:, 0]
             phi_tbl = s_kw.get("role_signatures")
             psi_tbl = s_kw.get("target_receptivity")
 
