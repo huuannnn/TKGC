@@ -1443,8 +1443,88 @@ class EmbeddingTests(unittest.TestCase):
             for ga, gb in zip(g_sp_sat, g_dn_sat, strict=True):
                 torch.testing.assert_close(ga, gb, atol=1e-10, rtol=1e-10)
 
+    def test_dyadic_transition_sequence_order_sensitivity_and_octave_lag_gradients(self):
+        from datasets import Quadruple, TemporalKnowledgeGraph
 
+        with torch.random.fork_rng():
+            torch.manual_seed(2027)
+            comp = self.ns["InductiveRepresentationComposer"](
+                num_rels=4, dim=8, max_history_len=4, num_same_modes=6, num_cross_modes=4, num_peer_modes=2
+            ).double().eval()
+            raw_e = torch.randn(8, 8, dtype=torch.double)
+            # Tie `ent[3] == ent[4]` identically so point geometry, Phi_o, and Psi_o cannot separate 3 vs 4:
+            raw_e = torch.cat((raw_e[:4], raw_e[3:4], raw_e[5:]), dim=0)
+            ent = self.ns["spherical_project"](raw_e).requires_grad_(True)
+            rel = self.ns["spherical_project"](torch.randn(4, 8, dtype=torch.double)).requires_grad_(True)
+            k_log = torch.zeros((4, 2), dtype=torch.double, requires_grad=True)
 
+            # Out-of-window (`t=0, 1`, window `[t=2, t=3]` with `max_history_len=4` -> test explicit 3-step chronological ordering):
+            # Target 3 undergoes `r=1 (t=0) -> r=2 (t=1) -> r=3 (t=3)`, while Target 4 undergoes `r=2 (t=0) -> r=1 (t=1) -> r=3 (t=3)`.
+            comp_w2 = self.ns["InductiveRepresentationComposer"](
+                num_rels=4, dim=8, max_history_len=2, num_same_modes=6, num_cross_modes=4, num_peer_modes=2
+            ).double().eval()
+            with torch.no_grad():
+                # Zero out `out_decay_rate` (`weight=0, bias=-30`) so `w_decay_cs == 1` identically at `gap=3` and `gap=4`
+                # (`u_mass` and `z_sum` become 100% permutation-invariant between `t=0` and `t=1`, isolating pure `h_seq` order sensitivity!):
+                comp_w2.out_decay_rate.weight.zero_()
+                comp_w2.out_decay_rate.bias.fill_(-30.0)
+                comp_w2.out_lag_emb.weight.zero_()
 
+            quads_ord = [
+                Quadruple(0, 1, 3, 0),
+                Quadruple(0, 2, 4, 0),
+                Quadruple(0, 2, 3, 1),
+                Quadruple(0, 1, 4, 1),
+                Quadruple(5, 0, 6, 2),
+                Quadruple(0, 3, 3, 3),
+                Quadruple(0, 3, 4, 3),
+            ]
+            tkg_ord = TemporalKnowledgeGraph(quadruples=quads_ord, num_nodes=8, num_rels=4, add_inverse=False)
+            win_23 = [tkg_ord.get_snapshot(2), tkg_ord.get_snapshot(3)]
+            pairs_q = torch.tensor([[0, 0]], dtype=torch.long)
+            out_ord = comp_w2(
+                ent, rel, k_log, win_23, pairs_q, relation_delta=torch.zeros_like(rel), return_aligned=True
+            )
+            priors_ord = out_ord[12]
+            ev_ord = comp_w2.last_pole_evidence
+            # Non-commutative 3-step GRU strictly separates `(r1 -> r2 -> r3)` on 3 from `(r2 -> r1 -> r3)` on 4:
+            self.assertFalse(torch.allclose(priors_ord[0, 0], priors_ord[0, 1]))
+            self.assertFalse(torch.allclose(ev_ord[0, 0], ev_ord[0, 1]))
+
+            # Verify `_out_dyadic_bins` octave quantization and strict non-zero gradients across ALL Direction B parameters:
+            bins = comp._out_dyadic_bins(torch.tensor([5, 6, 8, 12, 500], dtype=torch.long), horizon=4)
+            self.assertEqual(bins.tolist(), [0, 1, 2, 3, 3])
+
+            quads_g = [
+                Quadruple(0, 0, 3, 0),
+                Quadruple(0, 1, 4, 0),
+                Quadruple(0, 2, 3, 1),
+                Quadruple(0, 0, 4, 1),
+                Quadruple(0, 1, 3, 2),
+                Quadruple(5, 2, 6, 3),
+                Quadruple(0, 0, 2, 4),
+                Quadruple(0, 2, 4, 5),
+            ]
+            tkg_g = TemporalKnowledgeGraph(quadruples=quads_g, num_nodes=8, num_rels=4, add_inverse=False)
+            win_25 = [tkg_g.get_snapshot(t_i) for t_i in range(2, 6)]
+            k_log4 = torch.zeros((4, 4), dtype=torch.double, requires_grad=True)
+            out_g = comp(
+                ent, rel, k_log4, win_25, pairs_q, relation_delta=torch.zeros_like(rel), return_aligned=True
+            )
+            loss_g = out_g[12][0, :3].sum() + comp.last_pole_evidence[0, :3].square().sum()
+            dir_b_params = (
+                comp.out_lag_emb.weight,
+                *comp.dyad_step_rel.parameters(),
+                comp.dyad_step_inv,
+                comp.dyad_step_time,
+                *comp.dyad_gru_gate.parameters(),
+                *comp.dyad_gru_cand.parameters(),
+                *comp.dyad_seq_out.parameters(),
+                *comp.dyad_target_rel.parameters(),
+                comp.dyad_target_act,
+            )
+            grads_b = torch.autograd.grad(loss_g, dir_b_params)
+            for gb in grads_b:
+                self.assertTrue(torch.isfinite(gb).all().item() and gb.norm().item() > 0.0)
 
 
