@@ -136,3 +136,80 @@ class TransportTests(unittest.TestCase):
         poles = ctx["same_modes"][0]
         for o in (4, 7, 9):
             self.assertTrue((poles == ent[o]).all(-1).any())
+
+    def test_underflowed_peer_mass_has_finite_backward(self):
+        # Two anchors, one peer. In fp32 both products of sigmoid(-60)
+        # underflow. Dividing gradients by finfo.tiny used to overflow.
+        from datasets import history_ops
+        comp = self.ns["InductiveRepresentationComposer"](6, 32).eval()
+        ent = self.ns["spherical_project"](torch.randn(10, 32)).requires_grad_(True)
+        triples = torch.tensor([[0, 1, 2], [3, 1, 2], [0, 1, 6], [3, 1, 6], [3, 0, 4]])
+        snap = SimpleNamespace(edge_index=triples[:, [0, 2]].T, edge_attr=triples[:, 1])
+        with torch.no_grad():
+            comp.peer_align_anchor.bias.fill_(-60)
+        ctx, _ = comp._contexts(ent, self.r.float(), ent.new_ones(6, 1),
+                                history_ops.collect_window_events([snap], ent.device),
+                                torch.tensor([[0, 0]]), edge_motion=self.motion.float())
+        poles = ctx["same_modes"][0]
+        hit = (poles == ent[4]).all(-1)
+        self.assertEqual(int(hit.sum()), 1)
+        vector = ctx["pole_evidence"][0][hit]
+        self.assertTrue(torch.isfinite(vector).all())
+        (32 * vector.sum()).backward()
+        self.assertIsNotNone(comp.peer_align_anchor.bias.grad)
+        for name, param in comp.named_parameters():
+            if param.grad is not None:
+                self.assertTrue(torch.isfinite(param.grad).all(), name)
+
+    def test_reused_rotations_match_direct_forward_and_backward(self):
+        from roet import edge_layout
+        events = torch.randn_like(self.r, requires_grad=True)
+        table = torch.randn_like(self.r, requires_grad=True)
+        roles = torch.arange(6)
+        src = torch.tensor([0, 2, 3, 5, 1, 0])
+        query = torch.tensor([1, 2, 3, 1, 1, 1])
+        edge = torch.tensor([2, 1, 0, 2, 4, 2])
+        dest = torch.tensor([0, 0, 1, 1, 0, 1])
+        weights = torch.rand(6, 1, dtype=torch.double, requires_grad=True)
+        paths = EvidencePaths(self.op, self.r, self.motion, True)
+        layout = edge_layout(edge, query, len(roles))
+        coeff = paths.prepare(roles, events, layout)
+        y = paths.reduce(table, src, coeff, layout[2], weights, dest, 2)
+        direct = self.op(table[src], events[edge], self.motion[edge], self.r[query], self.r[edge])
+        ref = torch.zeros_like(y).index_add(0, dest, direct * weights)
+        torch.testing.assert_close(y, ref)
+        params = (events, table, weights, *self.op.parameters())
+        grad = torch.randn_like(y)
+        torch.testing.assert_close(torch.autograd.grad(y, params, grad),
+                                   torch.autograd.grad(ref, params, grad), atol=1e-11, rtol=1e-11)
+
+    def test_way_a_covariant_alignment_odd_rels_and_near_antipodal_stability(self):
+        # 1) Float32 near-antipodal (`1e-5` rounding noise around `y = -x`) stays finite with bounded gradient:
+        x32 = self.ns["spherical_project"](torch.randn(4, 32, dtype=torch.float32)).requires_grad_(True)
+        noise = 1e-5 * torch.randn(4, 32, dtype=torch.float32)
+        y32 = self.ns["spherical_project"](-x32.detach() + noise).requires_grad_(True)
+        h32 = torch.randn(4, 32, dtype=torch.float32, requires_grad=True)
+        z32 = change_frame(h32, x32, y32)
+        self.assertTrue(torch.isfinite(z32).all())
+        gx, gy, gh = torch.autograd.grad(z32.square().sum(), (x32, y32, h32))
+        for g in (gx, gy, gh):
+            self.assertTrue(torch.isfinite(g).all() and g.abs().amax().item() < 1e3)
+
+        # 2) Odd `num_rels=5` (`add_inverse=False`) and Way A mass-convex pooling + covariant query alignment:
+        from datasets import history_ops
+        comp_odd = self.ns["InductiveRepresentationComposer"](5, 32).double().eval()
+        ent_o = self.ns["spherical_project"](torch.randn(8, 32, dtype=torch.double)).requires_grad_(True)
+        rel_o = self.ns["spherical_project"](torch.randn(5, 32, dtype=torch.double)).requires_grad_(True)
+        snap_o = SimpleNamespace(
+            edge_index=torch.tensor([[0, 3, 3, 0, 2], [2, 2, 7, 5, 6]]),
+            edge_attr=torch.tensor([1, 1, 4, 4, 3]),
+        )
+        out_o = comp_odd(
+            ent_o, rel_o, torch.zeros(5, 1, dtype=torch.double), [snap_o],
+            torch.tensor([[0, 4]]), relation_delta=torch.randn_like(rel_o), return_aligned=True,
+        )
+        # `cross_aligned` (`out_o[6]`) and `peer_ent_aligned` (`out_o[8]`) both receive live ROET gradients:
+        loss_o = out_o[6].square().sum() + out_o[8].square().sum() + comp_odd.last_pole_evidence.square().sum()
+        grads_o = torch.autograd.grad(loss_o, (*comp_odd.roet.parameters(), *comp_odd.uni_ev_query.parameters()))
+        for g in grads_o:
+            self.assertTrue(torch.isfinite(g).all() and g.norm() > 0)

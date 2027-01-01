@@ -100,9 +100,14 @@ class EmbeddingTests(unittest.TestCase):
                                  * m.relation_receiver(self.rel[0]).sigmoid())
         torch.testing.assert_close(c["cross"][0], msg * x)
         gate_cross = torch.sigmoid(m.content(x))
-        align_msg = torch.tanh((m.cross_align_sender(self.rel[2])
-                                * m.cross_align_receiver(self.rel[0]).sigmoid()) @ m.cross_align_msg)
-        torch.testing.assert_close(c["cross_aligned"][0], align_msg * (self.ent[4] * gate_cross))
+        compat_20 = F.softplus(
+            m.cross_pole_compat(m.relation_sender(self.rel[2]) * m.relation_receiver(self.rel[0]).sigmoid())
+        )
+        amp_cross = torch.sigmoid(m.cross_pole_amp(x))
+        roet_4 = m.roet(
+            self.ent[4:5], x[None], torch.zeros_like(self.rel[2:3]), self.rel[0:1], self.rel[2:3]
+        )[0]
+        torch.testing.assert_close(c["cross_aligned"][0], compat_20 * amp_cross * gate_cross * roet_4)
         pair_vec_02 = m.triple_sub_proj(self.ent[0]) * torch.tanh(m.triple_rel_proj(self.rel[2]))
         struct_024 = ((pair_vec_02 * (self.ent[4] @ m.triple_obj_proj)).sum() / (8.0 ** 0.5)).unsqueeze(0)
         amp_logit = m.same_amp_content(x) + struct_024
@@ -408,7 +413,22 @@ class EmbeddingTests(unittest.TestCase):
         expected_peer_sig = m._radial_squash(read_expected_sig.unsqueeze(0)).squeeze(0)
         torch.testing.assert_close(cm["peer_aligned"][0], expected_peer_sig)
 
-        read_expected_ent = (w_215 * k_02 * self.ent[7] + w_315 * k_03 * self.ent[8]) / (w_215 * k_02 + w_315 * k_03)
+        z_zero = torch.zeros_like(self.rel[:1])
+        def roet_peer_target(peer_id, target_id, c_anc):
+            c_term = triple_c(0, target_id, False)
+            c_rev = F.gelu(
+                m.event_object(self.ent[peer_id]) + m.event_relation(self.rel[3]) + (tau_1 @ m.event_time)
+            )
+            term = m.roet.transport(
+                self.ent[target_id : target_id + 1],
+                m.roet.prepare(c_term[None], z_zero, self.rel[0:1], self.rel[0:1], True, same=True),
+            )
+            mid = m.roet(term, c_rev[None], z_zero, self.rel[0:1], self.rel[3:4])
+            return m.roet(mid, c_anc[None], z_zero, self.rel[0:1], self.rel[1:2])[0]
+
+        t_7 = roet_peer_target(2, 7, c_015)
+        t_8 = roet_peer_target(3, 8, c_015)
+        read_expected_ent = (w_215 * k_02 * t_7 + w_315 * k_03 * t_8) / (w_215 * k_02 + w_315 * k_03)
         expected_peer_ent = m._radial_squash(read_expected_ent.unsqueeze(0)).squeeze(0)
         torch.testing.assert_close(cm["peer_ent_aligned"][0], expected_peer_ent)
 

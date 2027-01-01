@@ -255,14 +255,27 @@ class Trainer:
         return ent_score, rel_score, target_quads
 
     @torch.no_grad()
-    def _clip_gradients(self) -> None:
-        """Global L2 clipping with PyTorch's coefficient and fresh gradient tensors."""
-        params = [p for p in self.model.parameters() if p.grad is not None]
-        if not params:
-            return
+    def _clip_gradients(self, loss=None, batch=None) -> None:
+        """One scalar finite check per update, before changing gradients or Adam state."""
+        named = [(name, p) for name, p in self.model.named_parameters() if p.grad is not None]
+        params = [p for _, p in named]
         grads = [p.grad for p in params]
-        norms = torch.stack(torch._foreach_norm(grads, 2.0))
-        total_norm = torch.linalg.vector_norm(norms)
+        if not grads and loss is None:
+            return
+        norms = torch.stack(torch._foreach_norm(grads, 2.0)) if grads else loss.new_empty(0)
+        total_norm = torch.linalg.vector_norm(norms.double())
+        valid = torch.isfinite(total_norm)
+        if loss is not None:
+            valid = valid & torch.isfinite(loss)
+        if not bool(valid):
+            bad = [name for (name, _), ok in zip(named, torch.isfinite(norms).tolist()) if not ok]
+            timestamp = batch[5 if len(batch) == 8 else 4] if batch is not None else None
+            raise FloatingPointError(
+                f"Non-finite training step before optimizer.step, target_time={timestamp}, "
+                f"loss={loss}, grad_norm={total_norm}, invalid_gradient_norms={bad[:8]}"
+            )
+        if not grads or not self.grad_norm or self.grad_norm <= 0:
+            return
         scale = (self.grad_norm / (total_norm + 1e-6)).clamp(max=1.0)
         for p, clipped in zip(params, torch._foreach_mul(grads, scale), strict=True):
             p.grad = clipped
@@ -297,15 +310,14 @@ class Trainer:
         self.last_loss_components = components
         self._clear_step_auxiliary()
 
-        if not _return_tensor and not torch.isfinite(loss):
+        if not train and not _return_tensor and not torch.isfinite(loss):
             raise FloatingPointError(
                 f"Non-finite loss encountered; components={self.last_loss_components}"
             )
 
         if train:
             loss.backward()
-            if self.grad_norm and self.grad_norm > 0:
-                self._clip_gradients()
+            self._clip_gradients(loss.detach(), batch)
             self.optimizer.step()
             self.optimizer.zero_grad(set_to_none=True)
 

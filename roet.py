@@ -5,9 +5,18 @@ from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
 
-def _reflect(v, axis):
+def _unit(axis):
     norm = torch.linalg.vector_norm(axis, dim=-1, keepdim=True)
-    unit = axis / torch.where(norm > 0, norm, torch.ones_like(norm))
+    # At a numerically unresolved bisector (including float32 near-antipodal
+    # rounding noise), match the log-map cut-locus convention. A zero normal
+    # makes the second reflection the identity and bounds backward gradients.
+    tol = (axis.shape[-1] ** 0.5) * (torch.finfo(axis.dtype).eps ** 0.5)
+    resolved = norm > tol
+    safe = torch.where(resolved, norm, torch.ones_like(norm))
+    return torch.where(resolved, axis / safe, torch.zeros_like(axis))
+
+
+def _reflect(v, unit):
     return v - 2 * (unit * v).sum(-1, keepdim=True) * unit
 
 
@@ -18,7 +27,8 @@ def change_frame(h, source, destination, *, transpose=False):
     At the exact cut locus use H_x, i.e. retain the shared tangent space.
     No division by the small difference 1 + cos(angle) is required.
     """
-    bisector = source + destination
+    bisector = _unit(source + destination)
+    source = _unit(source)
     if transpose:
         return _reflect(_reflect(h, bisector), source)
     return _reflect(_reflect(h, source), bisector)
@@ -26,13 +36,18 @@ def change_frame(h, source, destination, *, transpose=False):
 
 def butterfly(h, angles):
     """Rotate all pairs differing in bit k simultaneously at stage k."""
+    return _rotate(h, angles.cos(), angles.sin())
+
+
+def _rotate(h, cos, sin, reuse=None):
     n, d = h.shape
-    for bit, stage in enumerate(angles.unbind(1)):
+    for bit, (c, s) in enumerate(zip(cos.unbind(1), sin.unbind(1))):
         stride = 1 << bit
         shape = (n, d // (2 * stride), stride)
         u, v = h.reshape(n, shape[1], 2, stride).unbind(2)
-        theta = stage.reshape(shape)
-        c, s = theta.cos(), theta.sin()
+        if reuse is not None:
+            c, s = c.index_select(0, reuse), s.index_select(0, reuse)
+        c, s = c.reshape(shape), s.reshape(shape)
         h = torch.stack((c * u - s * v, s * u + c * v), 2).reshape(n, d)
     return h
 
@@ -51,76 +66,120 @@ class OrthogonalEvidenceTransport(nn.Module):
         self.offset = nn.Linear(dim, dim, bias=True)
         self.angles = nn.Linear(dim, self.stages * (dim // 2), bias=True)
 
-    def forward(self, h, event, motion, query, edge, spherical=True, reuse=None):
-        """Apply Qᵀ B Q. Inputs are rows, motion is based at the edge relation."""
-        dtype = h.dtype
-        work = torch.float64 if dtype == torch.float64 else torch.float32
+    def prepare(self, event, motion, query, edge, spherical, same=False):
+        """Compute coefficients on distinct edges only, before route expansion."""
+        work = torch.float64 if event.dtype == torch.float64 else torch.float32
         x, y = query.to(work), edge.to(work)
-        delta = self.log_map(y, x)[0] if spherical else x - y
-        z = self.event(event) + self.motion(motion) + self.offset(delta.to(event.dtype))
-        theta = self.angles(F.gelu(z)).to(work).reshape(len(event), self.stages, h.shape[-1] // 2)
-        if reuse is not None:
-            x, y, theta = x[reuse], y[reuse], theta[reuse]
-        local = change_frame(h.to(work), x, y) if spherical else h.to(work)
-        rotated = butterfly(local, theta)
-        return (change_frame(rotated, x, y, transpose=True) if spherical else rotated).to(dtype)
+        if same:
+            # Q = I, Log_x(x) = 0. Keep the learned affine offset bias.
+            offset = self.offset.bias
+        else:
+            delta = self.log_map(y, x)[0] if spherical else x - y
+            offset = self.offset(delta.to(event.dtype))
+        z = self.event(event) + self.motion(motion) + offset
+        theta = self.angles(F.gelu(z)).to(work).reshape(len(event), self.stages, event.shape[-1] // 2)
+        axes = (_unit(x), _unit(x + y)) if spherical and not same else (None, None)
+        return theta.cos(), theta.sin(), *axes
+
+    @staticmethod
+    def transport(h, coefficients, reuse=None):
+        cos, sin, source, bisector = coefficients
+        v = h.to(cos.dtype)
+        if source is not None:
+            if reuse is not None:
+                source = source.index_select(0, reuse)
+                bisector = bisector.index_select(0, reuse)
+            v = _reflect(_reflect(v, source), bisector)
+        v = _rotate(v, cos, sin, reuse)
+        if source is not None:
+            v = _reflect(_reflect(v, bisector), source)
+        return v.to(h.dtype)
+
+    def forward(self, h, event, motion, query, edge, spherical=True, reuse=None):
+        return self.transport(h, self.prepare(event, motion, query, edge, spherical), reuse)
+
+
+def edge_layout(indices, queries, count):
+    """Static sparse (edge, query relation) keys. Cache indices, never learned values."""
+    keys, reuse = torch.unique(indices * count + queries, return_inverse=True)
+    return keys // count, keys % count, reuse
+
+
+def peer_layout(gu_inv, gu_act, qt_inv, qt_q, qt_tg, e1, e2, pairs, count):
+    """Group shared suffixes and prefixes once per query topology."""
+    from datasets.history_ops import expand_ranges
+    order = gu_inv.argsort()
+    active, pos = expand_ranges(gu_inv[order], gu_act)
+    # Keep identical query/peer groups adjacent for the dynamic top-k join.
+    link = qt_inv[active]
+    perm = link.argsort()
+    link, active, witness = link[perm], active[perm], order[pos[perm]]
+    query = qt_q[link]
+    rel = pairs[query, 1]
+    left = edge_layout(e1[witness], rel, count)
+    right = edge_layout(e2[witness], rel, count)
+    # A left edge and r determine (s,r). A right edge and r determine (p,r).
+    def representative(inverse, n):
+        return inverse.new_full((n,), len(inverse)).scatter_reduce(
+            0, inverse, torch.arange(len(inverse), device=inverse.device), reduce="amin")
+    return (active, witness, link, left, right,
+            query[representative(left[2], len(left[0]))],
+            qt_tg[link[representative(right[2], len(right[0]))]])
 
 
 class EvidencePaths:
-    """Ephemeral per-forward tables. Edges are supplied in source-to-target order.
+    """Per-forward path evaluator. No activations escape to the topology cache."""
 
-    Each edge bank is (role IDs, event vectors, sparse row indices). Only the
-    indices need expansion at joins. Checkpoint the gathers as well as rotations.
-    """
     def __init__(self, operator, relations, motion, spherical):
         self.operator = operator
         self.relations = relations
         self.motion = motion
         self.spherical = spherical
 
-    def _block(self, seed, targets, query_roles, *edges):
+    def prepare(self, roles, events, layout, same=False):
+        rows, queries, _ = layout
+        ids = roles[rows]
+        return self.operator.prepare(events[rows], self.motion[ids], self.relations[queries],
+                                     self.relations[ids], self.spherical, same)
+
+    def apply(self, h, coeff, reuse=None):
+        # Keep sorting, neural projection and trig outside backward recomputation.
+        # Only checkpoint expanded messages. Bound workspace for large sparse joins.
+        block = 65536
+        if reuse is None:
+            return self.operator.transport(h, coeff)
+        parts = []
+        for start in range(0, len(h), block):
+            rows = slice(start, start + block)
+            args = h[rows], coeff, reuse[rows]
+            if torch.is_grad_enabled() and len(h) > block:
+                v = checkpoint(self.operator.transport, *args, use_reentrant=False, preserve_rng_state=False)
+            else:
+                v = self.operator.transport(*args)
+            parts.append(v)
+        return torch.cat(parts) if len(parts) > 1 else (parts[0] if parts else h)
+
+    def reduce(self, table, src, coeff, reuse, weights, dest, size):
+        """Apply the last rotation and scatter without a full path × d table."""
+        def weighted(values, ids, params, operator_ids, w):
+            h = self.operator.transport(values.index_select(0, ids), params, operator_ids)
+            return h * w
+
+        block = 65536
+        out = table.new_zeros(size, table.size(-1))
+        for start in range(0, len(src), block):
+            span = slice(start, start + block)
+            args = table, src[span], coeff, reuse[span], weights[span]
+            if torch.is_grad_enabled() and len(src) > block:
+                part = checkpoint(weighted, *args, use_reentrant=False, preserve_rng_state=False)
+            else:
+                part = weighted(*args)
+            out = out.index_add(0, dest[span], part)
+        return out
+
+    def __call__(self, seed, targets, query_roles, *edges, same=False):
         h = seed[targets]
         for roles, events, indices in reversed(edges):
-            if len(edges) > 1:
-                # Reuse one angle vector per (directed edge, query relation).
-                count = len(self.relations)
-                keys, reuse = torch.unique(indices * count + query_roles, return_inverse=True)
-                rows, queries = keys // count, keys % count
-            else:
-                rows, queries, reuse = indices, query_roles, None
-            ids = roles[rows]
-            h = self.operator(h, events[rows], self.motion[ids], self.relations[queries],
-                              self.relations[ids], self.spherical, reuse)
+            coeff = self.prepare(roles, events, (indices, query_roles, None), same)
+            h = self.apply(h, coeff)
         return h
-
-    def __call__(self, seed, targets, query_roles, *edges, weights=None, groups=None, size=None):
-        """Optionally reduce weighted messages directly into sparse destination rows."""
-        # Bound temporaries independently of the total number of paths.
-        block = 65536
-
-        def run(seed, targets, query_roles, weights, *edges):
-            out = self._block(seed, targets, query_roles, *edges)
-            return out if weights is None else out * weights
-
-        pieces = []
-        destinations = []
-        for start in range(0, len(targets), block):
-            span = slice(start, start + block)
-            args = (seed, targets[span], query_roles[span],
-                    None if weights is None else weights[span],
-                    *((roles, events, indices[span]) for roles, events, indices in edges))
-            if torch.is_grad_enabled():
-                values = checkpoint(run, *args, use_reentrant=False, preserve_rng_state=False)
-            else:
-                values = run(*args)
-            if groups is not None:
-                ids, inverse = torch.unique(groups[span], return_inverse=True)
-                destinations.append(ids)
-                values = values.new_zeros(len(ids), seed.size(1)).index_add(0, inverse, values)
-            pieces.append(values)
-        if groups is None:
-            return torch.cat(pieces) if pieces else seed[:0]
-        result = seed.new_zeros(size, seed.size(1))
-        if not pieces:
-            return result
-        return result.index_add(0, torch.cat(destinations), torch.cat(pieces))

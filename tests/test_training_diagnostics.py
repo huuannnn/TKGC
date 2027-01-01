@@ -85,3 +85,25 @@ class DiagnosticsTests(unittest.TestCase):
                 for name, values in losses.items():
                     self.assertAlmostEqual(torch.stack(values).mean().item(),
                                            h['diagnostics'][-1][f"{split}_{name}_nll"], places=5)
+
+    def test_invalid_gradient_cannot_update_adam_in_epoch_mode(self):
+        with torch.random.fork_rng():
+            torch.manual_seed(17)
+            cfg = dict(dataset='toy', data_root=str(self.root), history_len=2, max_global_len=16)
+            ds, _, _ = TKGDataset.build_splits_and_update_config(cfg)
+            mc = self.ns['model_config']
+            model = self.ns['Model'].from_config(mc, cfg, ds.num_nodes, ds.num_rels)
+            logger = Mock()
+            logger.get_log_dir.return_value = str(self.root / 'guard')
+            trainer = Trainer(model, logger, mc, dict(self.ns['train_config'], device='cpu'), cfg)
+            batch = ds.collate_fn([ds[len(ds)-1]])
+            before = [p.detach().clone() for p in model.parameters()]
+            handle = model.ent_embedding.register_hook(lambda grad: torch.full_like(grad, float('nan')))
+            try:
+                with self.assertRaisesRegex(FloatingPointError, 'target_time=.*invalid_gradient_norms'):
+                    trainer._step(batch, train=True, _return_tensor=True)
+            finally:
+                handle.remove()
+            self.assertFalse(trainer.optimizer.state)
+            for original, param in zip(before, model.parameters(), strict=True):
+                torch.testing.assert_close(original, param, rtol=0, atol=0)
