@@ -29,6 +29,7 @@ class FunctionalModelTests(unittest.TestCase):
         cells = json.loads((root / 'main.ipynb').read_text())['cells']
         sources = {f'cell {i}': ''.join(c['source']) for i, c in enumerate(cells) if c['cell_type'] == 'code'}
         for name in (
+            'roet.py',
             'datasets/history_ops.py',
             'training/losses.py',
             'training/trainer.py',
