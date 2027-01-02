@@ -44,6 +44,39 @@ class TransportTests(unittest.TestCase):
         _, _, columns = comp._dense_pole_index(keys, 5, 10, 6)
         torch.testing.assert_close(columns, torch.arange(6))
 
+    def test_warm_static_poles_avoid_dynamic_indexing_and_recompute_scores(self):
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        class TrackDynamic(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                if func._schema.name in {"aten::nonzero", "aten::_unique2", "aten::unique_consecutive",
+                                         "aten::masked_select", "aten::repeat_interleave"}:
+                    dynamic.append(str(func))
+                if func._schema.name == "aten::index" and any(
+                    idx is not None and idx.dtype == torch.bool for idx in args[1]
+                ):
+                    dynamic.append("bool index")
+                return func(*args, **(kwargs or {}))
+
+        comp = self.ns["InductiveRepresentationComposer"](6, 32).double().eval()
+        graph = SimpleNamespace(edge_index=torch.tensor([[0, 3, 3, 0, 2], [2, 2, 4, 5, 6]]),
+                                edge_attr=torch.tensor([1, 1, 0, 0, 2]))
+        pairs = torch.tensor([[0, 0], [3, 1]])
+        ent = self.ns["spherical_project"](torch.randn(8, 32, dtype=torch.double))
+        def encode(table):
+            return comp(table, self.r, self.r.new_zeros(6, 1), [graph], pairs,
+                        relation_delta=self.motion, return_encoding=True, _fast_sparse_poles=True).sparse_poles
+
+        cold = encode(ent)
+        dynamic = []
+        with TrackDynamic():
+            warm = encode(ent)
+        self.assertEqual(dynamic, [])
+        torch.testing.assert_close(cold, warm)
+        changed = encode(-ent)
+        torch.testing.assert_close(changed[0], cold[0])
+        self.assertFalse(torch.equal(changed[3], cold[3]))
+
     def test_frame_extends_transport_at_regular_and_degenerate_points(self):
         x, y = self.r[:3], self.r[3:]
         h = torch.randn_like(x)

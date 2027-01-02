@@ -296,7 +296,7 @@ class SnapshotEventCache:
                 self._window_fusion.popitem(last=False)
         return self._materialize_on_device("win_fus", key, val_cpu, device, cacheable)
 
-    def get_window_triple_structure(self, history_graphs, num_nodes: int, num_rels: int, device):
+    def get_window_triple_structure(self, history_graphs, num_nodes: int, num_rels: int, device, *, host=None):
         """Cached static triple structure with bounded L1 device cache."""
         graphs = list(history_graphs)
         horizon = len(graphs)
@@ -308,6 +308,8 @@ class SnapshotEventCache:
             hit = self._window_triples.get(key)
             if hit is not None and _valid_window_refs(hit[0]):
                 self._window_triples.move_to_end(key)
+                if host is not None:
+                    host["triples"] = hit[1]
                 return self._materialize_on_device("win_triples", key, hit[1], device, True)
 
         events = self.collect_window_events(graphs, cpu_dev)
@@ -320,6 +322,8 @@ class SnapshotEventCache:
             self._window_triples[key] = (_build_window_refs(graphs), val_cpu)
             while len(self._window_triples) > self.max_windows:
                 self._window_triples.popitem(last=False)
+        if host is not None:
+            host["triples"] = val_cpu
         return self._materialize_on_device("win_triples", key, val_cpu, device, cacheable)
 
     def get_peer_anchor_graph(
@@ -430,8 +434,8 @@ def fusion_window_indices(history_graphs, num_roles: int, device):
     return _DEFAULT_EVENT_CACHE.get_fusion_window_indices(history_graphs, num_roles, device)
 
 
-def window_triple_structure(history_graphs, num_nodes: int, num_rels: int, device):
-    return _DEFAULT_EVENT_CACHE.get_window_triple_structure(history_graphs, num_nodes, num_rels, device)
+def window_triple_structure(history_graphs, num_nodes: int, num_rels: int, device, *, host=None):
+    return _DEFAULT_EVENT_CACHE.get_window_triple_structure(history_graphs, num_nodes, num_rels, device, host=host)
 
 
 def build_peer_anchor_graph(
@@ -722,6 +726,7 @@ class CausalStreamIndex:
         hop2_cap: Optional[int] = None,
         guided_hop2_cap: Optional[int] = None,
         max_rels_per_pair: int = 2,
+        host=None,
     ):
         """Retrieve strictly causal (`<= max_hist_snap`) out-of-window (`< win_first_snap`) Same & Cross facts,
         2-hop relational paths `(s, r1, z) -> (z, r2, o)`, and cumulative entity-role profiles on `pairs_dev.device`.
@@ -771,6 +776,8 @@ class CausalStreamIndex:
                         rm_dev = _DEFAULT_EVENT_CACHE._materialize_on_device(
                             "prefix_rm", (id(self), rm_key), rm_cpu, dev, True
                         )
+                        if host is not None:
+                            host.update(pairs=q_hit[0], prefix=(*q_hit[1], rm_cpu))
                         return (*q_part_dev, rm_dev)
                     self._prefix_ptr_cache.pop(ptr_key, None)
 
@@ -806,6 +813,8 @@ class CausalStreamIndex:
                     rm_dev = _DEFAULT_EVENT_CACHE._materialize_on_device(
                         "prefix_rm", (id(self), rm_key), rm_cpu, dev, True
                     )
+                    if host is not None:
+                        host.update(pairs=pairs_cpu, prefix=(*hit[1], rm_cpu))
                     return (*q_part_dev, rm_dev)
 
             r = self.num_rels
@@ -1079,6 +1088,8 @@ class CausalStreamIndex:
             rm_dev = _DEFAULT_EVENT_CACHE._materialize_on_device(
                 "prefix_rm", (id(self), rm_key), role_mem_cpu, dev, cacheable
             )
+            if host is not None:
+                host.update(pairs=pairs_cpu, prefix=(*q_only_cpu, role_mem_cpu))
             return (*q_part_dev, rm_dev)
 
 
@@ -1273,6 +1284,7 @@ def causal_prefix_context(
     hop2_cap: Optional[int] = None,
     guided_hop2_cap: Optional[int] = None,
     max_rels_per_pair: int = 2,
+    host=None,
 ):
     """Return strictly causal prefix context for `snapshots` when backed by a `TemporalKnowledgeGraph`, else `None`."""
     if not snapshots:
@@ -1317,5 +1329,5 @@ def causal_prefix_context(
         hop1_cap=hop1_cap,
         hop2_cap=hop2_cap,
         guided_hop2_cap=guided_hop2_cap,
-        max_rels_per_pair=max_rels_per_pair,
+        max_rels_per_pair=max_rels_per_pair, host=host,
     )

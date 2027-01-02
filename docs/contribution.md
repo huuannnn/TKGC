@@ -238,27 +238,11 @@ Các truy vấn được phân nhóm theo điều kiện đầu tiên thỏa mã
 
 MRR là trung bình nghịch đảo thứ hạng của từng truy vấn. Macro-MRR lấy trung bình đều trên các nhóm có quan sát. Hits@$k$ đo tỷ lệ đích có thứ hạng không vượt quá $k$. Báo cáo cần kèm số truy vấn dự kiến, đã đọc, đã đánh giá và đã bỏ qua. Sai số chuẩn theo truy vấn mang tính mô tả vì các cửa sổ có thể chồng lấn.
 
-## 8.1. Tổng quan Hiệu năng & Bộ Phân tích Chuyên sâu 4 Module theo 3 Cấp độ
+## 8.1. Kết quả theo nhóm lịch sử và hai ví dụ dự đoán
 
-Một lượt suy luận duy nhất trên tập kiểm thử (chế độ `_return_pair_only=True`, giữ nguyên trạng thái mô hình và tiết kiệm VRAM) thu thập đầy đủ dữ liệu để trực quan hóa **Tổng quan điểm nghẽn** cùng **4 Hình Phân tích Module (Module Analysis)** theo đúng cấu trúc 3 cấp độ chuẩn mực:
+Notebook hiển thị hai hình từ mục 8 đến cuối. Hình tổng quan so sánh Hits@1, filtered MRR, Hits@10 và tỷ trọng sai số của năm nhóm lịch sử. Hình còn lại minh họa một truy vấn đa đích và một truy vấn quy nạp khi có ví dụ phù hợp.
 
-1. **Tổng quan (`fig2_regime_scorecard`):** Phân rã `Hits@1 / Filtered MRR / Hits@10` trên 5 chế độ lịch sử và chẩn đoán tỷ phần đóng góp vào tổng sai số toàn cục $1 - \\mathrm{MRR}$.
-2. **Module 1 — Tiến hóa Thực thể Mặt cầu & Neo Định danh (`fig_M1_spherical_entity_module`):**
-   - *(a) Internal Behavior:* Phân phối góc dịch chuyển cầu qua bước tiến hóa cục bộ $\\angle(E^0, E_L)$ và sau bước tích hợp + cổng neo định danh $\\angle(E^0, E^*)$ theo bậc hoạt động của nút.
-   - *(b) Mechanism Verification:* Đối chứng ghép cặp trực tiếp giữa **Vận chuyển Song song Đẳng cự Levi-Civita** ($\\|\\mathrm{PT}(v)\\|/\\|v\\| \\equiv 1$) với sự suy hao biên độ của phép chiếu kép không có PT ($\\cos\\theta < 1$), cùng hiệu năng khi bật vs. tắt cổng Neo Định danh $E^0$.
-   - *(c) Boundary Conditions:* Độ bền vững ở biên đứt quãng cục bộ khi chủ thể xuất hiện `0/L` (ngủ đông hoàn toàn trong $L$), `1/L`, và `L/L` bước đồ thị.
-3. **Module 2 — Động lực Quan hệ RATK & Ngoại suy Ngoài Cửa sổ (`fig_M2_ratk_temporal_module`):**
-   - *(a) Internal Behavior:* Phân rã biên độ đóng góp tiếp tuyến của 4 toán tử thời gian (`Short`, `Long`, `Burst`, `Periodic`) và thứ tự hệ số lưu giữ nội tại $0 < \\rho_{S,r} \\le \\rho_{L,r} < 1$ (*Proposition 1*).
-   - *(b) Mechanism Verification:* Đối chứng ghép cặp trên cùng tập kiểm thử: **Full RATK ($R(t) + K_r(\\tau) + \\bar B_{-s,r}$)** vs. **Nhân đều $1/H$** vs. **Quan hệ tĩnh $R^0$**.
-   - *(c) Boundary Conditions:* Hành vi vượt ngưỡng cửa sổ $\\Delta\\tau > K$: đường cong nhân RATK trong cửa sổ nối liên tục tại biên $\\Delta\\tau = K$ sang hàm sống sót lũy thừa $(1+(\\Delta\\tau-K)_+/K)^{-\\lambda_r}$, đối chiếu `MRR` thực tế theo khoảng trễ của lần xuất hiện gần nhất (`1..K/2`, `K/2+1..K`, `>K`, `Never`).
-4. **Module 3 — Mặt cầu Kép $(E^*, \\Phi)$ & Tổ hợp Bằng chứng Nhân quả (`fig_M3_dual_sphere_inductive_module`):**
-   - *(a) Internal Behavior:* Tách biệt vai trò–định danh trên mặt cầu kép: các thực thể cùng vai trò gom cụm góc nhỏ trên $\\Phi$ nhưng vẫn giữ khoảng cách gần trực giao ($\\sim 90^\\circ$) trên $E^*$.
-   - *(b) Mechanism Verification:* Đối chứng ghép cặp hiệu năng quy nạp (`cross_relation`, `new_tail`, `unseen_pair`) khi có đầy đủ $(E^* + \\Phi + \\Psi + \\text{Cross/Peer})$ so với khi khử mặt cầu vai trò $\\Phi$ hoặc khử các kênh cầu nối nhân quả `Cross + Peer`.
-   - *(c) Boundary Conditions:* Phân tích điều kiện biên thực thể lạnh theo bậc lịch sử của chủ thể $s_q$ (`Cold deg=0`, `Sparse 1–3`, `Moderate 4–15`, `Hub 16+`).
-5. **Module 4 — Bộ Giải mã Hỗn hợp Đa cực vMF Không Nhòe (`fig_M4_multipole_decoder_module`):**
-   - *(a) Internal Behavior:* Phản ứng thích nghi của cổng định tuyến họ $\\pi_{q,\\mathrm{same}}$ và entropy dự đoán (bits) trên 5 chế độ lịch sử.
-   - *(b) Mechanism Verification:* Kiểm chứng *Proposition 4* (chống thiên lệch trung điểm dây cung): đối chiếu ghép cặp **Đa cực vMF Không Nhòe** vs. **Gộp Một Tâm khối Trung bình** khi bội số đích cạnh tranh $k_q$ tăng từ `1` tới `17+`.
-   - *(c) Boundary Conditions:* Khảo sát điều kiện biên dung lượng cực $M_{\\mathrm{cap}} \\in \\{1, 2, 4, 8, 16, 32, M_{\\max}\\}$, hiệu chuẩn xác suất Top-1 (`ECE`), và hai ca truy vấn đối chiếu thực tế (`fig6_case_studies`).
+Các phép đo theo module vẫn có trong `diagnostics`. Mục 8.2 và mục 9 giữ báo cáo dạng bảng. Khi cần xuất thêm hình, có thể gọi `plot_xray_dashboard` trong [representation_xray.py](../analysis/representation_xray.py) hoặc `plot_checkpoint_proof_figures` trong [paper_proofs.py](../analysis/paper_proofs.py).
 
 ## 8.2. Soi X-Quang Biểu diễn Nội tại 4 Module Core (Internal Representation X-Ray)
 

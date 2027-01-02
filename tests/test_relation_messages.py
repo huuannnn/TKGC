@@ -230,9 +230,8 @@ class EmbeddingTests(unittest.TestCase):
         pos = torch.searchsorted(groups, q_keys).clamp_max(len(groups) - 1)
         same_hit = groups[pos] == q_keys
         qrows = torch.where(same_hit)[0]
-        same = torch.ones_like(qrows, dtype=torch.bool)
         r_phi, r_ent = self.comp._leave_subject_out_role_range(
-            ent, phi, range_w, groups, sr, obj_ids, pos[qrows], same, qrows, q_pairs,
+            ent, phi, range_w, groups, sr, obj_ids, pos[qrows], qrows, q_pairs,
         )
         ref_phi, ref_ent = [], []
         for s_q, r_q in q_pairs.tolist():
