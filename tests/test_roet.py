@@ -191,26 +191,54 @@ class TransportTests(unittest.TestCase):
         features = (comp.peer_kernel_sig(ctx["role_signatures"][subjects])
                     + ent[subjects] @ comp.peer_kernel_ent).softmax(-1)
         similarity = (features[0] * features[1]).sum()
-        _, compat_lgt = comp._rel_transition_ops_at(
-            self.r, torch.tensor([1]), torch.tensor([0]), torch.tensor([0]), need_msg=False, need_logit=True
+        compat_lgt = comp._rel_transition_logit_at(
+            self.r, torch.tensor([1]), torch.tensor([0]), torch.tensor([0])
         )
         compat = compat_lgt[0, 0].sigmoid()
         targets = torch.tensor([4, 7])
         target_l = edge_l(torch.tensor([3, 3]), torch.tensor([0, 0]), targets).flatten()
         share = target_l.softmax(0)
-        explicit = []
+        # In this snapshot `s = 0` also has 1-hop Cross edges `(0, 1, 2)` and `(0, 1, 6)` alongside
+        # the 3-hop collaborative Peer paths grouped per `(query, peer_target)` (`o in {4, 7}`);
+        # verify `ind_path_m1` and `moment_c2` match the exact normalized 1st and 2nd moments!
+        explicit_vecs = []
+        explicit_weights = []
+        peer_vecs_by_o = {4: [], 7: []}
+        peer_w_by_o = {4: [], 7: []}
         for a in (2, 6):
             c_0 = event(1, a, shared=True)
             l_01a = edge_l(0, 1, a, shared=True)[0]
             l_31a = edge_l(3, 1, a, shared=True)[0]
+            explicit_vecs.append(step(ent[a], 1, c_0))
+            explicit_weights.append(l_01a.exp() * compat)
             w_3_anc = torch.stack((l_01a, l_31a)).softmax(0)[1]
             pair_w = l_01a.exp() * w_3_anc
             for i, o in enumerate((4, 7)):
                 terminal = step(ent[o], 0, event(0, o))
                 v = step(step(terminal, 4, event(4, 3)), 1, c_0)
-                explicit.append(v * pair_w * similarity * compat * share[i])
-        torch.testing.assert_close(ctx["peer"][0], torch.stack(explicit).sum(0),
-                                   atol=1e-11, rtol=1e-11)
+                w_ao = pair_w * similarity * compat * share[i]
+                peer_vecs_by_o[o].append(v)
+                peer_w_by_o[o].append(w_ao)
+        for o in (4, 7):
+            wo = torch.stack(peer_w_by_o[o])
+            wo_sum = wo.sum()
+            vo = (wo.unsqueeze(-1) * torch.stack(peer_vecs_by_o[o])).sum(0) / wo_sum
+            explicit_vecs.append(vo)
+            explicit_weights.append(wo_sum)
+        w_norm = torch.stack(explicit_weights)
+        w_norm = w_norm / w_norm.sum()
+        v_stack = torch.stack(explicit_vecs)
+        expected_m1 = (w_norm.unsqueeze(-1) * v_stack).sum(0)
+        expected_c2 = torch.einsum("n,ni,nj->ij", w_norm, v_stack, v_stack)
+        torch.testing.assert_close(ctx["ind_path_m1"][0], expected_m1, atol=1e-11, rtol=1e-11)
+        # Only `s = 3` and `s = 0` use role 0; LSO for `(0, 0)` sees `(3, 0, 4)` and `(3, 0, 7)`:
+        g_30 = target_l.exp()
+        g_30 = g_30 / g_30.sum()
+        c0_ref = g_30[0] * torch.outer(ent[4], ent[4]) + g_30[1] * torch.outer(ent[7], ent[7])
+        m0_ref = g_30[0] * ent[4] + g_30[1] * ent[7]
+        rho_0 = torch.sigmoid(comp.gmd_measure_gate(torch.cat((ctx["pair_proj"][0], expected_m1, m0_ref), dim=-1)))[0]
+        torch.testing.assert_close(ctx["moment_m1"][0], (1.0 - rho_0) * m0_ref + rho_0 * expected_m1, atol=1e-11, rtol=1e-11)
+        torch.testing.assert_close(ctx["moment_c2"][0], (1.0 - rho_0) * c0_ref + rho_0 * expected_c2, atol=1e-11, rtol=1e-11)
         poles = ctx["same_modes"][0]
         for o in (4, 7, 9):
             self.assertTrue((poles == ent[o]).all(-1).any())

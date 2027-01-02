@@ -280,7 +280,7 @@ class SnapshotReuseTests(unittest.TestCase):
             train = dict(ns['train_config'], device='cpu')
             model = ns['Model'].from_config(cfg, self.cfg, ds.num_nodes, ds.num_rels)
             self.assertIsNone(model.rel_decoder)
-            self.assertIsNone(model.inductive_composer.cross)
+            self.assertFalse(model.inductive_composer.use_cross_channel)
             trainer = Trainer(model, logger, cfg, train, self.cfg)
             _, rel, q = trainer._forward_batch(batch, return_pair_only=True)
             aux = trainer._last_auxiliary
@@ -774,8 +774,8 @@ class ModelContractTests(unittest.TestCase):
                 return Trainer(model, logger, {}, dict(ns['train_config'], device='cpu'), {})
 
             old, new = build(), build()
-            old_head = old.model.inductive_composer.cross.gate
-            new_head = new.model.inductive_composer.cross.gate
+            old_head = old.model.inductive_composer.query_relation
+            new_head = new.model.inductive_composer.query_relation
             self.assertEqual(tuple(old_head.shape), (8, 8))
             (torch.randn(2, 8) @ old_head).square().sum().backward()
             old.optimizer.step()

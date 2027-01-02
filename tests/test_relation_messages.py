@@ -84,7 +84,8 @@ class EmbeddingTests(unittest.TestCase):
         self.assertFalse(c["same"][1:].any())
         self.assertFalse(c["same_modes"][3:].any())
         self.assertTrue(c["same_modes"][1:3].norm(dim=-1).gt(0).any())
-        self.assertFalse(c["cross"][0].any())
+        self.assertFalse(c["ind_path_m1"][3:].any())
+        self.assertTrue(c["ind_path_m1"][0].norm().item() > 0.0)
 
     def test_out_of_phase_cross_and_same_separate_time_from_content(self):
         m = self.comp
@@ -101,9 +102,10 @@ class EmbeddingTests(unittest.TestCase):
             m.event_object(self.ent[4]) + m.event_relation(self.rel[2])
             + tau + (t_lag @ m.clock_last_proj) + (surv_024 @ m.clock_surv_proj)
         )
-        had_20 = m._rel_pair_hadamard(self.rel, torch.tensor([2]), torch.tensor([0]), torch.tensor([0]))
-        msg = m.relation_message(had_20)[0]
-        torch.testing.assert_close(c["cross"][0], msg * x)
+        z_cross_0 = m.roet(
+            self.ent[4:5], x.unsqueeze(0), torch.zeros_like(self.rel[2:3]), self.rel[0:1], self.rel[2:3]
+        )[0]
+        torch.testing.assert_close(c["ind_path_m1"][0], z_cross_0)
         pair_vec_02 = (self.ent[0] @ m.query_subject) * (self.rel[2] @ m.query_relation).tanh()
         struct_024 = ((pair_vec_02 * (self.ent[4] @ m.triple_obj_proj)).sum() / (8.0 ** 0.5)).unsqueeze(0)
         amp = torch.sigmoid(m.edge_conductance(x) + struct_024)
@@ -123,7 +125,7 @@ class EmbeddingTests(unittest.TestCase):
         )
         self.assertFalse(
             activity[0].any() or c["same"][0].any() or c["same_modes"][3:].any()
-            or c["cross"][1].any() or c["peer"].any()
+            or c["ind_path_m1"][1].any() or c["ind_path_m1"][3:].any()
         )
 
     def test_timing_tracks_slots_not_multiplicity_or_object_identity(self):
@@ -137,7 +139,7 @@ class EmbeddingTests(unittest.TestCase):
         torch.testing.assert_close(previous, duplicate)
         for other in (current, repeated):
             self.assertFalse(torch.allclose(previous[0]["same"], other[0]["same"]))
-            self.assertFalse(torch.allclose(previous[0]["cross"], other[0]["cross"]))
+            self.assertFalse(torch.allclose(previous[0]["ind_path_m1"], other[0]["ind_path_m1"]))
             self.assertFalse(torch.allclose(previous[0]["pole_evidence"], other[0]["pole_evidence"]))
             self.assertFalse(torch.allclose(previous[1], other[1]))
         other_objects = self.contexts([snapshot([(0, 0, 3), (0, 0, 4)]), snapshot([])], k)
@@ -175,7 +177,7 @@ class EmbeddingTests(unittest.TestCase):
         c, activity = self.contexts(graphs, k)
         swapped, other_activity = self.contexts(list(reversed(graphs)), k)
         torch.testing.assert_close(activity, other_activity)
-        for name in ("same", "same_modes_log_prior", "pole_evidence", "cross", "peer", "peer_aligned", "range_aligned"):
+        for name in ("same", "same_modes_log_prior", "pole_evidence", "ind_path_m1", "moment_m1", "moment_c2", "role_moment", "range_aligned"):
             self.assertFalse(torch.allclose(c[name], swapped[name]))
         params = (
             k, m.clock_short_proj, m.clock_long_proj, m.clock_lso_proj,
@@ -362,8 +364,13 @@ class EmbeddingTests(unittest.TestCase):
         torch.testing.assert_close(phi.norm(dim=1), self.ent.norm(dim=1))
         base_phi = m._base_role_signatures(self.ent, True)
         torch.testing.assert_close(phi[9], base_phi[9], atol=0, rtol=0)
-        # For query (0, 0): peer 2 is the unique peer on (1, 5) and has unique target 7 on rel 0 -> 0-deg cosine with Phi[7]!
-        cos_peer = F.cosine_similarity(c["peer_aligned"][0].unsqueeze(0), phi[7].unsqueeze(0)).item()
+        # For query (0, 0): both LSO `(2, 0, 7)` and 3-hop Peer `(0, 1, 5) -> (2, 1, 5) -> (2, 0, 7)` point to `Phi[7]`;
+        # switching off Cross (`use_cross_channel=False`) isolates pure Peer + LSO and yields exact 0-deg cosine with `Phi[7]`!
+        comp_no_c = self.ns["InductiveRepresentationComposer"](4, 8, use_cross_channel=False).double().eval()
+        comp_no_c.load_state_dict(m.state_dict(), strict=False)
+        c_nc, _ = comp_no_c._contexts(self.ent, self.rel, k, events, torch.tensor([[0, 0], [2, 0]]))
+        phi_nc = c_nc["role_signatures"]
+        cos_peer = F.cosine_similarity(c_nc["role_moment"][0].unsqueeze(0), phi_nc[7].unsqueeze(0)).item()
         self.assertAlmostEqual(cos_peer, 1.0, places=12)
         # Leave-subject-out range_aligned for (0, 0) excludes (0, 0, 1) and sees only (2, 0, 7) -> 0-deg cosine with Phi[7]!
         cos_range_0 = F.cosine_similarity(c["range_aligned"][0].unsqueeze(0), phi[7].unsqueeze(0)).item()
@@ -372,35 +379,41 @@ class EmbeddingTests(unittest.TestCase):
         cos_range_2 = F.cosine_similarity(c["range_aligned"][1].unsqueeze(0), phi[1].unsqueeze(0)).item()
         self.assertAlmostEqual(cos_range_2, 1.0, places=12)
 
-        # Second, verify factorized dual-space spherical kernel peer regression matches explicit `<psi(s), psi(p)>` Nadaraya-Watson formula!
+        # Second, verify factorized dual-space spherical kernel peer diffusion matches explicit `<psi(s), psi(p)>` Nadaraya-Watson formula!
         snap_multi = snapshot([(0, 1, 5), (2, 1, 5), (3, 1, 5), (2, 0, 7), (3, 0, 8), (0, 0, 1)])
         ev_multi = history_ops.collect_window_events([snap_multi], self.ent.device)
-        cm, _ = m._contexts(self.ent, self.rel, k, ev_multi, torch.tensor([[0, 0]]))
+        cm, _ = comp_no_c._contexts(self.ent, self.rel, k, ev_multi, torch.tensor([[0, 0]]))
         phi_m = cm["role_signatures"]
-        psi = F.softmax(m.peer_kernel_sig(phi_m) + (self.ent @ m.peer_kernel_ent), dim=-1)
-        fast_r, slow_r, _ = m.resolve_clock_rates(self.rel)
-        psi_s = m._slot_clock_vectors(1, fast_r, slow_r)
+        psi = F.softmax(comp_no_c.peer_kernel_sig(phi_m) + (self.ent @ comp_no_c.peer_kernel_ent), dim=-1)
+        fast_r, slow_r, _ = comp_no_c.resolve_clock_rates(self.rel)
+        psi_s = comp_no_c._slot_clock_vectors(1, fast_r, slow_r)
         tau_1 = 2.0 * psi_s[:, 0]
-        sub_q = self.ent @ m.query_subject
-        rel_q = (self.rel @ m.query_relation).tanh()
-        obj_q = self.ent @ m.triple_obj_proj
+        sub_q = self.ent @ comp_no_c.query_subject
+        rel_q = (self.rel @ comp_no_c.query_relation).tanh()
+        obj_q = self.ent @ comp_no_c.triple_obj_proj
         def triple_l_edge(u_id, j_id, o_id, shared_partners):
-            lso_v = (tau_1[j_id] @ m.clock_lso_proj) if shared_partners else torch.zeros_like(tau_1[j_id])
-            last_v = psi_s[j_id, 0] @ m.clock_last_proj
-            surv_v = psi_s[j_id, 0] @ m.clock_surv_proj
-            c_v = F.gelu(m.event_object(self.ent[o_id]) + m.event_relation(self.rel[j_id]) + tau_1[j_id] + last_v + surv_v + lso_v)
+            lso_v = (tau_1[j_id] @ comp_no_c.clock_lso_proj) if shared_partners else torch.zeros_like(tau_1[j_id])
+            last_v = psi_s[j_id, 0] @ comp_no_c.clock_last_proj
+            surv_v = psi_s[j_id, 0] @ comp_no_c.clock_surv_proj
+            c_v = F.gelu(comp_no_c.event_object(self.ent[o_id]) + comp_no_c.event_relation(self.rel[j_id]) + tau_1[j_id] + last_v + surv_v + lso_v)
             sc = ((sub_q[u_id] * rel_q[j_id]) * obj_q[o_id]).sum(-1, keepdim=True) / (8.0 ** 0.5)
-            return m._edge_log_conductance(c_v, self.ent.new_zeros((1,)), sc)[0]
+            return comp_no_c._edge_log_conductance(c_v, self.ent.new_zeros((1,)), sc)[0]
         l_015 = triple_l_edge(0, 1, 5, True)
         l_215 = triple_l_edge(2, 1, 5, True)
         l_315 = triple_l_edge(3, 1, 5, True)
+        l_207 = triple_l_edge(2, 0, 7, False)
+        l_308 = triple_l_edge(3, 0, 8, False)
         w_anc_all = torch.stack((l_015, l_215, l_315)).softmax(0)
         w_215, w_315 = w_anc_all[1], w_anc_all[2]
         k_02 = (psi[0] * psi[2]).sum()
         k_03 = (psi[0] * psi[3]).sum()
-        read_expected_sig = (w_215 * k_02 * phi_m[7] + w_315 * k_03 * phi_m[8]) / (w_215 * k_02 + w_315 * k_03)
-        expected_peer_sig = m._radial_squash(read_expected_sig.unsqueeze(0)).squeeze(0)
-        torch.testing.assert_close(cm["peer_aligned"][0], expected_peer_sig)
+        m_phi_path = (w_215 * k_02 * phi_m[7] + w_315 * k_03 * phi_m[8]) / (w_215 * k_02 + w_315 * k_03)
+        g_207, g_308 = l_207.exp(), l_308.exp()
+        m0_phi = (g_207 * phi_m[7] + g_308 * phi_m[8]) / (g_207 + g_308)
+        m0_ent = (g_207 * self.ent[7] + g_308 * self.ent[8]) / (g_207 + g_308)
+        rho_0 = torch.sigmoid(comp_no_c.gmd_measure_gate(torch.cat((cm["pair_proj"][0], cm["ind_path_m1"][0], m0_ent), dim=-1)))
+        expected_role_mom = comp_no_c._radial_squash(((1.0 - rho_0) * m0_phi + rho_0 * m_phi_path).unsqueeze(0)).squeeze(0)
+        torch.testing.assert_close(cm["role_moment"][0], expected_role_mom)
 
     def test_isotropic_same_and_partner_switch_preserve_direction_and_unseen_identity(self):
         # 1. Isotropic Same mode preserves 0-degree alignment with candidate on S_d
@@ -482,7 +495,7 @@ class EmbeddingTests(unittest.TestCase):
         self.assertFalse(torch.allclose(relation[0], base[0]))
         torch.testing.assert_close(relation[1], base[1], atol=0, rtol=0)
         loss, _ = PredictionNLL({})(None, None, q, aux)
-        params = (*model.inductive_composer.range_amp.parameters(),
+        params = (*model.inductive_composer.edge_conductance.parameters(),
                   *model.inductive_composer.object_frame_proj.parameters(),
                   *model.inductive_composer.object_query_gate.parameters(), aux["evidence_log_kernel"])
         for grad in torch.autograd.grad(loss, params):
@@ -546,12 +559,15 @@ class EmbeddingTests(unittest.TestCase):
             pole_evidence=enc_dense.pole_evidence,
             sparse_poles=None,
         )
-        modes, log_w, _, q_ind_sig = model.ent_decoder.compose_modes(
-            subject, relation, history, encoding=enc_ref, return_sig_query=True,
+        modes, log_w, _, q_ind_sig, theta_q2 = model.ent_decoder.compose_modes(
+            subject, relation, history, encoding=enc_ref, return_sig_query=True, return_bingham_query=True,
         )
         point_logits = torch.einsum("qhd,vd->qhv", modes, entities) / 8**.5
         n_same_m = modes.size(1) - 1
         aux_ind_logits = (q_ind_sig @ role_signatures.T) / 8**.5
+        if theta_q2 is not None:
+            _, psi2_scaled = model.ent_decoder.bingham_query_and_bank(subject, enc_ref.moment_c2, entities)
+            aux_ind_logits = aux_ind_logits + (theta_q2 @ psi2_scaled.T)
         sig_pad = torch.cat((
             point_logits.new_zeros(len(subject), n_same_m, len(entities)),
             aux_ind_logits.unsqueeze(1),
@@ -577,7 +593,7 @@ class EmbeddingTests(unittest.TestCase):
         unfiltered, _ = PredictionNLL({"mask_true_answers": False})(None, None, q, aux)
         torch.testing.assert_close(unfiltered, F.nll_loss(full, q[:, 2]))
         weights = (model.ent_decoder.bilinear_out.weight, model.ent_decoder.same_query_scale.weight,
-                   model.inductive_composer.same.value,
+                   model.inductive_composer.query_subject,
                    model.fusion.motion_gate, model.ratk.temporal_proj[0])
         torch.testing.assert_close(torch.autograd.grad(loss, weights), torch.autograd.grad(expected, weights))
 
@@ -1111,7 +1127,8 @@ class EmbeddingTests(unittest.TestCase):
             self.assertLess(F.cosine_similarity(enc_cf.same_modes[0, m_i].unsqueeze(0), ent_g[2].unsqueeze(0)).item(), 0.999999)
         self.assertTrue(torch.isneginf(enc_cf.same_log_priors[0, 2:]).all().item())
         self.assertGreater(enc_cf.ind_history[0].norm().item(), 0.0)
-        self.assertGreater(enc_cf.peer_role[0].norm().item(), 0.0)
+        self.assertGreater(enc_cf.role_moment[0].norm().item(), 0.0)
+        self.assertGreater(enc_cf.moment_c2[0].norm().item(), 0.0)
         scores_cf = dec.decode(enc_cf, ent_g)
         torch.testing.assert_close(scores_cf.logsumexp(dim=-1), scores_cf.new_zeros(1), atol=1e-12, rtol=0)
         loss_cf = -scores_cf[0, 5]
@@ -1693,6 +1710,52 @@ class EmbeddingTests(unittest.TestCase):
         self.assertGreater(ev0.norm().item(), 0.1)
         self.assertGreater(ev1.norm().item(), 0.1)
         self.assertFalse(torch.allclose(ev0, ev1))
+
+    def test_gmd_outer_moment_gradcheck_whitening_equivariance_and_antipodal_bingham(self):
+        # 1) `_IndexedOuterMomentFn` exact FP64 `torch.autograd.gradcheck`:
+        outer_fn = self.ns["_IndexedOuterMomentFn"].apply
+        w_gc = torch.linspace(0.15, 0.95, 7, dtype=torch.double, requires_grad=True).unsqueeze(1)
+        tbl_gc = torch.randn(5, 4, dtype=torch.double, requires_grad=True)
+        dst_gc = torch.tensor([0, 2, 0, 1, 2, 0, 1], dtype=torch.long)
+        src_gc = torch.tensor([1, 4, 1, 0, 3, 2, 4], dtype=torch.long)
+        self.assertTrue(torch.autograd.gradcheck(lambda w, t: outer_fn(w, t, dst_gc, src_gc, 3), (w_gc, tbl_gc)))
+
+        # 2) SO(d)-equivariance of Riemannian precision whitening under isotropic prior `sigma_q^2 I_d`:
+        dec = self.ns["SphericalQueryDecoder"](8, rank_factor=4, dropout=0.0).double().eval()
+        q_rot, r_rot = torch.linalg.qr(torch.randn(8, 8, dtype=torch.double))
+        u_orth = q_rot * r_rot.diagonal().sign()
+        m1 = torch.randn(2, 8, dtype=torch.double)
+        pts = torch.randn(2, 5, 8, dtype=torch.double)
+        c2 = torch.einsum("qni,qnj->qij", pts, pts) / 5.0 + torch.einsum("qi,qj->qij", m1, m1)
+        sigma2 = 0.25
+        eye = torch.eye(8, dtype=torch.double)
+        cov = c2 - torch.einsum("qi,qj->qij", m1, m1) + sigma2 * eye
+        w_orig = torch.linalg.solve(cov, m1.unsqueeze(-1)).squeeze(-1)
+        m1_u = m1 @ u_orth.T
+        c2_u = u_orth @ c2 @ u_orth.T
+        cov_u = c2_u - torch.einsum("qi,qj->qij", m1_u, m1_u) + sigma2 * eye
+        w_rot = torch.linalg.solve(cov_u, m1_u.unsqueeze(-1)).squeeze(-1)
+        torch.testing.assert_close(w_rot, w_orig @ u_orth.T, atol=1e-12, rtol=1e-12)
+
+        # 3) Antipodal cancellation (`+v` and `-v` with weight 0.5 -> `m_q = 0`, `C_q = v v^T`):
+        #    1st moment vanishes identically on both axes `v_a` and `v_b` (`v_a perp v_b`),
+        #    whereas trace-free Fisher-Bingham 2nd moment `theta_q2` strictly distinguishes axis `v_a` from `v_b`!
+        u_fb = dec._orth_fb_matrix(torch.double, self.ent.device)
+        torch.testing.assert_close(u_fb.T @ u_fb, eye, atol=1e-12, rtol=1e-12)
+        v_a = u_fb[0] * (8.0 ** 0.5)
+        v_b = u_fb[1] * (8.0 ** 0.5)
+        m_zero = torch.zeros(2, 8, dtype=torch.double)
+        c2_ab = torch.stack((torch.outer(v_a, v_a), torch.outer(v_b, v_b)), dim=0)
+        ctx_same = torch.ones(2, 8, dtype=torch.double)
+        m_w = dec.whiten_first_moment(ctx_same, m_zero, c2_ab)
+        torch.testing.assert_close(m_w, m_zero, atol=0, rtol=0)
+        cand_ents = torch.cat((v_a.unsqueeze(0), (-v_a).unsqueeze(0), v_b.unsqueeze(0), self.ent), dim=0)
+        theta_2, psi2_bank = dec.bingham_query_and_bank(ctx_same, c2_ab, cand_ents)
+        fb_scores = theta_2 @ psi2_bank.T
+        # Antipodal symmetry `<Theta, psi_2(+v_a)> == <Theta, psi_2(-v_a)>` and strict preference for `+-v_a` over `v_b`:
+        torch.testing.assert_close(fb_scores[0, 0], fb_scores[0, 1], atol=1e-12, rtol=1e-12)
+        self.assertGreater((fb_scores[0, 0] - fb_scores[0, 2]).item(), 0.0)
+        self.assertGreater((fb_scores[1, 2] - fb_scores[1, 0]).item(), 0.0)
 
 
 

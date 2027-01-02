@@ -127,7 +127,7 @@ def audit_bottlenecks(trainer, val_loader, folder: str | Path | None = "validati
                 (
                     subject, relation, history, temporal, ind_history,
                     same, sm_dense, pr_dense, ev_dense, sparse_poles,
-                    peer_role, range_role, range_ent, activity, rel_persist, sr_persist,
+                    moment_m1, moment_c2, role_moment, _range_ent, activity, rel_persist, sr_persist,
                     role_signatures, sub_role_sig,
                 ) = dec._unpack_inputs(subject, relation, history, **dkw)
 
@@ -142,22 +142,33 @@ def audit_bottlenecks(trainer, val_loader, folder: str | Path | None = "validati
                         subject, relation, h_ind, temporal=temporal, rel_persist=rel_persist,
                     )[0]
                 )
+                m_white = dec.whiten_first_moment(ctx, moment_m1, moment_c2)
+                theta_q2, psi2_scaled = dec.bingham_query_and_bank(ctx, moment_c2, entities)
                 q_ind_ent = dec._field_ent_query(
                     ind_base, subject, relation, ctx,
-                    range_ent=range_ent, sub_role_sig=sub_role_sig,
+                    m_white=m_white, sub_role_sig=sub_role_sig,
                 )
                 q_ind_sig = dec._field_sig_query(
                     subject, relation, h_ind, temporal, ctx,
-                    peer_role=peer_role, range_role=range_role, sub_role_sig=sub_role_sig,
+                    role_moment=role_moment, sub_role_sig=sub_role_sig,
                 )
                 ind_val_logit = (q_ind_sig @ dec.ind_val_weight) + (q_ind_ent @ dec.ind_ent_val_weight)
                 l_base = dec._base_pole_logit(ctx, ind_val_logit, activity, rel_persist, sr_persist, base_vec=base)
 
                 phi_scaled = (role_signatures * inv_sd) if role_signatures is not None else None
-                cand_aux = phi_scaled
-                q_aux = q_ind_sig if phi_scaled is not None else None
-
-                ind_pt = q_ind_ent if cand_aux is not None else (q_ind_ent + q_ind_sig)
+                ind_pt = q_ind_ent if phi_scaled is not None else (q_ind_ent + q_ind_sig)
+                if phi_scaled is not None and psi2_scaled is not None:
+                    cand_aux = torch.cat((phi_scaled, psi2_scaled), dim=-1)
+                    q_aux = torch.cat((q_ind_sig, theta_q2), dim=-1)
+                elif phi_scaled is not None:
+                    cand_aux = phi_scaled
+                    q_aux = q_ind_sig
+                elif psi2_scaled is not None:
+                    cand_aux = psi2_scaled
+                    q_aux = theta_q2
+                else:
+                    cand_aux = None
+                    q_aux = None
                 ind_rows = torch.arange(p_len, device=subject.device, dtype=torch.long)
                 empty_q = subject.new_empty((0, d))
                 empty_w = subject.new_empty((0,))
