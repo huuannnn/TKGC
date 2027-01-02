@@ -33,7 +33,6 @@ from analysis.ablation import (
     format_ablation_latex,
     format_ablation_markdown,
     paired_bootstrap_test,
-    plot_ablation_summary,
 )
 from datasets.dataset import build_readable_maps
 from training.evaluation import (

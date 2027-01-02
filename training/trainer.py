@@ -411,7 +411,6 @@ class Trainer:
         self,
         target_quads: torch.Tensor,
         q_to_pair: torch.Tensor,
-        num_pairs: int,
         num_candidates: int,
         ent_answers: dict,
         cpu_quads=None,
@@ -471,10 +470,10 @@ class Trainer:
         q_to_pair = auxiliary.get("q_to_pair") if isinstance(auxiliary, dict) else None
         if torch.is_tensor(pair_scores) and torch.is_tensor(q_to_pair):
             target_scores = pair_scores[q_to_pair, targets]
-            num_pairs, num_cand = pair_scores.shape
+            num_cand = pair_scores.size(1)
             if ent_answers is not None:
                 p_mask, o_mask = self._get_cached_pair_filter_indices(
-                    target_quads, q_to_pair, num_pairs, num_cand, ent_answers, cpu_quads
+                    target_quads, q_to_pair, num_cand, ent_answers, cpu_quads
                 )
                 if p_mask.numel() > 0:
                     masked_ps = TrueAnswerMasker.exclude(pair_scores, p_mask, o_mask)
@@ -819,12 +818,6 @@ class Trainer:
         if diagnostics:
             history["diagnostics"] = self.diagnostics
         return history
-
-    def _get_entity_filter_answers(self, quads: torch.Tensor, ent_answers: dict) -> list[set[int]]:
-        return RankingEvaluator.lookup_entity_answers(quads, ent_answers)
-
-    def _get_relation_filter_answers(self, quads: torch.Tensor, rel_answers: dict) -> list[set[int]]:
-        return RankingEvaluator.lookup_relation_answers(quads, rel_answers)
 
     def _log_filter_metrics(self, name: str, metrics: dict) -> None:
         self.logger.log(

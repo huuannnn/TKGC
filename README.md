@@ -6,7 +6,7 @@ RELATE ước lượng phân phối xác suất của thực thể đích cho tr
 
 ## Phương pháp
 
-Các bản [báo cáo](docs/report.md) và [phân tích lý thuyết](docs/METHODOLOGY_CONTRIBUTIONS.md) mô tả kiến trúc trước ROET. Mục 4.2 trong notebook trình bày phép truyền bằng chứng hiện tại.
+Các bản [báo cáo](docs/report.md) và [phân tích lý thuyết](docs/METHODOLOGY_CONTRIBUTIONS.md) mô tả kiến trúc trước ROET. Mục 4.2 trong [tài liệu phương pháp và thực nghiệm](docs/contribution.md) trình bày phép truyền bằng chứng hiện tại.
 
 1. **Tiến hóa thực thể.** Hai lớp RGCN xử lý nghiêm ngặt $L=2$ đồ thị cục bộ gần nhất $[G_{t-2},G_{t-1}]$ mà không cuộn trạng thái ngoài cửa sổ hay dùng cơ chế tự chú ý. Mô hình vận chuyển thông điệp từ không gian tiếp tuyến tại cực quan hệ đến không gian tiếp tuyến tại thực thể đích. Cổng chuyển trạng thái, bước truyền theo vai trò đã chuẩn hóa bậc và cổng neo định danh cầu $E^0$ cập nhật bảng thực thể mà không làm các thực thể cùng vai trò co cụm về một điểm.
 2. **Động lực quan hệ.** RATK chuyên trách động lực học cấp quan hệ, mã hóa chuỗi sự kiện bằng bốn toán tử Short, Long, Burst và Periodic để xác định trạng thái quan hệ $R_r(t)$, vận tốc dịch chuyển $\Delta R_r$ và trọng số theo độ trễ $K_r(\tau)$.

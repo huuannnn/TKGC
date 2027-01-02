@@ -10,14 +10,6 @@ import torch
 from tqdm import tqdm
 
 
-def with_rows(base: np.ndarray, indices: np.ndarray, values: np.ndarray) -> np.ndarray:
-    """Place unique diagnostic rows in their original order without modifying the input."""
-    table = torch.from_numpy(base)
-    rows = torch.as_tensor(indices, dtype=torch.long, device="cpu")
-    updates = torch.as_tensor(values, dtype=table.dtype, device="cpu")
-    return table.index_copy(0, rows, updates).numpy()
-
-
 def as_quad_tuples(quadruples: Iterable) -> Iterable[tuple[int, int, int, int]]:
     if torch.is_tensor(quadruples):
         for row in quadruples.detach().cpu().numpy():

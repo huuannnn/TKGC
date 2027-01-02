@@ -21,6 +21,29 @@ class TransportTests(unittest.TestCase):
         self.r = self.ns["spherical_project"](torch.randn(6, 32, dtype=torch.double))
         self.motion = self.ns["tangent_project"](self.r, torch.randn_like(self.r))
 
+    def test_cached_rank_slots_follow_updated_scores(self):
+        comp = self.ns["InductiveRepresentationComposer"]
+        ids = torch.tensor([4, 0, 4, 2, 4, 0, 4])
+        slots = comp._rank_slots(ids.sort().values, 2)
+        self.assertIsNone(comp._rank_slots(ids.sort().values, 4))
+        self.assertIsNone(comp._rank_slots(ids[:0], 2))
+        for sign, expected in ((1, [5, 1, 3, 6, 4]), (-1, [1, 5, 3, 0, 2])):
+            scores = (sign * torch.arange(7.0)).requires_grad_()
+            keep = comp._select_rank_slots(ids, scores, slots)
+            torch.testing.assert_close(keep, torch.tensor(expected))
+            scores[keep].sum().backward()
+            torch.testing.assert_close(scores.grad, torch.isin(torch.arange(7), keep).float())
+
+    def test_dense_pole_index_handles_duplicates_empty_rows_and_overflow(self):
+        comp = self.ns["InductiveRepresentationComposer"]
+        keys = torch.tensor([31, 1, 33, 1, 32, 34, 33])
+        padded, inv, columns = comp._dense_pole_index(keys, 5, 10, 2)
+        torch.testing.assert_close(padded[inv], keys)
+        torch.testing.assert_close(columns, torch.arange(4))
+        torch.testing.assert_close(padded, torch.tensor([1, 31, 32, 33, 34, 50, 50]))
+        _, _, columns = comp._dense_pole_index(keys, 5, 10, 6)
+        torch.testing.assert_close(columns, torch.arange(6))
+
     def test_frame_extends_transport_at_regular_and_degenerate_points(self):
         x, y = self.r[:3], self.r[3:]
         h = torch.randn_like(x)

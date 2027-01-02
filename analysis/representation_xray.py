@@ -275,8 +275,6 @@ def audit_core_representations(
             sm = enc_obj.same_modes if enc_obj is not None else s_kw.get("same_modes")
             same_v = enc_obj.same if enc_obj is not None else s_kw.get("same")
             sp_poles = enc_obj.sparse_poles if enc_obj is not None else s_kw.get("sparse_poles")
-            cm = s_kw.get("cross_modes")
-            pm = s_kw.get("peer_modes")
 
             if sp_poles is not None:
                 p_rows_sp, sm_act_sp = sp_poles[:2]
@@ -442,8 +440,8 @@ def audit_core_representations(
     # MODULE 1: Spherical Entity Manifold Spectrum & Dormancy Gate Curve
     # =========================================================================
     seen_ent_mask = torch.from_numpy(ent_hist_deg > 0)
-    r_e0, t1_e0, spec_e0 = _effective_rank_and_spectrum(last_e0[seen_ent_mask] if seen_ent_mask.any() else last_e0)
-    r_el, t1_el, spec_el = _effective_rank_and_spectrum(last_el[seen_ent_mask] if (last_el is not None and seen_ent_mask.any()) else last_e0)
+    r_e0, _, _ = _effective_rank_and_spectrum(last_e0[seen_ent_mask] if seen_ent_mask.any() else last_e0)
+    r_el, _, _ = _effective_rank_and_spectrum(last_el[seen_ent_mask] if (last_el is not None and seen_ent_mask.any()) else last_e0)
     r_es, t1_es, spec_es = _effective_rank_and_spectrum(last_estar[seen_ent_mask] if (last_estar is not None and seen_ent_mask.any()) else last_e0)
     r_phi, t1_phi, spec_phi = (
         _effective_rank_and_spectrum(last_phi[seen_ent_mask] if seen_ent_mask.any() else last_phi)

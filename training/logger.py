@@ -199,9 +199,6 @@ class Logger:
         else:
             self.logger.log("VAL", f"Epoch {epoch} | Snapshot eval_nll = {loss:.6f} | Time = {epoch_time:.2f}s")
 
-    def log_test(self, loss: float, test_time: float) -> None:
-        self.logger.log("TEST", f"Loss = {loss:.6f} | Time = {test_time:.2f}s")
-
     def log_vram(self, message: str) -> None:
         self.logger.log("VRAM", message)
 

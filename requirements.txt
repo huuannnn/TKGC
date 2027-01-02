@@ -4,5 +4,4 @@ PyYAML
 tqdm
 loguru
 matplotlib
-pandas
 torch_geometric

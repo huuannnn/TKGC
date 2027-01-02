@@ -692,15 +692,6 @@ class CausalStreamIndex:
         return role_mem_cpu
 
     @staticmethod
-    def _top_k_per_group(group_ids: torch.Tensor, num_groups: int, rank_score: torch.Tensor, k: int) -> torch.Tensor:
-        order_s = torch.argsort(rank_score, descending=True)
-        perm = order_s[torch.argsort(group_ids[order_s], stable=True)]
-        g_sorted = group_ids[perm]
-        g_cnts = group_counts(g_sorted, num_groups)
-        local_rk = torch.arange(len(g_sorted), device=g_sorted.device) - (g_cnts.cumsum(0) - g_cnts)[g_sorted]
-        return perm[local_rk < k]
-
-    @staticmethod
     def _top_k_per_group_lex(
         group_ids: torch.Tensor,
         num_groups: int,

@@ -74,9 +74,8 @@ def snapshot(model, ns, batch, answers, evaluator, start, errors):
     torch.testing.assert_close(pairs[inv], q[:, :2].to(device), rtol=0, atol=0)
     e, conditioned, hist, table = captured["decoder"]
     gate = captured["gate"]
-    s, r = pairs.unbind(1)
-    base, rel = aux["base_rel_state"], aux["_qual_rel_state"]
-    pole, dyn = base[r], rel[r]
+    r = pairs[:, 1]
+    dyn = aux["_qual_rel_state"][r]
     log_k = aux["evidence_log_kernel"]
     dkw = captured["decoder_kwargs"]
     enc = dkw.get("encoding")
@@ -93,9 +92,7 @@ def snapshot(model, ns, batch, answers, evaluator, start, errors):
     triples = set()
     mass_list = []
     count_list = []
-    raw_by_pair = [torch.zeros_like(dyn[0]) for _ in range(len(pairs))]
-    for step_idx, g in enumerate(glob):
-        slot_lag = len(glob) - 1 - step_idx
+    for g in glob:
         for a, b, j in torch.cat((g.edge_index, g.edge_attr.reshape(1, -1))).T.tolist():
             if j < ratk.raw_num_rels:
                 triples.add((a, j, b))
@@ -108,10 +105,8 @@ def snapshot(model, ns, batch, answers, evaluator, start, errors):
     pair_data = torch.cat((pairs.flatten(), inv)).detach().cpu().numpy()
     pair_list = pair_data[:pairs.numel()].reshape(-1, 2)
     query_pairs = pair_data[pairs.numel():]
-    nobj = []
     for a, j in pair_list:
         other_objs = [b for b in objects[j] if not (b in by_pair[a, j] and len(owners[j, b]) == 1)]
-        nobj.append(len(other_objs))
         count_list.append(len(other_objs))
         mass_list.append(float(k_vals[j].sum().item()) * float(len(other_objs)))
     count = torch.tensor(count_list, device=device, dtype=torch.long)
@@ -149,7 +144,7 @@ def snapshot(model, ns, batch, answers, evaluator, start, errors):
     for i, ((a,j,b,time), p) in enumerate(zip(quads, query_pairs)):
         info = evaluator.classify_query(a,j,b,time,start)
         rows.append(dict(t=time,s=a,r=j,o=b,regime=info["regime"],seen=info["subject_seen"],
-                         objects=nobj[p],supported=bool(owners[j,b]-{a}),
+                         objects=count_list[p],supported=bool(owners[j,b]-{a}),
                          **{k:v[p] for k,v in arrays.items()}, **{k:v[i] for k,v in ranks.items()}))
     vectors = {name:values.double().cpu().numpy() for name,values in
                dict(Full=conditioned, NoMemory=dyn, UnnormalizedSum=variants["UnnormalizedSum"],
