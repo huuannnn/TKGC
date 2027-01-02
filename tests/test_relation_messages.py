@@ -1626,25 +1626,26 @@ class EmbeddingTests(unittest.TestCase):
                 embedding_dim=8, rank_factor=4, num_same_modes=6, dropout=0.0
             ).double().eval()
 
-            # 1) Principle A2: Entropy-weighted survival routing `l_pool = sum_j alpha_j * xi_j`:
+            # 1) Option 1: Rényi-2 self-weighted survival routing `l_pool = LSE(2 xi) - LSE(xi)`:
             #    - Multiplicity-invariant on uniform noise (`[c]` vs `[c, c, c, c]` yield identical `ind_lw`!)
-            #    - Concentrated strong pole (`[6, 0, 0, 0]`) assigns strictly higher historical weight than
-            #      high-entropy diffuse noise with identical maximum (`[6, 5.9, 5.8, 5.7]` fails max-test;
-            #      specifically `[6]` vs `[6, 1, 1, 1]` lowers `l_pool`, AND every non-max pole receives non-zero routing gradient!)
+            #    - Immune to negative tail-drag (`[2.0]` + 50 weak Peer poles `[-2.0]` retains strong positive
+            #      historical energy `> +1.35`, unlike linear mean `sum alpha_j xi_j -> +0.08`!)
+            #    - Every pole receives smooth non-zero routing gradient (`2 * alpha^{(2)} - alpha`)!
             l_base = torch.tensor([[1.5], [1.5], [1.5]], dtype=torch.double, requires_grad=True)
-            pole_e = torch.tensor([2.0, 2.0, 2.0, 2.0, 2.0, 6.0, 1.0, 1.0, 1.0], dtype=torch.double, requires_grad=True)
+            pole_e = torch.tensor([2.0, 2.0, 2.0, 2.0, 2.0, 2.0, -2.0, -2.0, -2.0], dtype=torch.double, requires_grad=True)
             pole_rows = torch.tensor([0, 1, 1, 1, 1, 2, 2, 2, 2], dtype=torch.long)
             ind_lw, pole_lw = dec._route_active_poles(pole_e, pole_rows, l_base)
-            # Row 0 (1 pole = 2.0) and Row 1 (4 poles = 2.0) have identical `ind_lw` (`0` Gumbel/LSE `+log M` inflation!):
+            # Row 0 (1 pole = 2.0) and Row 1 (4 poles = 2.0) have identical `ind_lw` (`0` `+log M` inflation!):
             torch.testing.assert_close(ind_lw[0], ind_lw[1], atol=1e-12, rtol=1e-12)
-            # Every single pole (including all non-max poles `1.0` on Row 2!) receives non-zero routing gradient from `ind_lw`:
+            # Row 2 (`[2.0, -2.0, -2.0, -2.0]`) keeps historical dominance (`1 - exp(ind_lw[2]) > 0.57` vs `l_base = 1.5`):
+            self.assertGreater(1.0 - ind_lw[2].exp().item(), 0.57)
             g_pe, = torch.autograd.grad(ind_lw.sum(), (pole_e,))
             self.assertTrue(torch.isfinite(g_pe).all().item())
             self.assertTrue((g_pe[5:].abs() > 1e-4).all().item())
 
-            # 2) Principle A1: Complementary Innovation Subspace — `q_ind_ent` is strictly orthogonal to `same`
-            #    (`<q_ind_ent, same> == 0`) AND completely invariant to direct `Same` perturbations in `history`
-            #    when `ind_history` (`Cross + Peer`) is supplied!
+            # 2) Same-free `ind_history` (`Cross + Peer`): `q_ind_ent` is completely invariant to direct `Same`
+            #    perturbations in `history` when `ind_history` is supplied, without forced hard projection destroying
+            #    co-hemisphere target clusters on `cross_relation`!
             ent = self.ns["spherical_project"](torch.randn(16, 8, dtype=torch.double))
             rel = self.ns["spherical_project"](torch.randn(4, 8, dtype=torch.double))
             sub = ent[[0, 1]]
@@ -1660,7 +1661,6 @@ class EmbeddingTests(unittest.TestCase):
             q_ie_a, _ = dec._inductive_ent_query(ind_base_a, sub, q_rel, ind_h, temp, ctx_a, same=same_v)
             q_ie_b, _ = dec._inductive_ent_query(ind_base_b, sub, q_rel, ind_h, temp, ctx_a, same=same_v)
             torch.testing.assert_close(q_ie_a, q_ie_b, atol=1e-12, rtol=1e-12)
-            torch.testing.assert_close((q_ie_a * same_v).sum(dim=-1), q_ie_a.new_zeros(2), atol=1e-12, rtol=1e-12)
             # And dense `compose_modes` matches sparse `forward` to machine precision under `ind_history`:
             sp_rows = torch.tensor([0, 0, 1], dtype=torch.long)
             sp_sm = ent[[4, 8, 5]]

@@ -986,65 +986,41 @@ class _SparseTargetMultiPoleNLLFn(torch.autograd.Function):
         else:
             grad_same_q = same_q.new_zeros(same_q.shape)
 
-        pole_thr = 0.0 if dt == torch.float64 else 1e-11
         comb_bank = torch.cat((ent_scaled, cand_aux), dim=-1) if has_aux else ent_scaled
         comb_t = comb_bank.T.contiguous()
         qf_all = torch.cat((ind_q, query_aux), dim=-1) if has_aux else ind_q
-        act_b = torch.where(W_base.abs() > pole_thr)[0]
-        n_ab = int(act_b.numel())
         grad_comb_neg = comb_bank.new_zeros(comb_bank.shape)
-        if n_ab > 0:
-            neg_qf_act_parts = []
-            for st in range(0, n_ab, blk):
-                ed = min(st + blk, n_ab)
-                idx_c = act_b[st:ed]
-                qf_c = qf_all[idx_c]
-                wb_c = W_base[idx_c].unsqueeze(-1)
-                pm_i = ((qf_c @ comb_t) - lse_i[idx_c]).exp()
-                neg_qf_act_parts.append((-wb_c) * (pm_i @ comb_bank))
+        if q_n > 0:
+            neg_qf_parts = []
+            for st in range(0, q_n, blk):
+                ed = min(st + blk, q_n)
+                qf_c = qf_all[st:ed]
+                wb_c = W_base[st:ed].unsqueeze(-1)
+                pm_i = ((qf_c @ comb_t) - lse_i[st:ed]).exp()
+                neg_qf_parts.append((-wb_c) * (pm_i @ comb_bank))
                 grad_comb_neg = grad_comb_neg - (pm_i.T @ (wb_c * qf_c))
-            neg_qf_act = (
-                torch.cat(neg_qf_act_parts, dim=0) if len(neg_qf_act_parts) > 1 else neg_qf_act_parts[0]
-            )
-            if n_ab == q_n:
-                if has_aux:
-                    grad_ind_q = grad_ind_q + neg_qf_act[:, :d]
-                    grad_q_aux = grad_q_aux + neg_qf_act[:, d:]
-                else:
-                    grad_ind_q = grad_ind_q + neg_qf_act
-            else:
-                if has_aux:
-                    grad_ind_q = grad_ind_q.index_add(0, act_b, neg_qf_act[:, :d])
-                    grad_q_aux = grad_q_aux.index_add(0, act_b, neg_qf_act[:, d:])
-                else:
-                    grad_ind_q = grad_ind_q.index_add(0, act_b, neg_qf_act)
+            neg_qf = torch.cat(neg_qf_parts, dim=0) if len(neg_qf_parts) > 1 else neg_qf_parts[0]
             if has_aux:
+                grad_ind_q = grad_ind_q + neg_qf[:, :d]
+                grad_q_aux = grad_q_aux + neg_qf[:, d:]
                 grad_ent = grad_ent + grad_comb_neg[:, :d]
                 grad_cand_aux = grad_cand_aux + grad_comb_neg[:, d:]
             else:
+                grad_ind_q = grad_ind_q + neg_qf
                 grad_ent = grad_ent + grad_comb_neg
 
         if n_s > 0:
-            act_s = torch.where(W_pole.abs() > pole_thr)[0]
-            n_as = int(act_s.numel())
-            if n_as > 0:
-                ent_t = ent_scaled.T.contiguous()
-                neg_sq_act_parts = []
-                for st in range(0, n_as, blk):
-                    ed = min(st + blk, n_as)
-                    idx_s = act_s[st:ed]
-                    sq_c = same_q[idx_s]
-                    wp_c = W_pole[idx_s].unsqueeze(-1)
-                    pm_s = ((sq_c @ ent_t) - lse_s[idx_s]).exp()
-                    neg_sq_act_parts.append((-wp_c) * (pm_s @ ent_scaled))
-                    grad_ent = grad_ent - (pm_s.T @ (wp_c * sq_c))
-                neg_sq_act = (
-                    torch.cat(neg_sq_act_parts, dim=0) if len(neg_sq_act_parts) > 1 else neg_sq_act_parts[0]
-                )
-                if n_as == n_s:
-                    grad_same_q = grad_same_q + neg_sq_act
-                else:
-                    grad_same_q = grad_same_q.index_add(0, act_s, neg_sq_act)
+            ent_t = ent_scaled.T.contiguous()
+            neg_sq_parts = []
+            for st in range(0, n_s, blk):
+                ed = min(st + blk, n_s)
+                sq_c = same_q[st:ed]
+                wp_c = W_pole[st:ed].unsqueeze(-1)
+                pm_s = ((sq_c @ ent_t) - lse_s[st:ed]).exp()
+                neg_sq_parts.append((-wp_c) * (pm_s @ ent_scaled))
+                grad_ent = grad_ent - (pm_s.T @ (wp_c * sq_c))
+            neg_sq = torch.cat(neg_sq_parts, dim=0) if len(neg_sq_parts) > 1 else neg_sq_parts[0]
+            grad_same_q = grad_same_q + neg_sq
 
         return (
             grad_ind_q,
