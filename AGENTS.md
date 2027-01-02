@@ -1,67 +1,35 @@
-# QUY TẮC THIẾT KẾ, HIỆN THỰC & THỬ NGHIỆM MÔ HÌNH (RELATE - TKGC)
+# RELATE (TKGC) — MANDATORY RULES
 
-Mọi đề xuất cải tiến, phân tích toán học và hiện thực code trong dự án BẮT BUỘC phải tuân thủ tuyệt đối các quy tắc dưới đây. Bất kỳ giải pháp nào vi phạm dù chỉ một mục đều không được chấp nhận.
+Every architectural proposal, mathematical derivation, code edit, and experiment in this project MUST strictly comply with all rules below without exception.
 
-## 1. Ràng buộc cứng về Cấu hình & Tính Công bằng (Fairness)
-1. **Khóa chặt quy mô biểu diễn:** Giữ cố định `d = 32` (chiều nhúng), `L = 2` (độ dài cửa sổ lịch sử cục bộ), `K = 16` (độ trễ hạt nhân quan hệ toàn cục), `num_same_modes = 128`. Không tăng chiều hay mở rộng cửa sổ để lấy điểm.
-2. **Công bằng tuyệt đối trên cửa sổ cục bộ `L = 2`:** Bộ mã hóa đồ thị cục bộ (R-GCN) chỉ được phép quan sát đúng các lát cắt thời gian trong `[t - L, t - 1]` (tức `[G_{t-2}, G_{t-1}]`). Cấm tuyệt đối việc truy xuất lén các snapshot hoạt động cũ hơn ngoài `[t-2, t-1]` theo từng thực thể để đưa vào nhánh cục bộ (vì vi phạm tính công bằng khi so sánh với các baseline TKGC cùng `L = 2`).
-3. **Tính nhân quả nghiêm ngặt (`< t`):** Mọi phép cập nhật trạng thái, lịch sử sự kiện, thống kê quan hệ và bước lọc đáp án trong huấn luyện/suy luận phải tuân thủ nhân quả nghiêm ngặt (chỉ dùng dữ liệu ở thời điểm `< t`, không rò rỉ thông tin tại `>= t`).
+## 1. Configuration, Causality & Fairness
+1. **Fixed Scale:** Keep `d = 32` (embedding dim), `L = 2` (local window), `K = 16` (global relation lag horizon), and `num_same_modes = 128` fixed. Never inflate dimensions or widen windows for benchmark gains.
+2. **`L = 2` Local Window Fairness:** The local R-GCN encoder may observe ONLY chronological snapshots in `[t - L, t - 1]` (`[G_{t-2}, G_{t-1}]`). Never sneak older active snapshots outside `[t-2, t-1]` per entity into the local branch.
+3. **Strict Causality (`< t`):** Every state update, cached/inverse history lookup, relation statistic, and answer filter must use only timestamps `< t` (zero leakage from `>= t` or target labels). Select checkpoints strictly on validation data.
 
-## 2. Nguyên lý Kiến trúc: Pure Neural Network & Cơ sở Toán học
-4. **Zero Heuristics (Không luật tay):** Không dùng các điều kiện `if-else` gán ghép theo dữ liệu, không áp đặt hằng số/ngưỡng cứng như thể đã biết trước quy luật. Mô hình phải tự học được quy luật từ dữ liệu.
-5. **Không thêm siêu tham số vô căn cứ:** Không tự ý đưa thêm các hệ số điều chỉnh (`lambda`, `alpha`, `tau`, nhiệt độ, hệ số phạt, trọng số pha trộn thủ công...) nếu không được suy ra trực tiếp và bắt buộc từ cơ sở toán học/hình học.
-6. **Không đưa scalar hay thống kê thô làm đầu vào mạng nơ-ron:** Cấm đưa các đại lượng vô hướng hoặc thống kê đếm thô (bậc nút, tần suất xuất hiện, tỷ lệ lặp, khoảng cách thời gian dạng scalar, tổng trọng số...) ghép vào đầu vào của các lớp neural (`nn.Linear` / MLP). Mọi điều biến và cổng phải hoạt động bằng biểu diễn vector trong không gian `R^d` / mặt cầu `S_d`.
-7. **Không chồng chất chuẩn hóa (No Stacked Normalizations):** Không xếp chồng nhiều lớp chuẩn hóa (`LayerNorm`, `L2-norm`, `spherical_project`) nối tiếp nhau gây méo hình học, mất biên độ hoặc tắt đạo hàm trên đa tạp cầu `S_d` (`||x||_2 = sqrt(d)`).
-8. **Không dùng Attention:** Không tự ý thêm các khối Self-Attention / Multi-Head Attention / Cross-Attention vào mô hình.
-9. **Chống Over-engineering & Công thức chắp vá:** Không chắp vá nhiều kỹ thuật/mẹo nhỏ lẻ (`micro-tricks`). Mọi phép toán cộng/trừ/nhân đưa vào kiến trúc phải có ý nghĩa hình học hoặc xác suất rõ ràng, hợp nhất trong một nguyên lý thống nhất thay vì viết công thức ép buộc để đạt mục tiêu cục bộ.
+## 2. Architecture & Mathematical Grounding
+4. **End-to-End Unified Principle:** Fuse structural, temporal, and historical evidence into representations before a single scoring pass (keep gradients flowing end-to-end; avoid post-hoc additive logit patches). Every operation must carry a clear geometric or probabilistic meaning within one unified framework—never patch disconnected micro-tricks.
+5. **Zero Heuristics & Unjustified Knobs:** No data-patched `if-else` rules, hard-coded thresholds, or ad-hoc hyperparameters (`lambda`, `alpha`, `tau`, temperatures, manual mixing weights) unless derived directly from the mathematical formulation.
+6. **Pure Vector Modulations (No Raw Scalars):** Never feed scalar quantities or raw counting statistics (degrees, occurrence counts, repeat ratios, scalar time gaps, weight sums) into `nn.Linear` / MLPs. All gates and modulations must operate on vectors in `R^d` / `S_d`.
+7. **Riemannian Integrity & No Stacked Normalizations:** Do not chain `LayerNorm`, `L2-norm`, and `spherical_project` sequentially on `S_d` (`||x||_2 = sqrt(d)`). Verify base points, tangency, norms, and degenerate cases for all Riemannian operations.
+8. **No Attention Blocks:** Do not add Self-Attention, Multi-Head Attention, or Cross-Attention modules.
 
-## 3. Tiêu chuẩn Sạch về Khởi tạo, Đạo hàm & Mã nguồn PyTorch
-10. **Không khởi tạo bằng 0 (`No Zero-Init Hacks`):** Cấm tự ý dùng `torch.zeros` hoặc `nn.init.zeros_` trên trọng số để "khóa" nhánh mới về bằng baseline lúc đầu huấn luyện.
-11. **Không dùng biểu thức giả `* 0.0` (`No Dummy Autograd Touch`):** Cấm tuyệt đối việc cộng tổng các tham số rồi nhân `0.0` để qua mặt kiểm tra gradient. Mọi tham số được khai báo phải thực sự tham gia vào dòng tính toán có nghĩa; nếu dư thừa phải xóa bỏ hoàn toàn.
-12. **Chuẩn hóa lớp tuyến tính & Phép toán Out-of-place:**
-    - Các lớp `nn.Linear` phải bật `bias=True` và không bóp nghẹt chiều đầu vào dưới `d` (`in_features >= embedding_dim`).
-    - Toàn bộ phép toán trong `forward` phải là out-of-place (không dùng `+=`, `*=`, `.add_()`, gán đè slice tại chỗ) để giữ đồ thị autograd an toàn.
-    - Không dùng `F.linear` rời rạc trên tensor thô thay cho cấu trúc tham số chuẩn của mô hình.
-13. **Không để mã chết / tham số thừa:** Khi thay thế hoặc loại bỏ một cơ chế, phải dọn sạch toàn bộ code, tham số và cấu hình liên quan, không để sót nhánh thừa.
+## 3. PyTorch, Initialization & Code Hygiene
+9. **Clean Initialization & Genuine Gradients:**
+   - **No zero-init hacks:** Never use `torch.zeros` / `nn.init.zeros_` on weights to mute a branch back to a baseline.
+   - **No dummy `* 0.0` autograd touches:** Every declared parameter must genuinely participate in forward computation.
+   - **Zero dead code:** When retiring or replacing a mechanism, delete all associated code, parameters, and config flags, and flag any checkpoint incompatibility.
+10. **Linear Layer Policy & Out-of-Place Ops:**
+    - Standard `nn.Linear` layers must use `bias=True` and `in_features >= d` (explicitly justify any bias-free map, e.g., zero-preserving linear operators).
+    - All tensor operations in `forward` must be strictly out-of-place (no `+=`, `*=`, `.add_()`, or in-place slice writes), and never call raw `F.linear` in place of module/parameter structure.
 
-## 4. Hiệu năng (Tốc độ & VRAM)
-14. **Vector hóa toàn phần & Không rò rỉ bộ nhớ:**
-    - Không dùng vòng lặp Python duyệt qua truy vấn/cực; tránh tách/ghép (`attach/detach`) hoặc cấp phát lặp lại các ma trận lớn `[Q, |V|]` không cần thiết.
-    - Không giữ tham chiếu đồ thị tính toán qua các bước/epoch gây phình `Reserved VRAM`. Mọi thay đổi phải bảo toàn tốc độ huấn luyện/suy luận nhanh và mức tiêu thụ VRAM thấp hiện tại.
+## 4. Throughput, VRAM & Engineering
+11. **Full Vectorization & Bounded Memory:** Follow the [project layout](README.md). Avoid Python loops over queries/poles, `attach/detach` churn, dense `[Q, |V|]` allocations, unnecessary GPU-CPU syncs, and graph references retained across steps/epochs (`Reserved VRAM` leaks).
+12. **Verification Discipline:** Run `python3 -m unittest discover -s tests` from `TKGC/`, verify gradient coverage and numerical equivalence after refactors, preserve model/optimizer state during read-only diagnostics, and restart the kernel for notebook checks. Clearly report what was verified vs. untested.
 
-## 5. Quy trình Nghiên cứu, Thử nghiệm & Thảo luận
-15. **Tư duy phản biện khoa học (Devil's Advocate):** Khi thảo luận giả thuyết (của người dùng hoặc của agent), phải phân tích theo hướng **phản biện thẳng thắn**, chỉ ra lỗ hổng toán học, nguy cơ lệch phân phối hoặc đánh đổi ngầm, không hùa theo ủng hộ một chiều và không đập bỏ toàn bộ hướng tiếp cận hiện tại một cách tùy tiện.
-16. **Chỉ thử nghiệm trên bản nhỏ & Dừng sau tối đa 2 lần chạy:**
-    - Mọi kiểm chứng thực nghiệm ban đầu chỉ được chạy trên tập dữ liệu nhỏ / sub-TKG nhỏ (chạy nhanh), không tự ý chạy benchmark lớn tốn thời gian khi chưa được yêu cầu.
-    - **Giới hạn tối đa 2 lần thử nghiệm:** Nếu sau tối đa 2 lần chạy thử nhỏ mà phát hiện lỗi, mâu thuẫn giả thuyết hoặc sự đánh đổi giữa các chế độ (`repeat` vs `inductive / unseen`), BẮT BUỘC **dừng lại ngay**, không sửa repo và không lặp thí nghiệm thử–sai liên tục; phải báo cáo trung thực số liệu và mổ xẻ nguyên nhân để thảo luận trước.
-
-17. **Giới hạn số phương án:** Khi đề xuất giải pháp, chỉ trình bày từ 1 đến 3 phương án tốt nhất.
-
----
-
-Các hướng dẫn bổ sung bên dưới chỉ áp dụng khi phù hợp với 17 quy tắc bắt buộc ở trên.
-
-# RELATE research guidelines
-
-## Research freedom
-
-Respect the user's constraints for each task. Treat the [current architecture](docs/report.md) as a baseline. Propose simpler or novel alternatives, state a testable hypothesis, and isolate changes where possible. Keep unrelated behavior stable.
-
-## Design defaults
-
-- Learn end to end. Fuse structural, temporal, and historical evidence into representations before a single scoring pass. Keep gradients flowing from prediction loss through the encoder. Avoid Facet and additive corrections to prediction logits. ConvTransE and PredictionNLL are replaceable.
-- Prefer learned vector interactions and biased neural layers. Avoid heuristics, embedding concatenation, scalar or summary-statistic input features, redundant normalization, and unjustified hyperparameters. Explain exceptions, such as bias-free maps that preserve zero input.
-- For Riemannian operations, check base points, tangency, norms, and degenerate cases.
-
-## Scientific integrity
-
-- Use only history strictly before the target time, including cached and inverse events. Keep target labels out of inference. Select checkpoints on validation data when available.
-- Compare identical query populations and filtering rules. Report coverage, missing groups, uncertainty, and reproducibility details. For full evaluations, include filtered MRR, Hits@k, regime counts and metrics, and Macro-MRR.
-- Prefer forward tensors. Verify reconstructions numerically. Preserve model state, gradients, and optimizer behavior during diagnostics.
-- Write precisely. Distinguish hypotheses, proofs, and observations. Label schematics and disclose sample selection. Never distort measurements.
-
-## Engineering
-
-Follow the [project layout](README.md). Prefer batched operations. Profile GPU synchronization and copies before optimizing. Check output equivalence after refactors and flag checkpoint incompatibilities.
-
-Run relevant tests from the repository root. Use `python3 -m unittest discover -s tests` for the full suite. Check gradients after model changes and restart the kernel for notebook checks. Report what was verified and what remains untested.
+## 5. Research Workflow & Evaluation Standards
+13. **Critical Scientific Analysis (Devil's Advocate):** Analyze user and agent hypotheses candidly—exposing mathematical flaws, distributional skew, or hidden trade-offs—without uncritical agreement or arbitrary dismissal of the [baseline architecture](docs/report.md). Distinguish hypotheses, proofs, and observations; never distort measurements.
+14. **Evaluation Integrity:** Compare identical query populations and filtering rules. For full evaluations, report filtered MRR, Hits@k, per-regime counts and metrics, Macro-MRR, coverage, and reproducibility details.
+15. **Small Sub-TKG Experiments & 2-Run Hard Cap:** Run initial empirical checks ONLY on small splits or compact sub-TKGs (never launch full benchmarks unprompted). **Stop after at most 2 runs** if an error, contradiction, or `repeat` vs. `inductive / unseen` trade-off appears—do not enter a trial-and-error patching loop; report exact metrics and root-cause analysis first.
+16. **Concise Proposals (1–3 Options):** Present at most 1 to 3 strongest options when proposing solutions.
+17. **Claim-Bounded Critique & Acceptance Stopping Rule:** Use critical analysis (Rule 13) strictly to verify mathematical soundness and protect the paper's **core claims**—never to expand the problem scope indefinitely. Once a solution is mathematically unified, complies with Rules 1–16, and resolves the core claims, **accept it and stop** rather than adding branches to eliminate natural boundary trade-offs (which belong in *Limitations*).

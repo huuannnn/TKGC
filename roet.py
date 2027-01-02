@@ -71,13 +71,12 @@ class _OrthogonalTransportFn(torch.autograd.Function):
             v = _reflect(_reflect(v, src_e), bis_e)
 
         n, d = v.shape
-        stages = cos.size(1)
-        for bit in range(stages):
+        for bit, (c_b, s_b) in enumerate(zip(c_exp.unbind(1), s_exp.unbind(1))):
             stride = 1 << bit
             shape = (n, d // (2 * stride), stride)
             u, w = v.reshape(n, shape[1], 2, stride).unbind(2)
-            cb = c_exp[:, bit].reshape(shape)
-            sb = s_exp[:, bit].reshape(shape)
+            cb = c_b.reshape(shape)
+            sb = s_b.reshape(shape)
             v = torch.stack((cb * u - sb * w, sb * u + cb * w), 2).reshape(n, d)
 
         v_rot = v
@@ -119,32 +118,35 @@ class _OrthogonalTransportFn(torch.autograd.Function):
             g_mid_out, g_src_2 = _reflect_bwd(v_mid_out, src_e, g)
             g, g_bis_2 = _reflect_bwd(v_cur, bis_e, g_mid_out)
 
-        c_exp = cos.index_select(0, reuse) if has_reuse else cos
-        s_exp = sin.index_select(0, reuse) if has_reuse else sin
-        g_cos_parts = []
-        g_sin_parts = []
+        c_stages = (cos.index_select(0, reuse) if has_reuse else cos).unbind(1)
+        s_stages = (sin.index_select(0, reuse) if has_reuse else sin).unbind(1)
+        gc_parts = [None] * stages
+        gs_parts = [None] * stages
         for bit in range(stages - 1, -1, -1):
             stride = 1 << bit
             shape = (n, d // (2 * stride), stride)
             y0, y1 = v_cur.reshape(n, shape[1], 2, stride).unbind(2)
             gy0, gy1 = g.reshape(n, shape[1], 2, stride).unbind(2)
-            cb = c_exp[:, bit].reshape(shape)
-            sb = s_exp[:, bit].reshape(shape)
+            cb = c_stages[bit].reshape(shape)
+            sb = s_stages[bit].reshape(shape)
             u = cb * y0 + sb * y1
             w = -sb * y0 + cb * y1
             v_cur = torch.stack((u, w), 2).reshape(n, d)
-            gc_b = (gy0 * u + gy1 * w).reshape(n, d // 2)
-            gs_b = (gy1 * u - gy0 * w).reshape(n, d // 2)
-            if has_reuse:
-                gc = cos.new_zeros((cos.size(0), d // 2)).index_add(0, reuse, gc_b)
-                gs = sin.new_zeros((sin.size(0), d // 2)).index_add(0, reuse, gs_b)
-            else:
-                gc, gs = gc_b, gs_b
-            g_cos_parts.append(gc)
-            g_sin_parts.append(gs)
+            gc_parts[bit] = (gy0 * u + gy1 * w).reshape(n, d // 2)
+            gs_parts[bit] = (gy1 * u - gy0 * w).reshape(n, d // 2)
             gu = cb * gy0 + sb * gy1
             gw = -sb * gy0 + cb * gy1
             g = torch.stack((gu, gw), 2).reshape(n, d)
+
+        gc_all = torch.stack(gc_parts, dim=1)
+        gs_all = torch.stack(gs_parts, dim=1)
+        if has_reuse:
+            gcs_acc = cos.new_zeros((cos.size(0), 2 * stages, d // 2)).index_add(
+                0, reuse, torch.cat((gc_all, gs_all), dim=1)
+            )
+            g_cos, g_sin = gcs_acc[:, :stages], gcs_acc[:, stages:]
+        else:
+            g_cos, g_sin = gc_all, gs_all
 
         if has_frame:
             v_mid_in = _reflect(v_cur, bis_e)
@@ -154,16 +156,16 @@ class _OrthogonalTransportFn(torch.autograd.Function):
             g_src_tot = g_src_1 + g_src_2
             g_bis_tot = g_bis_1 + g_bis_2
             if has_reuse:
-                g_source = source.new_zeros(source.shape).index_add(0, reuse, g_src_tot)
-                g_bisector = bisector.new_zeros(bisector.shape).index_add(0, reuse, g_bis_tot)
+                gsb_acc = source.new_zeros((source.size(0), 2 * d)).index_add(
+                    0, reuse, torch.cat((g_src_tot, g_bis_tot), dim=1)
+                )
+                g_source, g_bisector = gsb_acc[:, :d], gsb_acc[:, d:]
             else:
                 g_source, g_bisector = g_src_tot, g_bis_tot
         else:
             g_source = None
             g_bisector = None
 
-        g_cos = torch.stack(g_cos_parts[::-1], dim=1)
-        g_sin = torch.stack(g_sin_parts[::-1], dim=1)
         return g.to(ctx.h_dtype), g_cos, g_sin, g_source, g_bisector, None
 
 
@@ -250,7 +252,7 @@ class EvidencePaths:
 
     def apply(self, h, coeff, reuse=None):
         # `_OrthogonalTransportFn` reconstructs stage inputs via analytical orthogonal inverse in O(1) memory (`0` checkpoint recomputation!).
-        block = 65536
+        block = 131072
         if reuse is None or len(h) <= block:
             return self.operator.transport(h, coeff, reuse)
         parts = []
@@ -261,7 +263,7 @@ class EvidencePaths:
 
     def reduce(self, table, src, coeff, reuse, weights, dest, size):
         """Apply the last rotation and scatter without a full path × d table."""
-        block = 65536
+        block = 131072
         out = table.new_zeros(size, table.size(-1))
         for start in range(0, len(src), block):
             span = slice(start, start + block)
