@@ -114,7 +114,13 @@ class TransportTests(unittest.TestCase):
         rel_q = (self.r @ comp.query_relation).tanh()
         obj_q = ent @ comp.triple_obj_proj
         def event(role, target, shared=False):
-            pre = obj[target] + rel[role] + tau[role]
+            pre = (
+                obj[target]
+                + rel[role]
+                + tau[role]
+                + (psi_slots[role, 0] @ comp.clock_last_proj)
+                + (psi_slots[role, 0] @ comp.clock_surv_proj)
+            )
             return torch.nn.functional.gelu(pre + (tau[role] @ comp.clock_lso_proj) if shared else pre)
 
         def edge_l(u_s, role, target, shared=False):

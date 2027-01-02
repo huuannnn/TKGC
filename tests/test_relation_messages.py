@@ -65,9 +65,14 @@ class EmbeddingTests(unittest.TestCase):
             1.3 * psi_s[0, 0],
             torch.zeros_like(psi_s[0, 0]),
         ))
+        surv_v = torch.stack((
+            psi_s[0, 0] + psi_s[0, 1],
+            psi_s[0, 1],
+        ))
+        last_v = torch.stack((psi_s[0, 1], psi_s[0, 1]))
         x = F.gelu(
             m.event_object(dst) + m.event_relation(self.rel[0])
-            + tau + (lso @ m.clock_lso_proj)
+            + tau + (last_v @ m.clock_last_proj) + (surv_v @ m.clock_surv_proj) + (lso @ m.clock_lso_proj)
         )
         pair_vec_0 = (self.ent[0] @ m.query_subject) * (self.rel[0] @ m.query_relation).tanh()
         struct_c = (pair_vec_0 * (dst @ m.triple_obj_proj)).sum(dim=-1, keepdim=True) / (8.0 ** 0.5)
@@ -91,8 +96,10 @@ class EmbeddingTests(unittest.TestCase):
         psi_s = m._slot_clock_vectors(2, fast_r, slow_r)
         t_lag = psi_s[2, 0]
         tau = 2.0 * t_lag
+        surv_024 = -psi_s[2, 1]
         x = F.gelu(
-            m.event_object(self.ent[4]) + m.event_relation(self.rel[2]) + tau
+            m.event_object(self.ent[4]) + m.event_relation(self.rel[2])
+            + tau + (t_lag @ m.clock_last_proj) + (surv_024 @ m.clock_surv_proj)
         )
         had_20 = m._rel_pair_hadamard(self.rel, torch.tensor([2]), torch.tensor([0]), torch.tensor([0]))
         msg = m.relation_message(had_20)[0]
@@ -145,6 +152,8 @@ class EmbeddingTests(unittest.TestCase):
             if m.clock_periodic_proj is not None:
                 m.clock_periodic_proj.zero_()
             m.clock_lso_proj.zero_()
+            m.clock_surv_proj.zero_()
+            m.clock_last_proj.zero_()
             m.triple_obj_proj.zero_()
         graphs = [self.snap, snapshot([(0, 0, 1), (0, 0, 4)])]
         dst = self.ent[[1, 4]]
@@ -320,7 +329,7 @@ class EmbeddingTests(unittest.TestCase):
         dyn, aux = ratk(rel, [early, late], entity_state=ent)
         comp_full = self.ns["InductiveRepresentationComposer"](4, 8, max_history_len=2).double().eval()
         # Test both unified RATK-provided clock path and standalone fallback retention path:
-        _, _, per_tbl = ratk.slot_clock_table(rel, horizon=2)
+        per_tbl = ratk.periodic_clock_table(rel, horizon=2)
         enc_ratk = comp_full(
             ent, dyn, kernel, [early, late], self.pairs,
             relation_delta=aux["relation_delta"], use_object_memory=True, return_encoding=True,
@@ -378,7 +387,9 @@ class EmbeddingTests(unittest.TestCase):
         obj_q = self.ent @ m.triple_obj_proj
         def triple_l_edge(u_id, j_id, o_id, shared_partners):
             lso_v = (tau_1[j_id] @ m.clock_lso_proj) if shared_partners else torch.zeros_like(tau_1[j_id])
-            c_v = F.gelu(m.event_object(self.ent[o_id]) + m.event_relation(self.rel[j_id]) + tau_1[j_id] + lso_v)
+            last_v = psi_s[j_id, 0] @ m.clock_last_proj
+            surv_v = psi_s[j_id, 0] @ m.clock_surv_proj
+            c_v = F.gelu(m.event_object(self.ent[o_id]) + m.event_relation(self.rel[j_id]) + tau_1[j_id] + last_v + surv_v + lso_v)
             sc = ((sub_q[u_id] * rel_q[j_id]) * obj_q[o_id]).sum(-1, keepdim=True) / (8.0 ** 0.5)
             return m._edge_log_conductance(c_v, self.ent.new_zeros((1,)), sc)[0]
         l_015 = triple_l_edge(0, 1, 5, True)
@@ -511,7 +522,7 @@ class EmbeddingTests(unittest.TestCase):
         _, rel_full, _, aux_enc = model.encode_history([snap_inv], [1], 2, [snap_inv], [1])
         ratk_periodic_tbl = None
         if model.ratk is not None:
-            _, _, ratk_periodic_tbl = model.ratk.slot_clock_table(
+            ratk_periodic_tbl = model.ratk.periodic_clock_table(
                 aux_enc["base_rel_state"], lags=aux_enc.get("kernel_delta"), horizon=1
             )
         enc_dense = model.inductive_composer(
@@ -1504,11 +1515,15 @@ class EmbeddingTests(unittest.TestCase):
             clock_roet_params = (
                 comp.clock_short_proj,
                 comp.clock_long_proj,
+                comp.clock_surv_proj,
+                comp.clock_last_proj,
                 *comp.fallback_long_retention.parameters(),
                 *comp.fallback_short_fraction.parameters(),
                 *comp.edge_conductance.parameters(),
                 *comp.rel_transition_logit.parameters(),
                 *comp.uni_ev_query.parameters(),
+                *comp.traj_query_rel.parameters(),
+                comp.traj_query_act,
                 comp.uni_ev_fuse,
             )
             grads_b = torch.autograd.grad(loss_g, clock_roet_params)
@@ -1524,29 +1539,28 @@ class EmbeddingTests(unittest.TestCase):
                 embedding_dim=8, rank_factor=4, num_same_modes=6, dropout=0.0
             ).double().eval()
 
-            # 1) Entmax-1.5 sparse pole routing + Rényi-2 self-weighted survival routing (`LSE(2*xi) - LSE(xi)`):
+            # 1) Exponential `softmax` + Rényi-2 self-weighted survival routing (`LSE(2*xi) - LSE(xi)`):
             #    - Multiplicity-invariant on uniform noise (`[c]` vs `[c, c, c, c]` yield identical `ind_lw`!)
-            #    - Immune to negative tail-drag (`[2.0, -3.0, -3.0, -3.0]` zeroes out dead tail poles via entmax-1.5!)
+            #    - Immune to negative tail-drag (`[2.0, -3.0, -3.0, -3.0]` keeps `ind_lw` close to `2.0` instead of averaging down!)
+            #    - Preserves sharp exponential top-1 vs top-2 odds `exp(Delta z)` and keeps 100% of candidate poles differentiable!
             l_base = torch.tensor([[1.5], [1.5], [1.5], [1.5]], dtype=torch.double, requires_grad=True)
             pole_e = torch.tensor(
                 [2.0, 2.0, 2.0, 2.0, 2.0, 2.0, -3.0, -3.0, -3.0, 3.0, 2.6, -1.0],
                 dtype=torch.double, requires_grad=True,
             )
             pole_rows = torch.tensor([0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3], dtype=torch.long)
-            alpha, e_pool, _ = dec._sparse_entmax15(pole_e, pole_rows, 4)
-            ind_lw, pole_lw_kept, keep_idx = dec._route_active_poles(pole_e, pole_rows, l_base)
+            ind_lw, pole_lw, log_alpha = dec._route_active_poles(pole_e, pole_rows, l_base)
             # Row 0 (1 pole = 2.0) and Row 1 (4 poles = 2.0) have identical `ind_lw` (`0` `+log M` inflation!):
             torch.testing.assert_close(ind_lw[0], ind_lw[1], atol=1e-12, rtol=1e-12)
-            # Row 2 (`[2.0, -3.0, -3.0, -3.0]`) completely prunes the `-3.0` tail (`ind_lw[2] == ind_lw[0]` to machine precision!):
-            torch.testing.assert_close(ind_lw[2], ind_lw[0], atol=1e-12, rtol=1e-12)
-            # Every query group sums `alpha` to 1.0, dead tail poles are strictly 0.0, and active support poles receive finite non-zero gradients:
-            alpha_sum = torch.zeros(4, dtype=torch.double).index_add(0, pole_rows, alpha)
+            # Row 2 (`[2.0, -3.0, -3.0, -3.0]`) resists negative tail drag (`l_pool > 1.97`, `pi_H > 0.61` vs `1.5` base):
+            self.assertLess((ind_lw[2] - ind_lw[0]).abs().item(), 0.02)
+            # Every query group sums `alpha` to 1.0 and keeps strictly positive weights & non-zero gradients on all poles:
+            alpha_sum = torch.zeros(4, dtype=torch.double).index_add(0, pole_rows, log_alpha.exp())
             torch.testing.assert_close(alpha_sum, torch.ones(4, dtype=torch.double), atol=1e-12, rtol=1e-12)
-            self.assertTrue((alpha[6:9] == 0.0).all().item())
-            probe_kept = torch.linspace(0.1, 1.2, 12, dtype=torch.double)[keep_idx]
-            g_pe, = torch.autograd.grad((ind_lw.sum() + (pole_lw_kept * probe_kept).sum()), (pole_e,))
+            self.assertTrue((log_alpha.exp() > 0.0).all().item())
+            g_pe, = torch.autograd.grad((ind_lw.sum() + (pole_lw * torch.linspace(0.1, 1.2, 12, dtype=torch.double)).sum()), (pole_e,))
             self.assertTrue(torch.isfinite(g_pe).all().item())
-            self.assertGreater(g_pe.abs().sum().item(), 0.0)
+            self.assertTrue((g_pe.abs() > 0.0).all().item())
 
             # 2) Same-free `ind_history` (`Cross + Peer`) vMF `Field` + `U_o` entity-shared sparse `Poles`:
             #    Verify dense `same_modes`, 4-tuple `sparse_poles`, and 6-tuple `U_o`-shared `sparse_poles` match
@@ -1606,7 +1620,7 @@ class EmbeddingTests(unittest.TestCase):
             torch.testing.assert_close(sc_sp6, sc_dn, atol=1e-12, rtol=1e-12)
 
             probe_go = torch.randn_like(sc_dn)
-            p_check = (dec.same_query_scale.weight, dec.uni_base_ctx.weight, dec.same_value_scale, dec.uni_pole_ev_scale)
+            p_check = (dec.same_query_scale.weight, dec.pole_ctx_energy.weight, dec.same_value_scale, dec.uni_pole_ev_scale)
             g6 = torch.autograd.grad((sc_sp6 * probe_go).sum(), (ent_g1, ev_g1, *p_check))
             g4 = torch.autograd.grad((sc_sp4 * probe_go).sum(), (ent_g2, ev_g2, *p_check))
             gd = torch.autograd.grad((sc_dn * probe_go).sum(), (ent_g3, ev_g3, *p_check))
@@ -1652,6 +1666,35 @@ class EmbeddingTests(unittest.TestCase):
                 and n.func.attr in ("item", "tolist", "cpu", "numpy")
             ]
             self.assertEqual(forbidden_syncs, [])
+
+    def test_latest_ratk_clock_boundary_and_mass_decoupled_pole_evidence(self):
+        comp = self.ns["InductiveRepresentationComposer"](4, 8, max_history_len=4).double().eval()
+        fast_r, slow_r, _ = comp.resolve_clock_rates(self.rel)
+        psi_slots = comp._slot_clock_vectors(4, fast_r, slow_r)
+        psi_gap_h = comp._clock_vector_at_gap(
+            torch.arange(4, device=self.rel.device),
+            torch.full((4,), 4.0, device=self.rel.device, dtype=self.rel.dtype),
+            4, fast_r, slow_r,
+        )
+        # Exact boundary agreement between oldest in-window slot `0` (`delta = H`) and `_clock_vector_at_gap(H)`:
+        torch.testing.assert_close(psi_slots[:, 0], psi_gap_h, atol=1e-13, rtol=1e-13)
+
+        # Identical candidate embeddings (`ent_eq[1] == ent_eq[2]`), both absent at `t-1` (`slot 3`),
+        # with tiny kernel mass `1e-6` (`u_log_m ~ -14`): `pole_evidence` preserves O(1) norm (zero `exp(u_log_m)` collapse!)
+        # and distinguishes `last_slot = 2` (`t-2`) from `last_slot = 0` (`t-4`) purely via the RATK clock trajectory:
+        ent_eq = self.ent.clone()
+        ent_eq = ent_eq.index_copy(0, torch.tensor([2]), ent_eq[1:2])
+        snaps = [snapshot([(0, 0, 2)]), snapshot([]), snapshot([(0, 0, 1)]), snapshot([])]
+        tiny_log_k = torch.full((4, 4), -13.8, dtype=torch.double)
+        enc = comp(
+            ent_eq, self.rel, tiny_log_k, snaps, torch.tensor([[0, 0]]),
+            relation_delta=torch.zeros_like(self.rel), return_encoding=True,
+        )
+        ev0, ev1 = enc.pole_evidence[0, 0], enc.pole_evidence[0, 1]
+        self.assertGreater(ev0.norm().item(), 0.1)
+        self.assertGreater(ev1.norm().item(), 0.1)
+        self.assertFalse(torch.allclose(ev0, ev1))
+
 
 
 
