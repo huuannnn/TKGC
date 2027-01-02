@@ -1626,22 +1626,29 @@ class EmbeddingTests(unittest.TestCase):
                 embedding_dim=8, rank_factor=4, num_same_modes=6, dropout=0.0
             ).double().eval()
 
-            # 1) Option 1: Rényi-2 self-weighted survival routing `l_pool = LSE(2 xi) - LSE(xi)`:
+            # 1) Direction B: Closed-form Differentiable `1.5-entmax` survival routing:
             #    - Multiplicity-invariant on uniform noise (`[c]` vs `[c, c, c, c]` yield identical `ind_lw`!)
-            #    - Immune to negative tail-drag (`[2.0]` + 50 weak Peer poles `[-2.0]` retains strong positive
-            #      historical energy `> +1.35`, unlike linear mean `sum alpha_j xi_j -> +0.08`!)
-            #    - Every pole receives smooth non-zero routing gradient (`2 * alpha^{(2)} - alpha`)!
-            l_base = torch.tensor([[1.5], [1.5], [1.5]], dtype=torch.double, requires_grad=True)
-            pole_e = torch.tensor([2.0, 2.0, 2.0, 2.0, 2.0, 2.0, -2.0, -2.0, -2.0], dtype=torch.double, requires_grad=True)
-            pole_rows = torch.tensor([0, 1, 1, 1, 1, 2, 2, 2, 2], dtype=torch.long)
-            ind_lw, pole_lw = dec._route_active_poles(pole_e, pole_rows, l_base)
+            #    - Exact `alpha_j == 0` pruning on tail noise (`[2.0, -2.0, -2.0, -2.0]` assigns exact `alpha = [1, 0, 0, 0]`,
+            #      keeping `keep_idx.numel() == 1` instead of 4 AND `100%` un-diluted weight on the `2.0` Same/Cross pole!)
+            #    - Smooth C^1 gradients on active multi-pole support (`[3.0, 2.6, -1.0]` keeps 2 active poles with exact gradients!)
+            l_base = torch.tensor([[1.5], [1.5], [1.5], [1.5]], dtype=torch.double, requires_grad=True)
+            pole_e = torch.tensor(
+                [2.0, 2.0, 2.0, 2.0, 2.0, 2.0, -2.0, -2.0, -2.0, 3.0, 2.6, -1.0],
+                dtype=torch.double, requires_grad=True,
+            )
+            pole_rows = torch.tensor([0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3], dtype=torch.long)
+            ind_lw, pole_lw, keep_idx = dec._route_active_poles(pole_e, pole_rows, l_base)
             # Row 0 (1 pole = 2.0) and Row 1 (4 poles = 2.0) have identical `ind_lw` (`0` `+log M` inflation!):
             torch.testing.assert_close(ind_lw[0], ind_lw[1], atol=1e-12, rtol=1e-12)
-            # Row 2 (`[2.0, -2.0, -2.0, -2.0]`) keeps historical dominance (`1 - exp(ind_lw[2]) > 0.57` vs `l_base = 1.5`):
-            self.assertGreater(1.0 - ind_lw[2].exp().item(), 0.57)
-            g_pe, = torch.autograd.grad(ind_lw.sum(), (pole_e,))
+            # Row 2 (`[2.0, -2.0, -2.0, -2.0]`) prunes all 3 negative tail poles (`alpha == 0`) so `ind_lw[2] == ind_lw[0]`!
+            torch.testing.assert_close(ind_lw[2], ind_lw[0], atol=1e-12, rtol=1e-12)
+            self.assertEqual(keep_idx.tolist(), [0, 1, 2, 3, 4, 5, 9, 10])
+            g_pe, = torch.autograd.grad((ind_lw.sum() + pole_lw[-1]), (pole_e,))
             self.assertTrue(torch.isfinite(g_pe).all().item())
-            self.assertTrue((g_pe[5:].abs() > 1e-4).all().item())
+            # Active poles `[3.0, 2.6]` on Row 3 receive smooth non-zero gradients, while pruned `-1.0` has exact 0:
+            self.assertGreater(g_pe[9].abs().item(), 1e-3)
+            self.assertGreater(g_pe[10].abs().item(), 1e-3)
+            self.assertEqual(g_pe[11].item(), 0.0)
 
             # 2) Same-free `ind_history` (`Cross + Peer`): `q_ind_ent` is completely invariant to direct `Same`
             #    perturbations in `history` when `ind_history` is supplied, without forced hard projection destroying

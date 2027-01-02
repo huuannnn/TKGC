@@ -556,67 +556,51 @@ def eval_query_tiled_mixture(
     pole_block: int,
     dtype: torch.dtype,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Zero-sync shape-only pole-chunked vMF log-mixture eliminating narrow column slicing when `|U_q|` is large.
+    """Zero-sync bounded-VRAM vMF log-mixture evaluation over active historical poles.
 
-    Evaluates poles in uniform shape-determined slices of `<= pole_block` poles directly against the full
-    `[d, |V|]` entity bank (`0` `.item()` / `.tolist()` host reads, `0` per-query degree syncs, `0` `200+`
-    narrow column `scatter_reduce` passes or `dim=1` `torch.cat`), accumulating a single `[n_rows, |V|]`
-    streaming `(peak, mass)` log-sum-exp state across pole chunks.
+    Computes `norm_i` and `norm_s` in `pole_block` slices (`<= 64 MiB` peak temporary buffer) and reduces
+    candidate columns via `mixture_tiles` (`0` `.item()` / `.tolist()` host reads, `0` repeated full-width
+    `[Q, |V|]` allocations — keeping Val/Test Peak VRAM `< 0.9 GB` while `1.5-entmax` active pole pruning
+    keeps `len(sq)` compact so `width` covers wide entity tiles in just a few dense GEMMs!).
     """
     n_ind = int(iq.size(0))
     n_same = int(sq.size(0))
     v_num = int(bank_i.size(1))
     blk = max(1, int(pole_block))
 
-    peak = iq.new_full((n_rows, v_num), -torch.inf)
-    mass = peak.new_zeros((n_rows, v_num))
-    norm_i_parts = []
-    norm_s_parts = []
+    raw = None
+    if max(n_ind + n_same, n_rows) <= blk:
+        raw_i = iq @ bank_i
+        norm_i = torch.logsumexp(raw_i, dim=1, keepdim=True)
+        if n_same > 0:
+            raw_s = sq @ bank_s
+            norm_s = torch.logsumexp(raw_s, dim=1, keepdim=True)
+        else:
+            raw_s = iq.new_empty((0, v_num))
+            norm_s = iq.new_empty((0, 1))
+        raw = (raw_i, raw_s)
+    else:
+        norm_i = (
+            torch.cat([torch.logsumexp(p @ bank_i, dim=1, keepdim=True) for p in iq.split(blk)], dim=0)
+            if n_ind > 0
+            else iq.new_empty((0, 1))
+        )
+        norm_s = (
+            torch.cat([torch.logsumexp(p @ bank_s, dim=1, keepdim=True) for p in sq.split(blk)], dim=0)
+            if n_same > 0
+            else iq.new_empty((0, 1))
+        )
 
-    def _accumulate_pole_chunks(
-        q_mat: torch.Tensor,
-        w_vec: torch.Tensor,
-        r_vec: torch.Tensor,
-        bank: torch.Tensor,
-        norm_parts: list[torch.Tensor],
-        cur_peak: torch.Tensor,
-        cur_mass: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        n_p = int(q_mat.size(0))
-        for st in range(0, n_p, blk):
-            ed = min(st + blk, n_p)
-            raw_c = q_mat[st:ed] @ bank
-            lse_c = torch.logsumexp(raw_c, dim=1, keepdim=True)
-            norm_parts.append(lse_c)
-            logp_c = raw_c + (w_vec[st:ed, None] - lse_c)
-            del raw_c
-            r_c = r_vec[st:ed]
-            new_peak = cur_peak.scatter_reduce(
-                0, r_c[:, None].expand_as(logp_c), logp_c, reduce="amax", include_self=True
-            )
-            has_old = torch.isfinite(cur_peak)
-            rescale = torch.where(has_old, (cur_peak - new_peak).exp(), torch.zeros_like(cur_mass))
-            cur_mass = (cur_mass * rescale).index_add(0, r_c, (logp_c - new_peak[r_c]).exp())
-            del logp_c, rescale
-            cur_peak = new_peak
-        return cur_peak, cur_mass
-
-    if n_ind > 0:
-        peak, mass = _accumulate_pole_chunks(iq, iw, ir, bank_i, norm_i_parts, peak, mass)
-    if n_same > 0:
-        peak, mass = _accumulate_pole_chunks(sq, sw, sr, bank_s, norm_s_parts, peak, mass)
-
-    norm_i = (
-        torch.cat(norm_i_parts, dim=0)
-        if len(norm_i_parts) > 1
-        else (norm_i_parts[0] if norm_i_parts else iq.new_empty((0, 1)))
-    )
-    norm_s = (
-        torch.cat(norm_s_parts, dim=0)
-        if len(norm_s_parts) > 1
-        else (norm_s_parts[0] if norm_s_parts else iq.new_empty((0, 1)))
-    )
-    return peak.to(dtype) + mass.to(dtype).log(), norm_i, norm_s
+    parts = [
+        tile
+        for _, tile in mixture_tiles(
+            iq, iw, ir, bank_i, norm_i,
+            sq, sw, sr, bank_s, norm_s,
+            n_rows, blk * v_num, dtype, raw,
+        )
+    ]
+    out = torch.cat(parts, dim=1) if len(parts) > 1 else parts[0]
+    return out, norm_i, norm_s
 
 
 class _SparseTargetMultiPoleNLLFn(torch.autograd.Function):

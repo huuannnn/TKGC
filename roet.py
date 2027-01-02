@@ -2,7 +2,6 @@
 import torch
 from torch import nn
 from torch.nn import functional as F
-from torch.utils.checkpoint import checkpoint
 
 
 def _unit(axis):
@@ -55,6 +54,119 @@ def _rotate(h, cos, sin, reuse=None):
     return h
 
 
+class _OrthogonalTransportFn(torch.autograd.Function):
+    """Reversible O(1)-activation-memory autograd operator for `Q^T B(Theta) Q h` (`0` checkpoint recomputation)."""
+
+    @staticmethod
+    def forward(ctx, h, cos, sin, source, bisector, reuse):
+        has_frame = source is not None
+        has_reuse = reuse is not None
+        work = cos.dtype
+        v = h.to(work)
+        c_exp = cos.index_select(0, reuse) if has_reuse else cos
+        s_exp = sin.index_select(0, reuse) if has_reuse else sin
+        if has_frame:
+            src_e = source.index_select(0, reuse) if has_reuse else source
+            bis_e = bisector.index_select(0, reuse) if has_reuse else bisector
+            v = _reflect(_reflect(v, src_e), bis_e)
+
+        n, d = v.shape
+        stages = cos.size(1)
+        for bit in range(stages):
+            stride = 1 << bit
+            shape = (n, d // (2 * stride), stride)
+            u, w = v.reshape(n, shape[1], 2, stride).unbind(2)
+            cb = c_exp[:, bit].reshape(shape)
+            sb = s_exp[:, bit].reshape(shape)
+            v = torch.stack((cb * u - sb * w, sb * u + cb * w), 2).reshape(n, d)
+
+        v_rot = v
+        out = _reflect(_reflect(v_rot, bis_e), src_e) if has_frame else v_rot
+
+        empty = h.new_empty(0)
+        empty_idx = torch.empty(0, dtype=torch.long, device=h.device)
+        ctx.has_frame = has_frame
+        ctx.has_reuse = has_reuse
+        ctx.h_dtype = h.dtype
+        ctx.save_for_backward(
+            v_rot,
+            cos,
+            sin,
+            source if has_frame else empty,
+            bisector if has_frame else empty,
+            reuse if has_reuse else empty_idx,
+        )
+        return out.to(h.dtype)
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        v_cur, cos, sin, source, bisector, reuse = ctx.saved_tensors
+        has_frame = ctx.has_frame
+        has_reuse = ctx.has_reuse
+        n, d = v_cur.shape
+        stages = cos.size(1)
+        g = grad_out.to(cos.dtype)
+
+        def _reflect_bwd(x_in, axis, g_out):
+            xa = (x_in * axis).sum(-1, keepdim=True)
+            ga = (g_out * axis).sum(-1, keepdim=True)
+            return g_out - 2.0 * ga * axis, -2.0 * (xa * g_out + ga * x_in)
+
+        if has_frame:
+            src_e = source.index_select(0, reuse) if has_reuse else source
+            bis_e = bisector.index_select(0, reuse) if has_reuse else bisector
+            v_mid_out = _reflect(v_cur, bis_e)
+            g_mid_out, g_src_2 = _reflect_bwd(v_mid_out, src_e, g)
+            g, g_bis_2 = _reflect_bwd(v_cur, bis_e, g_mid_out)
+
+        c_exp = cos.index_select(0, reuse) if has_reuse else cos
+        s_exp = sin.index_select(0, reuse) if has_reuse else sin
+        g_cos_parts = []
+        g_sin_parts = []
+        for bit in range(stages - 1, -1, -1):
+            stride = 1 << bit
+            shape = (n, d // (2 * stride), stride)
+            y0, y1 = v_cur.reshape(n, shape[1], 2, stride).unbind(2)
+            gy0, gy1 = g.reshape(n, shape[1], 2, stride).unbind(2)
+            cb = c_exp[:, bit].reshape(shape)
+            sb = s_exp[:, bit].reshape(shape)
+            u = cb * y0 + sb * y1
+            w = -sb * y0 + cb * y1
+            v_cur = torch.stack((u, w), 2).reshape(n, d)
+            gc_b = (gy0 * u + gy1 * w).reshape(n, d // 2)
+            gs_b = (gy1 * u - gy0 * w).reshape(n, d // 2)
+            if has_reuse:
+                gc = cos.new_zeros((cos.size(0), d // 2)).index_add(0, reuse, gc_b)
+                gs = sin.new_zeros((sin.size(0), d // 2)).index_add(0, reuse, gs_b)
+            else:
+                gc, gs = gc_b, gs_b
+            g_cos_parts.append(gc)
+            g_sin_parts.append(gs)
+            gu = cb * gy0 + sb * gy1
+            gw = -sb * gy0 + cb * gy1
+            g = torch.stack((gu, gw), 2).reshape(n, d)
+
+        if has_frame:
+            v_mid_in = _reflect(v_cur, bis_e)
+            h_rec = _reflect(v_mid_in, src_e)
+            g_mid_in, g_bis_1 = _reflect_bwd(v_mid_in, bis_e, g)
+            g, g_src_1 = _reflect_bwd(h_rec, src_e, g_mid_in)
+            g_src_tot = g_src_1 + g_src_2
+            g_bis_tot = g_bis_1 + g_bis_2
+            if has_reuse:
+                g_source = source.new_zeros(source.shape).index_add(0, reuse, g_src_tot)
+                g_bisector = bisector.new_zeros(bisector.shape).index_add(0, reuse, g_bis_tot)
+            else:
+                g_source, g_bisector = g_src_tot, g_bis_tot
+        else:
+            g_source = None
+            g_bisector = None
+
+        g_cos = torch.stack(g_cos_parts[::-1], dim=1)
+        g_sin = torch.stack(g_sin_parts[::-1], dim=1)
+        return g.to(ctx.h_dtype), g_cos, g_sin, g_source, g_bisector, None
+
+
 class OrthogonalEvidenceTransport(nn.Module):
     """One angular generator shared by direct, cross and multi-hop paths."""
 
@@ -87,16 +199,7 @@ class OrthogonalEvidenceTransport(nn.Module):
     @staticmethod
     def transport(h, coefficients, reuse=None):
         cos, sin, source, bisector = coefficients
-        v = h.to(cos.dtype)
-        if source is not None:
-            if reuse is not None:
-                source = source.index_select(0, reuse)
-                bisector = bisector.index_select(0, reuse)
-            v = _reflect(_reflect(v, source), bisector)
-        v = _rotate(v, cos, sin, reuse)
-        if source is not None:
-            v = _reflect(_reflect(v, bisector), source)
-        return v.to(h.dtype)
+        return _OrthogonalTransportFn.apply(h, cos, sin, source, bisector, reuse)
 
     def forward(self, h, event, motion, query, edge, spherical=True, reuse=None):
         return self.transport(h, self.prepare(event, motion, query, edge, spherical), reuse)
@@ -146,38 +249,24 @@ class EvidencePaths:
                                      self.relations[ids], self.spherical, same)
 
     def apply(self, h, coeff, reuse=None):
-        # Keep sorting, neural projection and trig outside backward recomputation.
-        # Only checkpoint expanded messages. Bound workspace for large sparse joins.
+        # `_OrthogonalTransportFn` reconstructs stage inputs via analytical orthogonal inverse in O(1) memory (`0` checkpoint recomputation!).
         block = 65536
-        if reuse is None:
-            return self.operator.transport(h, coeff)
+        if reuse is None or len(h) <= block:
+            return self.operator.transport(h, coeff, reuse)
         parts = []
         for start in range(0, len(h), block):
             rows = slice(start, start + block)
-            args = h[rows], coeff, reuse[rows]
-            if torch.is_grad_enabled() and len(h) > block:
-                v = checkpoint(self.operator.transport, *args, use_reentrant=False, preserve_rng_state=False)
-            else:
-                v = self.operator.transport(*args)
-            parts.append(v)
+            parts.append(self.operator.transport(h[rows], coeff, reuse[rows]))
         return torch.cat(parts) if len(parts) > 1 else (parts[0] if parts else h)
 
     def reduce(self, table, src, coeff, reuse, weights, dest, size):
         """Apply the last rotation and scatter without a full path × d table."""
-        def weighted(values, ids, params, operator_ids, w):
-            h = self.operator.transport(values.index_select(0, ids), params, operator_ids)
-            return h * w
-
         block = 65536
         out = table.new_zeros(size, table.size(-1))
         for start in range(0, len(src), block):
             span = slice(start, start + block)
-            args = table, src[span], coeff, reuse[span], weights[span]
-            if torch.is_grad_enabled() and len(src) > block:
-                part = checkpoint(weighted, *args, use_reentrant=False, preserve_rng_state=False)
-            else:
-                part = weighted(*args)
-            out = out.index_add(0, dest[span], part)
+            h = self.operator.transport(table.index_select(0, src[span]), coeff, reuse[span])
+            out = out.index_add(0, dest[span], h * weights[span])
         return out
 
     def __call__(self, seed, targets, query_roles, *edges, same=False):

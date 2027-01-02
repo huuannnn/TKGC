@@ -227,36 +227,35 @@ def audit_bottlenecks(trainer, val_loader, folder: str | Path | None = "validati
                 if pole_rows.numel() > 0:
                     has_p_pair = has_p_pair.index_fill(0, pole_rows, True)
                     cand_cnt_pair = history_ops.group_counts(pole_rows, p_len)
-                    g_ctx_all = dec.same_query_scale(ctx)
-                    pole_q, pole_e_act = dec._score_and_scale_poles(
-                        base[pole_rows], g_ctx_all[pole_rows], sm_act, ev_act, p_act
-                    )
-                    ind_lw, pole_lw = dec._route_active_poles(pole_e_act, pole_rows, l_base)
+                    pole_e_act = dec._eval_pole_energies(sm_act, ev_act, p_act)
+                    ind_lw, pole_lw, keep_p = dec._route_active_poles(pole_e_act, pole_rows, l_base)
                     pi_i_pair = ind_lw.to(torch.float64).exp()
                     pi_h_pair = torch.where(has_p_pair, 1.0 - pi_i_pair, torch.zeros_like(pi_i_pair))
 
-                    max_p = pole_e_act.new_full((p_len,), -torch.inf).scatter_reduce(
-                        0, pole_rows, pole_e_act, reduce="amax", include_self=True
-                    )
-                    lse_p = max_p + pole_e_act.new_zeros((p_len,)).index_add(
-                        0, pole_rows, (pole_e_act - max_p[pole_rows]).exp()
-                    ).clamp_min(1e-30).log()
-                    log_alpha = (pole_e_act - lse_p[pole_rows]).to(torch.float64)
-                    alpha = log_alpha.exp()
+                    alpha_full, _, _ = dec._sparse_entmax15(pole_e_act, pole_rows, p_len)
+                    alpha_k = alpha_full[keep_p].to(torch.float64)
+                    kr_p = pole_rows[keep_p]
+                    log_alpha_k = alpha_k.clamp_min(1e-300).log()
                     ent_h = torch.zeros(p_len, dtype=torch.float64, device=subject.device).index_add(
-                        0, pole_rows, -(alpha * log_alpha)
+                        0, kr_p, -(alpha_k * log_alpha_k)
                     )
                     neff_pair = torch.where(has_p_pair, ent_h.exp(), torch.zeros_like(ent_h))
                     max_a_pair = torch.zeros(p_len, dtype=torch.float64, device=subject.device).scatter_reduce(
-                        0, pole_rows, alpha, reduce="amax", include_self=True
+                        0, kr_p, alpha_k, reduce="amax", include_self=True
                     )
-                    # Evaluate `log P_H(v | q)` on pairs that have historical poles (fallback to uniform for empty pairs):
+                    g_ctx_all = dec.same_query_scale(ctx)
+                    pole_q_k = dec._scale_kept_poles(
+                        base[kr_p],
+                        g_ctx_all[kr_p],
+                        sm_act[keep_p],
+                        ev_act[keep_p] if ev_act is not None else None,
+                    )
                     dummy_i_lw = torch.where(
                         has_p_pair, subject.new_full((p_len,), -1e30), subject.new_zeros((p_len,))
                     )
                     log_p_h, _, _ = losses.eval_query_tiled_mixture(
                         iq_full, dummy_i_lw, ind_rows, bank_i_t,
-                        pole_q, log_alpha.to(pole_q.dtype), pole_rows, ent_t, p_len, blk, entities.dtype,
+                        pole_q_k, log_alpha_k.to(pole_q_k.dtype), kr_p, ent_t, p_len, blk, entities.dtype,
                     )
                 else:
                     log_p_h = log_p_i
