@@ -1005,6 +1005,16 @@ class ModelContractTests(unittest.TestCase):
             self.assertTrue((xray_dir / 'fig_xray_4module_representations.png').exists())
             self.assertTrue((xray_dir / 'xray_regime_funnel_and_logits.csv').exists())
 
+            from diagnostics.audit_bottlenecks import audit_bottlenecks
+            _, val_ds, _ = TKGDataset.build_splits_and_update_config(dcfg)
+            diag_dir = Path(root) / 'diag_val'
+            diag_res = audit_bottlenecks(trainer, val_ds.get_loader(), folder=diag_dir)
+            self.assertTrue(model.training)
+            self.assertTrue(diag_res['coverage']['full'])
+            self.assertTrue((diag_dir / 'diagnostic1_component_ranking.csv').exists())
+            self.assertTrue((diag_dir / 'diagnostic2_mixture_responsibility.csv').exists())
+            self.assertTrue((diag_dir / 'diagnostic3_candidate_coverage.csv').exists())
+
 
 if __name__ == '__main__':
     unittest.main()

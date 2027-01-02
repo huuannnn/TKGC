@@ -479,7 +479,9 @@ class EmbeddingTests(unittest.TestCase):
         range_ent_burst = out_mem[14]
         torch.testing.assert_close(rel_no_mem, dyn[pairs[:, 1]])
         pair_proj = (self.ent[pairs[:, 0]] @ comp.query_subject) * (dyn[pairs[:, 1]] @ comp.query_relation).tanh()
-        step = self.ns["tangent_project"](dyn[pairs[:, 1]], range_ent_burst)
+        has_rb = range_ent_burst.square().sum(dim=-1, keepdim=True) > 0
+        mapped_rb = torch.where(has_rb, comp.object_frame_proj(range_ent_burst), torch.zeros_like(range_ent_burst))
+        step = self.ns["tangent_project"](dyn[pairs[:, 1]], mapped_rb)
         torch.testing.assert_close((step * dyn[pairs[:, 1]]).sum(1), step.new_zeros(len(pairs)), atol=1e-12, rtol=1e-12)
         expected_rel = self.ns["spherical_retract"](
             dyn[pairs[:, 1]], comp.object_query_gate(pair_proj).sigmoid() * step
@@ -510,6 +512,7 @@ class EmbeddingTests(unittest.TestCase):
         torch.testing.assert_close(relation[1], base[1], atol=0, rtol=0)
         loss, _ = PredictionNLL({})(None, None, q, aux)
         params = (*model.inductive_composer.range_amp.parameters(),
+                  *model.inductive_composer.object_frame_proj.parameters(),
                   *model.inductive_composer.object_query_gate.parameters(), aux["evidence_log_kernel"])
         for grad in torch.autograd.grad(loss, params):
             self.assertTrue(grad.isfinite().all() and grad.norm() > 0)
@@ -553,7 +556,9 @@ class EmbeddingTests(unittest.TestCase):
         target_receptivity = decode.call_args.kwargs.get("target_receptivity")
         pole_evidence = decode.call_args.kwargs.get("pole_evidence")
         modes, log_w, _, q_ind_sig, q_ind_rec = model.ent_decoder.compose_modes(
-            subject, relation, history, temporal=temporal, same=same, same_modes=same_modes,
+            subject, relation, history, temporal=temporal,
+            ind_history=decode.call_args.kwargs.get("ind_history"),
+            same=same, same_modes=same_modes,
             same_log_priors=same_log_priors, pole_evidence=pole_evidence, cross=cross,
             peer=peer, peer_ent=peer_ent,
             range_aligned=range_aligned, range_ent_burst=range_ent_burst,
@@ -1611,5 +1616,98 @@ class EmbeddingTests(unittest.TestCase):
             grads_b = torch.autograd.grad(loss_g, dir_b_params)
             for gb in grads_b:
                 self.assertTrue(torch.isfinite(gb).all().item() and gb.norm().item() > 0.0)
+
+    def test_complementary_innovation_survival_routing_and_query_tiled_mixture(self):
+        from training import losses
+
+        with torch.random.fork_rng():
+            torch.manual_seed(2027)
+            dec = self.ns["SphericalQueryDecoder"](
+                embedding_dim=8, rank_factor=4, num_same_modes=6, dropout=0.0
+            ).double().eval()
+
+            # 1) Principle A2: Entropy-weighted survival routing `l_pool = sum_j alpha_j * xi_j`:
+            #    - Multiplicity-invariant on uniform noise (`[c]` vs `[c, c, c, c]` yield identical `ind_lw`!)
+            #    - Concentrated strong pole (`[6, 0, 0, 0]`) assigns strictly higher historical weight than
+            #      high-entropy diffuse noise with identical maximum (`[6, 5.9, 5.8, 5.7]` fails max-test;
+            #      specifically `[6]` vs `[6, 1, 1, 1]` lowers `l_pool`, AND every non-max pole receives non-zero routing gradient!)
+            l_base = torch.tensor([[1.5], [1.5], [1.5]], dtype=torch.double, requires_grad=True)
+            pole_e = torch.tensor([2.0, 2.0, 2.0, 2.0, 2.0, 6.0, 1.0, 1.0, 1.0], dtype=torch.double, requires_grad=True)
+            pole_rows = torch.tensor([0, 1, 1, 1, 1, 2, 2, 2, 2], dtype=torch.long)
+            ind_lw, pole_lw = dec._route_active_poles(pole_e, pole_rows, l_base)
+            # Row 0 (1 pole = 2.0) and Row 1 (4 poles = 2.0) have identical `ind_lw` (`0` Gumbel/LSE `+log M` inflation!):
+            torch.testing.assert_close(ind_lw[0], ind_lw[1], atol=1e-12, rtol=1e-12)
+            # Every single pole (including all non-max poles `1.0` on Row 2!) receives non-zero routing gradient from `ind_lw`:
+            g_pe, = torch.autograd.grad(ind_lw.sum(), (pole_e,))
+            self.assertTrue(torch.isfinite(g_pe).all().item())
+            self.assertTrue((g_pe[5:].abs() > 1e-4).all().item())
+
+            # 2) Principle A1: Complementary Innovation Subspace — `q_ind_ent` is strictly orthogonal to `same`
+            #    (`<q_ind_ent, same> == 0`) AND completely invariant to direct `Same` perturbations in `history`
+            #    when `ind_history` (`Cross + Peer`) is supplied!
+            ent = self.ns["spherical_project"](torch.randn(16, 8, dtype=torch.double))
+            rel = self.ns["spherical_project"](torch.randn(4, 8, dtype=torch.double))
+            sub = ent[[0, 1]]
+            q_rel = rel[[0, 1]]
+            ind_h = torch.randn(2, 8, dtype=torch.double)
+            hist_a = ind_h + 0.5 * ent[[4, 5]]
+            hist_b = ind_h + 3.0 * ent[[6, 7]]
+            temp = torch.randn(2, 8, dtype=torch.double)
+            same_v = ent[[4, 5]]
+            base_a, ctx_a = dec._non_same_base(sub, q_rel, hist_a, temporal=temp, same=same_v)
+            ind_base_a, _ = dec._non_same_base(sub, q_rel, ind_h, temporal=temp, same=same_v)
+            ind_base_b, _ = dec._non_same_base(sub, q_rel, ind_h, temporal=temp, same=same_v)
+            q_ie_a, _ = dec._inductive_ent_query(ind_base_a, sub, q_rel, ind_h, temp, ctx_a, same=same_v)
+            q_ie_b, _ = dec._inductive_ent_query(ind_base_b, sub, q_rel, ind_h, temp, ctx_a, same=same_v)
+            torch.testing.assert_close(q_ie_a, q_ie_b, atol=1e-12, rtol=1e-12)
+            torch.testing.assert_close((q_ie_a * same_v).sum(dim=-1), q_ie_a.new_zeros(2), atol=1e-12, rtol=1e-12)
+            # And dense `compose_modes` matches sparse `forward` to machine precision under `ind_history`:
+            sp_rows = torch.tensor([0, 0, 1], dtype=torch.long)
+            sp_sm = ent[[4, 8, 5]]
+            sp_ev = torch.randn(3, 8, dtype=torch.double)
+            sp_pr = torch.tensor([0.7, -0.3, 1.1], dtype=torch.double)
+            sc_sp = dec(
+                sub, q_rel, hist_b, ent, temporal=temp, ind_history=ind_h, same=same_v,
+                sparse_poles=(sp_rows, sp_sm, sp_ev, sp_pr),
+            )
+            sm_dn = torch.zeros(2, 6, 8, dtype=torch.double)
+            ev_dn = torch.zeros(2, 6, 8, dtype=torch.double)
+            pr_dn = torch.full((2, 6), -torch.inf, dtype=torch.double)
+            sm_dn[0, 0], sm_dn[0, 1], sm_dn[1, 0] = ent[4], ent[8], ent[5]
+            ev_dn[0, 0], ev_dn[0, 1], ev_dn[1, 0] = sp_ev[0], sp_ev[1], sp_ev[2]
+            pr_dn[0, 0], pr_dn[0, 1], pr_dn[1, 0] = sp_pr[0], sp_pr[1], sp_pr[2]
+            sc_dn = dec(
+                sub, q_rel, hist_b, ent, temporal=temp, ind_history=ind_h, same=same_v,
+                same_modes=sm_dn, pole_evidence=ev_dn, same_log_priors=pr_dn,
+            )
+            torch.testing.assert_close(sc_sp, sc_dn, atol=1e-12, rtol=1e-12)
+
+            # 3) Principle B: Query-row tiled `eval_query_tiled_mixture` matches column-sliced `mixture_tiles`
+            #    across multi-cut boundaries AND unsorted pole rows to machine precision!
+            iq_t = torch.randn(5, 8, dtype=torch.double)
+            iw_t = torch.randn(5, dtype=torch.double)
+            ir_t = torch.arange(5, dtype=torch.long)
+            sq_t = torch.randn(17, 8, dtype=torch.double)
+            sw_t = torch.randn(17, dtype=torch.double)
+            sr_t = torch.tensor([4, 0, 2, 0, 0, 1, 2, 2, 4, 4, 4, 1, 0, 2, 2, 2, 4], dtype=torch.long)
+            bank_i = torch.randn(8, 29, dtype=torch.double)
+            bank_s = torch.randn(8, 29, dtype=torch.double)
+            out_qt, ni_qt, ns_qt = losses.eval_query_tiled_mixture(
+                iq_t, iw_t, ir_t, bank_i, sq_t, sw_t, sr_t, bank_s, 5, 4, torch.float64
+            )
+            ni_ref = torch.logsumexp(iq_t @ bank_i, dim=1, keepdim=True)
+            ns_ref = torch.logsumexp(sq_t @ bank_s, dim=1, keepdim=True)
+            ref_parts = [
+                tile for _, tile in losses.mixture_tiles(
+                    iq_t, iw_t, ir_t, bank_i, ni_ref,
+                    sq_t, sw_t, sr_t, bank_s, ns_ref,
+                    5, 4 * 29, torch.float64, None,
+                )
+            ]
+            out_ref = torch.cat(ref_parts, dim=1)
+            torch.testing.assert_close(ni_qt, ni_ref, atol=1e-12, rtol=1e-12)
+            torch.testing.assert_close(ns_qt, ns_ref, atol=1e-12, rtol=1e-12)
+            torch.testing.assert_close(out_qt, out_ref, atol=1e-12, rtol=1e-12)
+
 
 

@@ -80,7 +80,9 @@ def snapshot(model, ns, batch, answers, evaluator, start, errors):
     log_k = aux["evidence_log_kernel"]
     range_ent_burst = captured["decoder_kwargs"]["range_ent_burst"]
     project, retract = ns["tangent_project"], ns["spherical_retract"]
-    moved = project(dyn, range_ent_burst)
+    has_rb = range_ent_burst.square().sum(dim=-1, keepdim=True) > 0
+    mapped_rb = torch.where(has_rb, comp.object_frame_proj(range_ent_burst), torch.zeros_like(range_ent_burst))
+    moved = project(dyn, mapped_rb)
     gated = gate * moved
     update = project(dyn, gated)
     check(errors, "relation", conditioned, retract(dyn, gated))
