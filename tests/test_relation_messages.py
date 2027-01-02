@@ -1709,5 +1709,17 @@ class EmbeddingTests(unittest.TestCase):
             torch.testing.assert_close(ns_qt, ns_ref, atol=1e-12, rtol=1e-12)
             torch.testing.assert_close(out_qt, out_ref, atol=1e-12, rtol=1e-12)
 
+            # Verify `eval_query_tiled_mixture` contains ZERO `.item()`, `.tolist()`, `.cpu()`, or `.numpy()` host syncs:
+            import ast, inspect
+            tree_qtm = ast.parse(inspect.getsource(losses.eval_query_tiled_mixture))
+            forbidden_syncs = [
+                n.func.attr
+                for n in ast.walk(tree_qtm)
+                if isinstance(n, ast.Call)
+                and isinstance(n.func, ast.Attribute)
+                and n.func.attr in ("item", "tolist", "cpu", "numpy")
+            ]
+            self.assertEqual(forbidden_syncs, [])
+
 
 
