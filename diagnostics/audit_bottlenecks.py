@@ -125,72 +125,44 @@ def audit_bottlenecks(trainer, val_loader, folder: str | Path | None = "validati
                 ent_scaled = entities * inv_sd
 
                 # Reconstruct exact component log-distributions `(log P_I, log P_H)` and mixture weights `(pi_I, pi_H)`:
-                temporal = dkw["temporal"]
-                ind_history = dkw.get("ind_history")
-                same = dkw.get("same")
-                cross = dkw.get("cross")
-                peer = dkw.get("peer")
-                peer_ent = dkw.get("peer_ent")
-                range_aligned = dkw.get("range_aligned")
-                range_ent_burst = dkw.get("range_ent_burst")
-                activity = dkw.get("activity")
-                rel_persist = dkw.get("rel_persist")
-                sr_persist = dkw.get("sr_persist")
-                role_signatures = dkw.get("role_signatures")
-                sub_role_sig = dkw.get("sub_role_sig")
-                target_receptivity = dkw.get("target_receptivity")
-                sparse_poles = dkw.get("sparse_poles")
+                (
+                    subject, relation, history, temporal, ind_history,
+                    same, sm_dense, pr_dense, ev_dense, sparse_poles,
+                    peer_role, range_role, range_ent, activity, rel_persist, sr_persist,
+                    role_signatures, sub_role_sig,
+                ) = dec._unpack_inputs(subject, relation, history, **dkw)
 
                 h_ind = history if ind_history is None else ind_history
-                base, ctx = dec._non_same_base(
-                    subject, relation, history, temporal=temporal, same=same,
-                    cross=cross, activity=activity, rel_persist=rel_persist, use_cross_centroid=True,
+                base, ctx = dec._struct_base(
+                    subject, relation, history, temporal=temporal, rel_persist=rel_persist,
                 )
                 ind_base = (
                     base
                     if ind_history is None
-                    else dec._non_same_base(
-                        subject, relation, h_ind, temporal=temporal, same=same,
-                        cross=cross, activity=activity, rel_persist=rel_persist, use_cross_centroid=True,
+                    else dec._struct_base(
+                        subject, relation, h_ind, temporal=temporal, rel_persist=rel_persist,
                     )[0]
                 )
-                has_role_space = (role_signatures is not None) or (sub_role_sig is not None)
-                q_ind_ent, _ = dec._inductive_ent_query(
-                    ind_base, subject, relation, h_ind, temporal, ctx, same=same,
-                    cross=cross, activity=activity, add_cross_to_ind_only=False,
-                    peer_ent=peer_ent, range_ent_burst=range_ent_burst,
-                    rel_persist=rel_persist, sr_persist=sr_persist, sub_role_sig=sub_role_sig,
+                q_ind_ent = dec._field_ent_query(
+                    ind_base, subject, relation, ctx,
+                    range_ent=range_ent, sub_role_sig=sub_role_sig,
                 )
-                q_ind_sig = dec._inductive_sig_query(
-                    subject, relation, h_ind, temporal, ctx, same=same, peer=peer,
-                    range_aligned=range_aligned, sub_role_sig=sub_role_sig, has_role_space=has_role_space,
-                )
-                q_ind_rec = dec._inductive_rec_query(
-                    relation, temporal, rel_persist=rel_persist,
-                    range_aligned=range_aligned, has_rec_space=(target_receptivity is not None),
+                q_ind_sig = dec._field_sig_query(
+                    subject, relation, h_ind, temporal, ctx,
+                    peer_role=peer_role, range_role=range_role, sub_role_sig=sub_role_sig,
                 )
                 ind_val_logit = (q_ind_sig @ dec.ind_val_weight) + (q_ind_ent @ dec.ind_ent_val_weight)
-                l_base = dec._base_pole_logit(ctx, ind_val_logit, activity, rel_persist, sr_persist, base_vec=base)
+                l_base = dec._base_pole_logit(ctx, ind_val_logit, activity, rel_persist, sr_persist)
 
                 phi_scaled = (role_signatures * inv_sd) if role_signatures is not None else None
-                psi_scaled = (target_receptivity * inv_sd) if target_receptivity is not None else None
-                if phi_scaled is not None and psi_scaled is not None:
-                    cand_aux = torch.cat((phi_scaled, psi_scaled), dim=-1)
-                    q_aux = torch.cat((q_ind_sig, q_ind_rec), dim=-1)
-                elif phi_scaled is not None:
-                    cand_aux, q_aux = phi_scaled, q_ind_sig
-                elif psi_scaled is not None:
-                    cand_aux, q_aux = psi_scaled, q_ind_rec
-                else:
-                    cand_aux, q_aux = None, None
+                cand_aux = phi_scaled
+                q_aux = q_ind_sig if phi_scaled is not None else None
 
                 ind_pt = q_ind_ent if cand_aux is not None else (q_ind_ent + q_ind_sig)
                 ind_rows = torch.arange(p_len, device=subject.device, dtype=torch.long)
                 empty_q = subject.new_empty((0, d))
                 empty_w = subject.new_empty((0,))
                 empty_r = torch.empty(0, dtype=torch.long, device=subject.device)
-                log_p_ind = dec.__class__.__mro__[0]  # reference marker
-                del log_p_ind
                 # Pure `P_I(v | q)` log-probabilities via the same query-tiled evaluator with `ind_lw = 0`:
                 iq_full = torch.cat((ind_pt, q_aux), dim=-1) if cand_aux is not None else ind_pt
                 bank_i_t = (torch.cat((ent_scaled, cand_aux), dim=-1) if cand_aux is not None else ent_scaled).T.contiguous()
@@ -202,24 +174,16 @@ def audit_bottlenecks(trainer, val_loader, folder: str | Path | None = "validati
                 )
 
                 # Historical-only `log P_H(v | q)` and mixture routing diagnostics:
-                u_sm, pole_u_inv = None, None
                 if sparse_poles is not None:
-                    if len(sparse_poles) >= 6:
-                        pole_rows, sm_act, ev_act, p_act, u_sm, pole_u_inv = sparse_poles[:6]
-                    else:
-                        pole_rows, sm_act, ev_act, p_act = sparse_poles
+                    pole_rows, sm_act, ev_act, p_act = sparse_poles[:4]
+                elif sm_dense is not None:
+                    act_m = (sm_dense.norm(dim=-1) * inv_sd) > 1e-4
+                    pole_rows, pole_cols = torch.where(act_m)
+                    sm_act = sm_dense[pole_rows, pole_cols]
+                    ev_act = ev_dense[pole_rows, pole_cols] if ev_dense is not None else None
+                    p_act = pr_dense[pole_rows, pole_cols] if pr_dense is not None else None
                 else:
-                    sm_dense = dkw.get("same_modes")
-                    pr_dense = dkw.get("same_log_priors")
-                    ev_dense = dkw.get("pole_evidence")
-                    if sm_dense is not None:
-                        act_m = (sm_dense.norm(dim=-1) * inv_sd) > 1e-4
-                        pole_rows, pole_cols = torch.where(act_m)
-                        sm_act = sm_dense[pole_rows, pole_cols]
-                        ev_act = ev_dense[pole_rows, pole_cols] if ev_dense is not None else None
-                        p_act = pr_dense[pole_rows, pole_cols] if pr_dense is not None else None
-                    else:
-                        pole_rows, sm_act, ev_act, p_act = empty_r, empty_q, None, None
+                    pole_rows, sm_act, ev_act, p_act = empty_r, empty_q, None, None
 
                 has_p_pair = torch.zeros(p_len, dtype=torch.bool, device=subject.device)
                 pi_i_pair = torch.ones(p_len, dtype=torch.float64, device=subject.device)
@@ -231,38 +195,35 @@ def audit_bottlenecks(trainer, val_loader, folder: str | Path | None = "validati
                 if pole_rows.numel() > 0:
                     has_p_pair = has_p_pair.index_fill(0, pole_rows, True)
                     cand_cnt_pair = history_ops.group_counts(pole_rows, p_len)
-                    ctx_proj_all = dec.pole_ctx_energy(ctx)
-                    if u_sm is not None and pole_u_inv is not None:
-                        u_sm_val = (dec._pole_energy(u_sm).squeeze(-1), u_sm @ dec.same_value_scale)
-                        pole_e_act = dec._eval_pole_energies(
-                            ctx_proj_all[pole_rows], sm_act, ev_act, p_act,
-                            u_sm_val=u_sm_val, pole_u_inv=pole_u_inv,
-                        )
-                        pole_q_u = dec._scale_entity_poles(u_sm)
-                    else:
-                        pole_e_act = dec._eval_pole_energies(ctx_proj_all[pole_rows], sm_act, ev_act, p_act)
-                        pole_q_u = dec._scale_entity_poles(sm_act)
-                        pole_u_inv = None
-                    ind_lw, _pole_lw, log_alpha = dec._route_active_poles(pole_e_act, pole_rows, l_base)
+                    pole_e_act = dec._eval_pole_energies(sm_act, ev_act, p_act)
+                    ind_lw, _pole_lw, keep_p = dec._route_active_poles(pole_e_act, pole_rows, l_base)
                     pi_i_pair = ind_lw.to(torch.float64).exp()
                     pi_h_pair = torch.where(has_p_pair, 1.0 - pi_i_pair, torch.zeros_like(pi_i_pair))
 
-                    log_alpha64 = log_alpha.to(torch.float64)
-                    alpha64 = log_alpha64.exp()
+                    alpha_full, _, _ = dec._sparse_entmax15(pole_e_act, pole_rows, p_len)
+                    alpha_k = alpha_full[keep_p].to(torch.float64)
+                    kr_p = pole_rows[keep_p]
+                    log_alpha_k = alpha_k.clamp_min(1e-300).log()
                     ent_h = torch.zeros(p_len, dtype=torch.float64, device=subject.device).index_add(
-                        0, pole_rows, -(alpha64 * log_alpha64)
+                        0, kr_p, -(alpha_k * log_alpha_k)
                     )
                     neff_pair = torch.where(has_p_pair, ent_h.exp(), torch.zeros_like(ent_h))
                     max_a_pair = torch.zeros(p_len, dtype=torch.float64, device=subject.device).scatter_reduce(
-                        0, pole_rows, alpha64, reduce="amax", include_self=True
+                        0, kr_p, alpha_k, reduce="amax", include_self=True
+                    )
+                    g_ctx_all = dec.same_query_scale(ctx)
+                    pole_q_k = dec._scale_kept_poles(
+                        base[kr_p],
+                        g_ctx_all[kr_p],
+                        sm_act[keep_p],
+                        ev_act[keep_p] if ev_act is not None else None,
                     )
                     dummy_i_lw = torch.where(
                         has_p_pair, subject.new_full((p_len,), -1e30), subject.new_zeros((p_len,))
                     )
                     log_p_h, _, _ = losses.eval_query_tiled_mixture(
                         iq_full, dummy_i_lw, ind_rows, bank_i_t,
-                        pole_q_u, log_alpha.to(pole_q_u.dtype), pole_rows, ent_t, p_len, blk, entities.dtype,
-                        pole_u_inv=pole_u_inv,
+                        pole_q_k, log_alpha_k.to(pole_q_k.dtype), kr_p, ent_t, p_len, blk, entities.dtype,
                     )
                 else:
                     log_p_h = log_p_i

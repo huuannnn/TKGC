@@ -78,7 +78,9 @@ def snapshot(model, ns, batch, answers, evaluator, start, errors):
     base, rel = aux["base_rel_state"], aux["_qual_rel_state"]
     pole, dyn = base[r], rel[r]
     log_k = aux["evidence_log_kernel"]
-    range_ent_burst = captured["decoder_kwargs"]["range_ent_burst"]
+    dkw = captured["decoder_kwargs"]
+    enc = dkw.get("encoding")
+    range_ent_burst = enc.range_ent if enc is not None else dkw.get("range_ent", dkw.get("range_ent_burst"))
     project, retract = ns["tangent_project"], ns["spherical_retract"]
     has_rb = range_ent_burst.square().sum(dim=-1, keepdim=True) > 0
     mapped_rb = torch.where(has_rb, comp.object_frame_proj(range_ent_burst), torch.zeros_like(range_ent_burst))

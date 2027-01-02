@@ -105,12 +105,22 @@ class TransportTests(unittest.TestCase):
         ctx, _ = comp._contexts(ent, self.r, ent.new_ones(6, 1),
                                 history_ops.collect_window_events([snap], ent.device),
                                 torch.tensor([[0, 0]]), edge_motion=self.motion)
-        tau = comp.lag_emb.weight[0] + comp.slot_lag_emb.weight[0]
+        fast_r, slow_r, _ = comp.resolve_clock_rates(self.r)
+        psi_slots = comp._slot_clock_vectors(1, fast_r, slow_r)
+        tau = 2.0 * psi_slots[:, 0]
         obj = comp.event_object(ent)
         rel = comp.event_relation(self.r)
+        sub_q = ent @ comp.query_subject
+        rel_q = (self.r @ comp.query_relation).tanh()
+        obj_q = ent @ comp.triple_obj_proj
         def event(role, target, shared=False):
-            pre = obj[target] + rel[role] + tau @ comp.event_time
-            return torch.nn.functional.gelu(pre + tau @ comp.event_lso if shared else pre)
+            pre = obj[target] + rel[role] + tau[role]
+            return torch.nn.functional.gelu(pre + (tau[role] @ comp.clock_lso_proj) if shared else pre)
+
+        def edge_l(u_s, role, target, shared=False):
+            c_v = event(role, target, shared=shared)
+            sc = ((sub_q[u_s] * rel_q[role]) * obj_q[target]).sum(-1, keepdim=True) / (32.0 ** 0.5)
+            return comp._edge_log_conductance(c_v, ent.new_zeros((c_v.ndim == 2 and len(c_v) or 1, 1)).squeeze(0) if c_v.ndim == 1 else ent.new_zeros((len(c_v), 1)), sc)
 
         def step(h, rho, c):
             return comp.roet(h[None], c[None], self.motion[[rho]], self.r[[0]], self.r[[rho]])[0]
@@ -119,18 +129,24 @@ class TransportTests(unittest.TestCase):
         features = (comp.peer_kernel_sig(ctx["role_signatures"][subjects])
                     + ent[subjects] @ comp.peer_kernel_ent).softmax(-1)
         similarity = (features[0] * features[1]).sum()
-        compat = comp._peer_align_compat(self.r, torch.tensor([1]))[0, 0]
+        _, compat_lgt = comp._rel_transition_ops_at(
+            self.r, torch.tensor([1]), torch.tensor([0]), torch.tensor([0]), need_msg=False, need_logit=True
+        )
+        compat = compat_lgt[0, 0].sigmoid()
         targets = torch.tensor([4, 7])
-        masses = torch.nn.functional.softplus(comp.peer_target_content(event(0, targets))).flatten()
-        share = masses / masses.sum()
+        target_l = edge_l(torch.tensor([3, 3]), torch.tensor([0, 0]), targets).flatten()
+        share = target_l.softmax(0)
         explicit = []
         for a in (2, 6):
-            c = event(1, a, shared=True)
-            anchor = comp.peer_align_anchor(c).sigmoid() / 2
+            c_0 = event(1, a, shared=True)
+            l_01a = edge_l(0, 1, a, shared=True)[0]
+            l_31a = edge_l(3, 1, a, shared=True)[0]
+            w_3_anc = torch.stack((l_01a, l_31a)).softmax(0)[1]
+            pair_w = l_01a.exp() * w_3_anc
             for i, o in enumerate((4, 7)):
                 terminal = step(ent[o], 0, event(0, o))
-                v = step(step(terminal, 4, event(4, 3)), 1, c)
-                explicit.append(v * anchor.square() * similarity * compat * share[i])
+                v = step(step(terminal, 4, event(4, 3)), 1, c_0)
+                explicit.append(v * pair_w * similarity * compat * share[i])
         torch.testing.assert_close(ctx["peer"][0], torch.stack(explicit).sum(0),
                                    atol=1e-11, rtol=1e-11)
         poles = ctx["same_modes"][0]
@@ -146,7 +162,7 @@ class TransportTests(unittest.TestCase):
         triples = torch.tensor([[0, 1, 2], [3, 1, 2], [0, 1, 6], [3, 1, 6], [3, 0, 4]])
         snap = SimpleNamespace(edge_index=triples[:, [0, 2]].T, edge_attr=triples[:, 1])
         with torch.no_grad():
-            comp.peer_align_anchor.bias.fill_(-60)
+            comp.edge_conductance.bias.fill_(-60)
         ctx, _ = comp._contexts(ent, self.r.float(), ent.new_ones(6, 1),
                                 history_ops.collect_window_events([snap], ent.device),
                                 torch.tensor([[0, 0]]), edge_motion=self.motion.float())
@@ -156,7 +172,7 @@ class TransportTests(unittest.TestCase):
         vector = ctx["pole_evidence"][0][hit]
         self.assertTrue(torch.isfinite(vector).all())
         (32 * vector.sum()).backward()
-        self.assertIsNotNone(comp.peer_align_anchor.bias.grad)
+        self.assertIsNotNone(comp.edge_conductance.bias.grad)
         for name, param in comp.named_parameters():
             if param.grad is not None:
                 self.assertTrue(torch.isfinite(param.grad).all(), name)
@@ -204,12 +220,12 @@ class TransportTests(unittest.TestCase):
             edge_index=torch.tensor([[0, 3, 3, 0, 2], [2, 2, 7, 5, 6]]),
             edge_attr=torch.tensor([1, 1, 4, 4, 3]),
         )
-        out_o = comp_odd(
+        enc_o = comp_odd(
             ent_o, rel_o, torch.zeros(5, 1, dtype=torch.double), [snap_o],
-            torch.tensor([[0, 4]]), relation_delta=torch.randn_like(rel_o), return_aligned=True,
+            torch.tensor([[0, 4]]), relation_delta=torch.randn_like(rel_o), return_encoding=True,
         )
-        # `cross_aligned` (`out_o[6]`) and `peer_ent_aligned` (`out_o[8]`) both receive live ROET gradients:
-        loss_o = out_o[6].square().sum() + out_o[8].square().sum() + comp_odd.last_pole_evidence.square().sum()
+        # Unified `pole_evidence` across Cross & Peer receives live ROET & query-alignment gradients even for odd `num_rels=5`:
+        loss_o = enc_o.pole_evidence.square().sum() + enc_o.ind_history.square().sum()
         grads_o = torch.autograd.grad(loss_o, (*comp_odd.roet.parameters(), *comp_odd.uni_ev_query.parameters()))
         for g in grads_o:
             self.assertTrue(torch.isfinite(g).all() and g.norm() > 0)
@@ -229,7 +245,7 @@ class TransportTests(unittest.TestCase):
         # 2) Sublinear count exponent `gamma in (0, 1)` prevents FP32 `c^gamma` overflow even at extreme count & bias:
         comp_hi = self.ns["InductiveRepresentationComposer"](4, 32).eval()
         with torch.no_grad():
-            comp_hi.out_count_rate.bias.fill_(40.0)
+            comp_hi.count_exponent.bias.fill_(40.0)
         ent_hi = self.ns["spherical_project"](torch.randn(6, 32, dtype=torch.float32)).requires_grad_(True)
         rel_hi = self.ns["spherical_project"](torch.randn(4, 32, dtype=torch.float32)).requires_grad_(True)
         snap_hi = SimpleNamespace(edge_index=torch.tensor([[1], [2]]), edge_attr=torch.tensor([2]))
@@ -253,7 +269,7 @@ class TransportTests(unittest.TestCase):
         triples_mid = torch.tensor([[0, 1, 2], [3, 1, 2], [0, 1, 5], [3, 1, 5], [3, 0, 4]])
         snap_mid = SimpleNamespace(edge_index=triples_mid[:, [0, 2]].T, edge_attr=triples_mid[:, 1])
         with torch.no_grad():
-            comp_mid.peer_align_anchor.bias.fill_(-25.0)
+            comp_mid.edge_conductance.bias.fill_(-25.0)
         ctx_mid, _ = comp_mid._contexts(
             ent_mid, self.r.float(), ent_mid.new_ones(6, 1),
             history_ops.collect_window_events([snap_mid], ent_mid.device),
@@ -277,18 +293,29 @@ class TransportTests(unittest.TestCase):
         with torch.no_grad():
             e_probe = self.ns["spherical_project"](model_tr.entity_table.weight)
             r_probe = self.ns["spherical_project"](model_tr.relation_embedding())
-            out_probe = model_tr.inductive_composer(
+            fast_p, slow_p = model_tr.ratk.retention_rates(r_probe)
+            enc_probe = model_tr.inductive_composer(
                 e_probe, r_probe, e_probe.new_zeros(6, 1), [snap_tr],
-                torch.tensor([[0, 0]]), relation_delta=torch.zeros_like(r_probe), return_aligned=True,
+                torch.tensor([[0, 0]]), relation_delta=torch.zeros_like(r_probe),
+                ratk_fast=fast_p, ratk_slow=slow_p, return_encoding=True,
             )
-            kept_poles = out_probe[5][0]
-            lowest_cand = int(out_probe[12][0, :5].argmin().item())
+            kept_poles = enc_probe.same_modes[0]
+            lowest_cand = int(enc_probe.same_log_priors[0, :5].argmin().item())
             y_lowest = None
             for cand in (4, 5, 6, 7, 8):
                 self.assertTrue((kept_poles == e_probe[cand]).all(-1).any().item())
                 if torch.allclose(kept_poles[lowest_cand], e_probe[cand]):
                     y_lowest = cand
         self.assertIsNotNone(y_lowest)
+        # Ensure `1.5-entmax` assigns non-zero mixture weight to all 5 poles by equalizing pole energy scale for the probe:
+        with torch.no_grad():
+            model_tr.ent_decoder.mode_val_weight.mul_(0.05)
+            model_tr.ent_decoder.mode_energy_out.mul_(0.05)
+            model_tr.ent_decoder.uni_pole_ev_energy.fill_(0.05)
+            model_tr.inductive_composer.edge_conductance.weight.mul_(0.05)
+            model_tr.inductive_composer.rel_transition_logit.weight.mul_(0.05)
+            model_tr.inductive_composer.ind_role_fit.mul_(0.05)
+            model_tr.inductive_composer.triple_obj_proj.mul_(0.05)
         q_drop = torch.tensor([[0, 0, y_lowest, 2]], dtype=torch.long)
         scores_tr, _ = model_tr([snap_tr], q_drop, [1], 2, [snap_tr], [1])
         scores_sp, _ = model_tr([snap_tr], q_drop, [1], 2, [snap_tr], [1], _return_pair_only=True)

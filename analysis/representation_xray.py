@@ -245,12 +245,12 @@ def audit_core_representations(
             s_args = cap["args"]
             s_kw = cap["kwargs"]
             subject, relation, history, ent_tbl = s_args[:4]
+            enc_obj = s_kw.get("encoding")
             last_el = aux.get("_qual_evolved_ent_state", ent_tbl).detach()
             last_estar = ent_tbl.detach()
-            if s_kw.get("role_signatures") is not None:
-                last_phi = s_kw["role_signatures"].detach()
-            if s_kw.get("target_receptivity") is not None:
-                last_psi = s_kw["target_receptivity"].detach()
+            phi_cur = enc_obj.role_signatures if enc_obj is not None else s_kw.get("role_signatures")
+            if phi_cur is not None:
+                last_phi = phi_cur.detach()
             if aux.get("base_rel_state") is not None:
                 last_r_base = aux["base_rel_state"].detach()
             if aux.get("_qual_rel_state") is not None:
@@ -270,14 +270,33 @@ def audit_core_representations(
                 k_ent = -(k_prob * k_prob.log()).sum(dim=1) / max(math.log(float(k_prob.size(1))), 1e-9)
                 ratk_k_ent_acc.append(k_ent.cpu().numpy())
 
-            # Module 3 Pole Recall@M on Same, Cross, Peer (exact 0-deg unblurred poles vs `targets`):
+            # Module 3 Pole Recall@M on Unified Pole Pool (exact 0-deg unblurred poles vs `targets`):
             ent_unit = F.normalize(ent_tbl.to(torch.float64), dim=-1)
-            sm = s_kw.get("same_modes")
-            same_v = s_kw.get("same")
+            sm = enc_obj.same_modes if enc_obj is not None else s_kw.get("same_modes")
+            same_v = enc_obj.same if enc_obj is not None else s_kw.get("same")
+            sp_poles = enc_obj.sparse_poles if enc_obj is not None else s_kw.get("sparse_poles")
             cm = s_kw.get("cross_modes")
             pm = s_kw.get("peer_modes")
 
-            if sm is not None:
+            if sp_poles is not None:
+                p_rows_sp, sm_act_sp = sp_poles[:2]
+                p_len_cur = int(subject.size(0))
+                cnt_p = torch.zeros(p_len_cur, dtype=torch.long, device=subject.device)
+                if p_rows_sp.numel() > 0:
+                    cnt_p = cnt_p.index_add(0, p_rows_sp, torch.ones_like(p_rows_sp))
+                same_cnt_list.append(cnt_p[q_to_pair].detach().cpu().numpy())
+                if p_rows_sp.numel() > 0:
+                    p_u_sp = F.normalize(sm_act_sp.to(ent_unit.dtype), dim=-1)
+                    matched_oids = (p_u_sp @ ent_unit.T).argmax(dim=-1)
+                    by_p_sets: list[set[int]] = [set() for _ in range(p_len_cur)]
+                    for pi_s, oi_s in zip(p_rows_sp.tolist(), matched_oids.tolist()):
+                        by_p_sets[pi_s].add(oi_s)
+                    same_hit_list.append(
+                        np.array([int(t_o) in by_p_sets[int(p_i)] for p_i, t_o in zip(q_to_pair.tolist(), targets.tolist())], dtype=bool)
+                    )
+                else:
+                    same_hit_list.append(np.zeros(n_q, dtype=bool))
+            elif sm is not None:
                 has_s0 = (same_v.norm(dim=-1) * inv_sd) > 1e-4 if same_v is not None else sm.new_zeros(sm.size(0), dtype=torch.bool)
                 raw_ap = (sm.norm(dim=-1) * inv_sd) > 1e-4
                 synth_1 = has_s0 & (~raw_ap.any(dim=1))
@@ -290,27 +309,39 @@ def audit_core_representations(
                 same_cnt_list.append(np.zeros(n_q, dtype=np.int64))
                 same_hit_list.append(np.zeros(n_q, dtype=bool))
 
-            if cm is not None:
-                act_cm_p = (cm.norm(dim=-1) * inv_sd) > 1e-4
-                cross_cnt_list.append(act_cm_p.sum(dim=1)[q_to_pair].detach().cpu().numpy())
-                cross_hit_list.append(_match_poles_to_targets(cm[q_to_pair], act_cm_p[q_to_pair], ent_unit, targets))
-            else:
-                cross_cnt_list.append(np.zeros(n_q, dtype=np.int64))
-                cross_hit_list.append(np.zeros(n_q, dtype=bool))
-
-            if pm is not None:
-                act_pm_p = (pm.norm(dim=-1) * inv_sd) > 1e-4
-                peer_cnt_list.append(act_pm_p.sum(dim=1)[q_to_pair].detach().cpu().numpy())
-                peer_hit_list.append(_match_poles_to_targets(pm[q_to_pair], act_pm_p[q_to_pair], ent_unit, targets))
-            else:
-                peer_cnt_list.append(np.zeros(n_q, dtype=np.int64))
-                peer_hit_list.append(np.zeros(n_q, dtype=bool))
+            cross_cnt_list.append(np.zeros(n_q, dtype=np.int64))
+            cross_hit_list.append(np.zeros(n_q, dtype=bool))
+            peer_cnt_list.append(np.zeros(n_q, dtype=np.int64))
+            peer_hit_list.append(np.zeros(n_q, dtype=bool))
 
             # Module 4 Mixture Weights & True-vs-Top1-Wrong Inductive Logit Anatomy:
             cm_kw = dict(s_kw)
             cm_kw.pop("return_embedding", None)
-            all_modes, log_w, _, q_ind_sig, q_ind_rec = dec.compose_modes(
-                subject, relation, history, return_rec_query=True, **cm_kw
+            if sp_poles is not None and sm is None:
+                # Materialize dense view for `compose_modes` diagnostics:
+                p_rows_sp, sm_act_sp, ev_act_sp, pr_act_sp = sp_poles[:4]
+                p_len_cur = int(subject.size(0))
+                if p_rows_sp.numel() > 0:
+                    deg_sp = torch.zeros(p_len_cur, dtype=torch.long, device=subject.device).index_add(
+                        0, p_rows_sp, torch.ones_like(p_rows_sp)
+                    )
+                    w_cap_sp = max(int(dec.num_same_modes), int(deg_sp.amax().item()))
+                    loc_rk = torch.arange(len(p_rows_sp), device=subject.device) - (deg_sp.cumsum(0) - deg_sp)[p_rows_sp]
+                    f_idx = p_rows_sp * w_cap_sp + loc_rk
+                    sm_d = subject.new_zeros(p_len_cur * w_cap_sp, d).index_copy(0, f_idx, sm_act_sp).view(p_len_cur, w_cap_sp, d)
+                    ev_d = subject.new_zeros(p_len_cur * w_cap_sp, d).index_copy(0, f_idx, ev_act_sp).view(p_len_cur, w_cap_sp, d)
+                    pr_d = subject.new_full((p_len_cur * w_cap_sp,), -torch.inf).index_copy(0, f_idx, pr_act_sp).view(p_len_cur, w_cap_sp)
+                else:
+                    w_cap_sp = int(dec.num_same_modes)
+                    sm_d = subject.new_zeros(p_len_cur, w_cap_sp, d)
+                    ev_d = subject.new_zeros(p_len_cur, w_cap_sp, d)
+                    pr_d = subject.new_full((p_len_cur, w_cap_sp), -torch.inf)
+                cm_kw["same_modes"] = sm_d
+                cm_kw["pole_evidence"] = ev_d
+                cm_kw["same_log_priors"] = pr_d
+                sm = sm_d
+            all_modes, log_w, _, q_ind_sig = dec.compose_modes(
+                subject, relation, history, return_sig_query=True, **cm_kw
             )
             n_same_m = int(sm.size(1)) if (sm is not None and getattr(dec, "use_multi_pole_vmf", True)) else (1 if same_v is not None else 0)
             w_prob = log_w.to(torch.float64).exp()
@@ -322,18 +353,8 @@ def audit_core_representations(
                 ind_w = w_prob
 
             p_base_pair = ind_w[:, 0] if ind_w.size(1) >= 1 else p_same_pair.new_zeros(w_prob.size(0))
-            off_c = 1
-            n_cm = int(cm.size(1)) if (cm is not None and getattr(dec, "use_cross_modes", False) and getattr(dec, "use_multi_pole_vmf", True)) else 0
-            n_pm = int(pm.size(1)) if (pm is not None and getattr(dec, "use_cross_modes", False) and getattr(dec, "use_multi_pole_vmf", True)) else 0
-            if n_cm > 0 and ind_w.size(1) >= off_c + n_cm:
-                p_cross_pair = ind_w[:, off_c : off_c + n_cm].sum(dim=1)
-                off_c = off_c + n_cm
-            else:
-                p_cross_pair = p_same_pair.new_zeros(w_prob.size(0))
-            if n_pm > 0 and ind_w.size(1) >= off_c + n_pm:
-                p_peer_pair = ind_w[:, off_c : off_c + n_pm].sum(dim=1)
-            else:
-                p_peer_pair = p_same_pair.new_zeros(w_prob.size(0))
+            p_cross_pair = p_same_pair.new_zeros(w_prob.size(0))
+            p_peer_pair = p_same_pair.new_zeros(w_prob.size(0))
 
             pi_same_list.append(p_same_pair[q_to_pair].cpu().numpy())
             pi_base_list.append(p_base_pair[q_to_pair].cpu().numpy())
@@ -342,8 +363,7 @@ def audit_core_representations(
 
             # Find top-1 wrong rival `o_rival != o_true` (excluding filtered true answers!) in vectorized pair chunks:
             q_ind_base0 = all_modes[:, n_same_m]  # [P, d]
-            phi_tbl = s_kw.get("role_signatures")
-            psi_tbl = s_kw.get("target_receptivity")
+            phi_tbl = phi_cur
 
             rival_ids = torch.empty(n_q, dtype=torch.long, device=pair_scores.device)
             blk_q = 2048
@@ -377,11 +397,7 @@ def audit_core_representations(
             else:
                 g_phi = np.zeros(n_q, dtype=np.float64)
 
-            if psi_tbl is not None:
-                q_rec_exp = q_ind_rec[q_to_pair]
-                g_psi = ((q_rec_exp * (psi_tbl[targets] - psi_tbl[rival_ids])).sum(dim=-1) * inv_sd).detach().cpu().numpy()
-            else:
-                g_psi = np.zeros(n_q, dtype=np.float64)
+            g_psi = np.zeros(n_q, dtype=np.float64)
 
             gap_ent_list.append(g_ent)
             gap_phi_list.append(g_phi)
@@ -498,8 +514,11 @@ def audit_core_representations(
     num_rels = int(mdl.num_rels)
     raw_rels = int(mdl.raw_num_rels)
     rel_lambdas = np.zeros(num_rels, dtype=np.float64)
-    if comp is not None and hasattr(comp, "out_decay_rate") and last_r_dyn is not None:
-        lam_t = F.softplus(comp.out_decay_rate(comp.event_relation(last_r_dyn))).squeeze(-1)
+    if comp is not None and last_r_dyn is not None:
+        ratk_sl = None
+        if ratk is not None and hasattr(ratk, "retention_rates") and last_r_base is not None:
+            _, ratk_sl = ratk.retention_rates(last_r_base)
+        lam_t = comp.compute_rel_lambda(last_r_dyn, ratk_slow=ratk_sl).squeeze(-1)
         rel_lambdas = lam_t.detach().cpu().numpy()
 
     mean_motion_r = np.mean(np.stack(ratk_motion_acc, axis=0), axis=0) if ratk_motion_acc else np.zeros(num_rels)

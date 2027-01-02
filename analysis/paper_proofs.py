@@ -319,20 +319,18 @@ def evaluate_trained_checkpoint_proofs(
             saved_args = cap["args"]
             saved_kw = dict(cap["kwargs"])
             d_kw = dict(saved_kw)
+            enc_cur = d_kw.get("encoding")
+            if enc_cur is not None:
+                from dataclasses import replace as _dc_replace
+                d_kw["encoding"] = _dc_replace(enc_cur, same_modes=None, sparse_poles=None)
             d_kw["same_modes"] = None
-            d_kw["cross_modes"] = None
-            d_kw["peer_modes"] = None
-            d_kw.pop("peer_ent_modes", None)
-            d_kw.pop("peer_ent_mass", None)
+            d_kw["sparse_poles"] = None
             prev_mp_flag = getattr(dec, "use_multi_pole_vmf", True)
-            prev_cm_flag = getattr(dec, "use_cross_modes", False)
             try:
                 dec.use_multi_pole_vmf = False
-                dec.use_cross_modes = False
                 pair_scores_centroid = dec(*saved_args, **d_kw)
             finally:
                 dec.use_multi_pole_vmf = prev_mp_flag
-                dec.use_cross_modes = prev_cm_flag
             cap["args"] = saved_args
             cap["kwargs"] = saved_kw
 
@@ -372,16 +370,30 @@ def evaluate_trained_checkpoint_proofs(
             subj_seen_list.append(seen_arr)
             local_occ_list.append(loc_arr)
 
-            # Active pole counts k_q (Same) and k_q^cross (Cross) + exact geometric invariants (for prose):
+            # Active pole counts k_q + exact geometric invariants (for prose):
             ent_table_cur = saved_args[3]
             last_e_tbl = ent_table_cur
-            if cap["kwargs"].get("role_signatures") is not None:
-                last_phi_tbl = cap["kwargs"]["role_signatures"]
+            phi_cur_p = enc_cur.role_signatures if enc_cur is not None else cap["kwargs"].get("role_signatures")
+            if phi_cur_p is not None:
+                last_phi_tbl = phi_cur_p
             if gh:
                 last_snap = gh[-1]
 
-            sm = cap["kwargs"].get("same_modes")
-            if sm is not None:
+            sp_cur = enc_cur.sparse_poles if enc_cur is not None else cap["kwargs"].get("sparse_poles")
+            sm = enc_cur.same_modes if enc_cur is not None else cap["kwargs"].get("same_modes")
+            if sp_cur is not None:
+                sp_r, sm_act_p = sp_cur[:2]
+                p_len_p = int(saved_args[0].size(0))
+                pair_kq = torch.zeros(p_len_p, dtype=torch.long, device=saved_args[0].device)
+                if sp_r.numel() > 0:
+                    pair_kq = pair_kq.index_add(0, sp_r, torch.ones_like(sp_r))
+                kq_s_np = pair_kq[q_to_pair].detach().cpu().numpy()
+                if sm_act_p.numel() > 0 and len(pole_zero_deg_list) < 8:
+                    u_p = F.normalize(sm_act_p[:128].double(), dim=-1)
+                    u_e = F.normalize(ent_table_cur.double(), dim=-1)
+                    m_cos = (u_p @ u_e.T).max(dim=-1).values.clamp(-1.0, 1.0)
+                    pole_zero_deg_list.append(np.degrees(np.arccos(m_cos.cpu().numpy())))
+            elif sm is not None:
                 inv_sd = 1.0 / math.sqrt(float(sm.size(-1)))
                 act_sm = (sm.norm(dim=-1) * inv_sd) > 1e-4
                 pair_kq = act_sm.sum(dim=1)
@@ -394,27 +406,7 @@ def evaluate_trained_checkpoint_proofs(
             else:
                 kq_s_np = np.zeros(len(q_cpu), dtype=np.int64)
             kq_same_list.append(kq_s_np)
-
-            same_v = cap["kwargs"].get("same")
-            cross_v = cap["kwargs"].get("cross")
-            if same_v is not None and cross_v is not None and len(ortho_90_deg_list) < 8:
-                has_sv = same_v.norm(dim=-1) > 1e-5
-                if has_sv.any():
-                    s_b = same_v[has_sv].double()
-                    c_b = cross_v[has_sv].double()
-                    c_perp = c_b - ((c_b * s_b).sum(dim=-1, keepdim=True) / (s_b * s_b).sum(dim=-1, keepdim=True).clamp_min(1e-12)) * s_b
-                    valid_o = c_perp.norm(dim=-1) > 1e-7
-                    if valid_o.any():
-                        cos_o = ((c_perp[valid_o] * s_b[valid_o]).sum(dim=-1) / (c_perp[valid_o].norm(dim=-1) * s_b[valid_o].norm(dim=-1))).clamp(-1.0, 1.0)
-                        ortho_90_deg_list.append(np.degrees(np.arccos(cos_o.cpu().numpy())))
-
-            cm = cap["kwargs"].get("cross_modes")
-            if cm is not None:
-                inv_sd = 1.0 / math.sqrt(float(cm.size(-1)))
-                pair_kqc = ((cm.norm(dim=-1) * inv_sd) > 1e-4).sum(dim=1)
-                kq_c_np = pair_kqc[q_to_pair].detach().cpu().numpy()
-            else:
-                kq_c_np = np.zeros(len(q_cpu), dtype=np.int64)
+            kq_c_np = np.zeros(len(q_cpu), dtype=np.int64)
             kq_cross_list.append(kq_c_np)
 
             # Calibration, Brier & Entropy (chunked over pairs to keep O(1) memory):
