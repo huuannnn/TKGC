@@ -1626,33 +1626,32 @@ class EmbeddingTests(unittest.TestCase):
                 embedding_dim=8, rank_factor=4, num_same_modes=6, dropout=0.0
             ).double().eval()
 
-            # 1) Direction B: Closed-form Differentiable `1.5-entmax` survival routing:
+            # 1) Phương án 1: Smooth `softmax` + Rényi-2 self-weighted survival routing (`LSE(2*xi) - LSE(xi)`):
             #    - Multiplicity-invariant on uniform noise (`[c]` vs `[c, c, c, c]` yield identical `ind_lw`!)
-            #    - Exact `alpha_j == 0` pruning on tail noise (`[2.0, -2.0, -2.0, -2.0]` assigns exact `alpha = [1, 0, 0, 0]`,
-            #      keeping `keep_idx.numel() == 1` instead of 4 AND `100%` un-diluted weight on the `2.0` Same/Cross pole!)
-            #    - Smooth C^1 gradients on active multi-pole support (`[3.0, 2.6, -1.0]` keeps 2 active poles with exact gradients!)
+            #    - Immune to negative tail-drag (`[2.0, -3.0, -3.0, -3.0]` keeps `ind_lw` close to `2.0` instead of averaging down!)
+            #    - Keeps 100% of candidate poles alive (`exp(log_alpha) > 0` and non-zero gradient on EVERY pole in `U_q`!)
             l_base = torch.tensor([[1.5], [1.5], [1.5], [1.5]], dtype=torch.double, requires_grad=True)
             pole_e = torch.tensor(
-                [2.0, 2.0, 2.0, 2.0, 2.0, 2.0, -2.0, -2.0, -2.0, 3.0, 2.6, -1.0],
+                [2.0, 2.0, 2.0, 2.0, 2.0, 2.0, -3.0, -3.0, -3.0, 3.0, 2.6, -1.0],
                 dtype=torch.double, requires_grad=True,
             )
             pole_rows = torch.tensor([0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3], dtype=torch.long)
-            ind_lw, pole_lw, keep_idx = dec._route_active_poles(pole_e, pole_rows, l_base)
+            ind_lw, pole_lw, log_alpha = dec._route_active_poles(pole_e, pole_rows, l_base)
             # Row 0 (1 pole = 2.0) and Row 1 (4 poles = 2.0) have identical `ind_lw` (`0` `+log M` inflation!):
             torch.testing.assert_close(ind_lw[0], ind_lw[1], atol=1e-12, rtol=1e-12)
-            # Row 2 (`[2.0, -2.0, -2.0, -2.0]`) prunes all 3 negative tail poles (`alpha == 0`) so `ind_lw[2] == ind_lw[0]`!
-            torch.testing.assert_close(ind_lw[2], ind_lw[0], atol=1e-12, rtol=1e-12)
-            self.assertEqual(keep_idx.tolist(), [0, 1, 2, 3, 4, 5, 9, 10])
-            g_pe, = torch.autograd.grad((ind_lw.sum() + pole_lw[-1]), (pole_e,))
+            # Row 2 (`[2.0, -3.0, -3.0, -3.0]`) resists negative tail drag (`l_pool > 1.97`, `pi_H > 0.61` vs `1.5` base):
+            self.assertLess((ind_lw[2] - ind_lw[0]).abs().item(), 0.02)
+            # Every query group sums `alpha` to 1.0 and keeps strictly positive weights & non-zero gradients on all poles:
+            alpha_sum = torch.zeros(4, dtype=torch.double).index_add(0, pole_rows, log_alpha.exp())
+            torch.testing.assert_close(alpha_sum, torch.ones(4, dtype=torch.double), atol=1e-12, rtol=1e-12)
+            self.assertTrue((log_alpha.exp() > 0.0).all().item())
+            g_pe, = torch.autograd.grad((ind_lw.sum() + (pole_lw * torch.linspace(0.1, 1.2, 12, dtype=torch.double)).sum()), (pole_e,))
             self.assertTrue(torch.isfinite(g_pe).all().item())
-            # Active poles `[3.0, 2.6]` on Row 3 receive smooth non-zero gradients, while pruned `-1.0` has exact 0:
-            self.assertGreater(g_pe[9].abs().item(), 1e-3)
-            self.assertGreater(g_pe[10].abs().item(), 1e-3)
-            self.assertEqual(g_pe[11].item(), 0.0)
+            self.assertTrue((g_pe.abs() > 0.0).all().item())
 
-            # 2) Same-free `ind_history` (`Cross + Peer`): `q_ind_ent` is completely invariant to direct `Same`
-            #    perturbations in `history` when `ind_history` is supplied, without forced hard projection destroying
-            #    co-hemisphere target clusters on `cross_relation`!
+            # 2) Same-free `ind_history` (`Cross + Peer`) + Phương án 2 (`U_o` entity-shared vMF pole factorization):
+            #    Verify dense `same_modes`, 4-tuple `sparse_poles`, and 6-tuple `U_o`-shared `sparse_poles` match
+            #    BOTH in forward log-probabilities AND parameter/input gradients to `1e-12` in FP64!
             ent = self.ns["spherical_project"](torch.randn(16, 8, dtype=torch.double))
             rel = self.ns["spherical_project"](torch.randn(4, 8, dtype=torch.double))
             sub = ent[[0, 1]]
@@ -1668,26 +1667,53 @@ class EmbeddingTests(unittest.TestCase):
             q_ie_a, _ = dec._inductive_ent_query(ind_base_a, sub, q_rel, ind_h, temp, ctx_a, same=same_v)
             q_ie_b, _ = dec._inductive_ent_query(ind_base_b, sub, q_rel, ind_h, temp, ctx_a, same=same_v)
             torch.testing.assert_close(q_ie_a, q_ie_b, atol=1e-12, rtol=1e-12)
-            # And dense `compose_modes` matches sparse `forward` to machine precision under `ind_history`:
-            sp_rows = torch.tensor([0, 0, 1], dtype=torch.long)
-            sp_sm = ent[[4, 8, 5]]
-            sp_ev = torch.randn(3, 8, dtype=torch.double)
-            sp_pr = torch.tensor([0.7, -0.3, 1.1], dtype=torch.double)
-            sc_sp = dec(
-                sub, q_rel, hist_b, ent, temporal=temp, ind_history=ind_h, same=same_v,
-                sparse_poles=(sp_rows, sp_sm, sp_ev, sp_pr),
+
+            # Include shared entity `4` across both query rows (`[4, 8]` on row 0 and `[4, 5]` on row 1 -> `U_o = 3 < N_s = 4`):
+            sp_rows = torch.tensor([0, 0, 1, 1], dtype=torch.long)
+            uo_ids = torch.tensor([4, 8, 4, 5], dtype=torch.long)
+            u_oids, pole_u_inv = torch.unique(uo_ids, return_inverse=True)
+            sp_ev = torch.randn(4, 8, dtype=torch.double)
+            sp_pr = torch.tensor([0.7, -0.3, 0.2, 1.1], dtype=torch.double)
+
+            ent_g1 = ent.clone().requires_grad_(True)
+            ev_g1 = sp_ev.clone().requires_grad_(True)
+            sc_sp6 = dec(
+                ent_g1[[0, 1]], q_rel, hist_b, ent_g1, temporal=temp, ind_history=ind_h, same=ent_g1[[4, 5]],
+                sparse_poles=(sp_rows, ent_g1[uo_ids], ev_g1, sp_pr, ent_g1[u_oids], pole_u_inv),
             )
+            ent_g2 = ent.clone().requires_grad_(True)
+            ev_g2 = sp_ev.clone().requires_grad_(True)
+            sc_sp4 = dec(
+                ent_g2[[0, 1]], q_rel, hist_b, ent_g2, temporal=temp, ind_history=ind_h, same=ent_g2[[4, 5]],
+                sparse_poles=(sp_rows, ent_g2[uo_ids], ev_g2, sp_pr),
+            )
+            ent_g3 = ent.clone().requires_grad_(True)
+            ev_g3 = sp_ev.clone().requires_grad_(True)
             sm_dn = torch.zeros(2, 6, 8, dtype=torch.double)
-            ev_dn = torch.zeros(2, 6, 8, dtype=torch.double)
+            sm_dn_row0 = torch.cat((ent_g3[4:5], ent_g3[8:9], sm_dn[0, 2:]), dim=0)
+            sm_dn_row1 = torch.cat((ent_g3[4:5], ent_g3[5:6], sm_dn[1, 2:]), dim=0)
+            sm_dn_g = torch.stack((sm_dn_row0, sm_dn_row1), dim=0)
+            ev_dn_g = torch.stack((
+                torch.cat((ev_g3[:2], torch.zeros(4, 8, dtype=torch.double)), dim=0),
+                torch.cat((ev_g3[2:], torch.zeros(4, 8, dtype=torch.double)), dim=0),
+            ), dim=0)
             pr_dn = torch.full((2, 6), -torch.inf, dtype=torch.double)
-            sm_dn[0, 0], sm_dn[0, 1], sm_dn[1, 0] = ent[4], ent[8], ent[5]
-            ev_dn[0, 0], ev_dn[0, 1], ev_dn[1, 0] = sp_ev[0], sp_ev[1], sp_ev[2]
-            pr_dn[0, 0], pr_dn[0, 1], pr_dn[1, 0] = sp_pr[0], sp_pr[1], sp_pr[2]
+            pr_dn[0, 0], pr_dn[0, 1], pr_dn[1, 0], pr_dn[1, 1] = sp_pr[0], sp_pr[1], sp_pr[2], sp_pr[3]
             sc_dn = dec(
-                sub, q_rel, hist_b, ent, temporal=temp, ind_history=ind_h, same=same_v,
-                same_modes=sm_dn, pole_evidence=ev_dn, same_log_priors=pr_dn,
+                ent_g3[[0, 1]], q_rel, hist_b, ent_g3, temporal=temp, ind_history=ind_h, same=ent_g3[[4, 5]],
+                same_modes=sm_dn_g, pole_evidence=ev_dn_g, same_log_priors=pr_dn,
             )
-            torch.testing.assert_close(sc_sp, sc_dn, atol=1e-12, rtol=1e-12)
+            torch.testing.assert_close(sc_sp6, sc_sp4, atol=1e-12, rtol=1e-12)
+            torch.testing.assert_close(sc_sp6, sc_dn, atol=1e-12, rtol=1e-12)
+
+            probe_go = torch.randn_like(sc_dn)
+            p_check = (dec.same_query_scale.weight, dec.pole_ctx_energy.weight, dec.same_value_scale, dec.uni_pole_ev_scale)
+            g6 = torch.autograd.grad((sc_sp6 * probe_go).sum(), (ent_g1, ev_g1, *p_check))
+            g4 = torch.autograd.grad((sc_sp4 * probe_go).sum(), (ent_g2, ev_g2, *p_check))
+            gd = torch.autograd.grad((sc_dn * probe_go).sum(), (ent_g3, ev_g3, *p_check))
+            for a, b, c in zip(g6, g4, gd, strict=True):
+                torch.testing.assert_close(a, b, atol=1e-11, rtol=1e-11)
+                torch.testing.assert_close(a, c, atol=1e-11, rtol=1e-11)
 
             # 3) Principle B: Query-row tiled `eval_query_tiled_mixture` matches column-sliced `mixture_tiles`
             #    across multi-cut boundaries AND unsorted pole rows to machine precision!

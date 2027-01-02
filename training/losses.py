@@ -555,18 +555,91 @@ def eval_query_tiled_mixture(
     n_rows: int,
     pole_block: int,
     dtype: torch.dtype,
+    pole_u_inv: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Zero-sync bounded-VRAM vMF log-mixture evaluation over active historical poles.
+    """Zero-sync bounded-VRAM vMF log-mixture evaluation over historical poles.
 
-    Computes `norm_i` and `norm_s` in `pole_block` slices (`<= 64 MiB` peak temporary buffer) and reduces
-    candidate columns via `mixture_tiles` (`0` `.item()` / `.tolist()` host reads, `0` repeated full-width
-    `[Q, |V|]` allocations — keeping Val/Test Peak VRAM `< 0.9 GB` while `1.5-entmax` active pole pruning
-    keeps `len(sq)` compact so `width` covers wide entity tiles in just a few dense GEMMs!).
+    When `pole_u_inv` is provided (`sq` has shape `[U_o, d]` over unique candidate entities `U_o <= |V|`),
+    evaluates `norm_s` once on the `U_o` unique entity poles and aggregates all `N_s = len(pole_u_inv)` query-candidate
+    poles per candidate column tile via an exact FP64-stabilized sparse-dense product `[Q, U_o] @ [U_o, W]`.
     """
     n_ind = int(iq.size(0))
     n_same = int(sq.size(0))
     v_num = int(bank_i.size(1))
     blk = max(1, int(pole_block))
+
+    if pole_u_inv is not None and int(pole_u_inv.numel()) > 0 and n_same > 0:
+        n_poles_tot = n_ind + int(pole_u_inv.numel())
+        if max(n_poles_tot, n_rows) <= blk:
+            raw_i = iq @ bank_i
+            norm_i = torch.logsumexp(raw_i, dim=1, keepdim=True)
+            raw_u = sq @ bank_s
+            norm_s = torch.logsumexp(raw_u, dim=1, keepdim=True)
+            parts = [
+                tile
+                for _, tile in mixture_tiles(
+                    iq, iw, ir, bank_i, norm_i,
+                    sq[pole_u_inv], sw, sr, bank_s, norm_s[pole_u_inv],
+                    n_rows, blk * v_num, dtype, (raw_i, raw_u[pole_u_inv]),
+                )
+            ]
+            out = torch.cat(parts, dim=1) if len(parts) > 1 else parts[0]
+            return out, norm_i, norm_s
+
+        norm_i = (
+            torch.cat([torch.logsumexp(p @ bank_i, dim=1, keepdim=True) for p in iq.split(blk)], dim=0)
+            if n_ind > 0
+            else iq.new_empty((0, 1))
+        )
+        norm_s = torch.cat([torch.logsumexp(p @ bank_s, dim=1, keepdim=True) for p in sq.split(blk)], dim=0)
+        sw64 = sw.to(torch.float64)
+        max_sw = sw64.new_full((n_rows,), -torch.inf).scatter_reduce(
+            0, sr, sw64, reduce="amax", include_self=True
+        )
+        has_p = torch.isfinite(max_sw)
+        safe_max_sw = torch.where(has_p, max_sw, torch.zeros_like(max_sw))
+        w_sc = (sw64 - safe_max_sw[sr]).exp()
+        with torch.sparse.check_sparse_tensor_invariants(False):
+            s_fwd = torch.sparse_coo_tensor(
+                torch.stack((sr, pole_u_inv), dim=0),
+                w_sc,
+                size=(n_rows, n_same),
+                dtype=torch.float64,
+                device=sq.device,
+            ).coalesce()
+
+        single_ind_row = (n_ind == n_rows) and (int(ir.numel()) == n_rows)
+        tile_w = min(2048, max(256, (blk * v_num) // max(n_rows + n_same, 1)))
+        parts = []
+        for st in range(0, v_num, tile_w):
+            ed = min(st + tile_w, v_num)
+            w_cur = ed - st
+            if single_ind_row:
+                li_t64 = (iq @ bank_i[:, st:ed] + (iw[:, None] - norm_i)).to(torch.float64)
+            elif n_ind > 0:
+                li_raw64 = (iq @ bank_i[:, st:ed] + (iw[:, None] - norm_i)).to(torch.float64)
+                pk_i = li_raw64.new_full((n_rows, w_cur), -torch.inf).scatter_reduce(
+                    0, ir[:, None].expand_as(li_raw64), li_raw64, reduce="amax", include_self=True
+                )
+                ms_i = pk_i.new_zeros(pk_i.shape).index_add(0, ir, (li_raw64 - pk_i[ir]).exp())
+                li_t64 = pk_i + ms_i.log()
+            else:
+                li_t64 = sw64.new_full((n_rows, w_cur), -torch.inf)
+
+            ru_t64 = (sq @ bank_s[:, st:ed] - norm_s).to(torch.float64)
+            c_v64 = ru_t64.amax(dim=0, keepdim=True)
+            eu_t64 = (ru_t64 - c_v64).exp()
+            h_t64 = torch.sparse.mm(s_fwd, eu_t64)
+            pos_h = h_t64 > 0.0
+            safe_h = torch.where(pos_h, h_t64, torch.ones_like(h_t64))
+            log_h64 = torch.where(
+                pos_h,
+                safe_max_sw.unsqueeze(1) + c_v64 + safe_h.log(),
+                torch.full_like(h_t64, -torch.inf),
+            )
+            parts.append(torch.logaddexp(li_t64, log_h64).to(dtype))
+        out = torch.cat(parts, dim=1) if len(parts) > 1 else parts[0]
+        return out, norm_i, norm_s
 
     raw = None
     if max(n_ind + n_same, n_rows) <= blk:
@@ -630,6 +703,7 @@ class _SparseTargetMultiPoleNLLFn(torch.autograd.Function):
         comb_t: torch.Tensor,
         ent_t: torch.Tensor,
         blk_poles: int,
+        pole_u_inv: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Bounded-memory fallback returning `(lse_masked_fb64, lse_all_fb64)` of shape `[n_fb]` without `[n_fb, |V|]` saves."""
         n_fb = int(fb_pids.numel())
@@ -649,10 +723,20 @@ class _SparseTargetMultiPoleNLLFn(torch.autograd.Function):
         if has_aux:
             qf = torch.cat((qf, query_aux[fb_pids]), dim=-1)
         rows = torch.arange(n_fb, device=fb_pids.device)
+        if pole_u_inv is not None and ks_all.numel() > 0:
+            u_ks = pole_u_inv[ks_all]
+            sq_fb = same_q[u_ks]
+            lse_s_fb = lse_s[u_ks]
+        elif pole_u_inv is not None:
+            sq_fb = same_q[:0]
+            lse_s_fb = lse_s[:0]
+        else:
+            sq_fb = same_q[ks_all]
+            lse_s_fb = lse_s[ks_all]
         lse_fb64 = lse_all_fb64 = qf.new_full((n_fb,), -torch.inf, dtype=torch.float64)
         for start, logp in mixture_tiles(
             qf, ind_lw[fb_pids], rows, comb_t, lse_i[fb_pids],
-            same_q[ks_all], same_lw[ks_all], ms_all, ent_t, lse_s[ks_all],
+            sq_fb, same_lw[ks_all], ms_all, ent_t, lse_s_fb,
             n_fb, min(4_194_304, blk_poles * v_num), torch.float64,
         ):
             width = logp.size(1)
@@ -685,15 +769,19 @@ class _SparseTargetMultiPoleNLLFn(torch.autograd.Function):
         m_po_mp: torch.Tensor,
         p_po_starts: torch.Tensor,
         p_po_deg: torch.Tensor,
+        pole_u_inv: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         n_q = int(q_to_po.numel())
         q_n = int(ind_q.size(0))
-        n_s = int(same_q.size(0))
+        has_u_inv = pole_u_inv is not None
+        n_u_sq = int(same_q.size(0))
+        n_s = int(pole_u_inv.numel()) if has_u_inv else n_u_sq
         v_num = int(ent_scaled.size(0))
         has_aux = (query_aux is not None) and (cand_aux is not None)
         if n_q == 0 or q_n == 0:
             ctx.empty = True
             ctx.has_aux = has_aux
+            ctx.has_u_inv = has_u_inv
             ctx.shapes = (
                 ind_q.shape,
                 ind_lw.shape,
@@ -719,10 +807,10 @@ class _SparseTargetMultiPoleNLLFn(torch.autograd.Function):
         lse_i = torch.cat(lse_i_parts, dim=0) if len(lse_i_parts) > 1 else lse_i_parts[0]
 
         ent_t = ent_scaled.T.contiguous()
-        if n_s > 0:
+        if n_u_sq > 0:
             lse_s_parts = []
-            for st in range(0, n_s, blk):
-                ed = min(st + blk, n_s)
+            for st in range(0, n_u_sq, blk):
+                ed = min(st + blk, n_u_sq)
                 lse_s_parts.append(torch.logsumexp(same_q[st:ed] @ ent_t, dim=-1, keepdim=True))
             lse_s = torch.cat(lse_s_parts, dim=0) if len(lse_s_parts) > 1 else lse_s_parts[0]
         else:
@@ -737,7 +825,7 @@ class _SparseTargetMultiPoleNLLFn(torch.autograd.Function):
             - lse_i[u_p, 0].to(torch.float64)
         )
 
-        if n_s > 0:
+        if n_s > 0 and n_u_sq > 0:
             if int(u_p.numel()) == q_n:
                 m_idx = torch.arange(n_s, device=same_rows.device, dtype=torch.long)
                 po_hit = same_rows
@@ -753,11 +841,12 @@ class _SparseTargetMultiPoleNLLFn(torch.autograd.Function):
 
             if m_idx.numel() > 0:
                 o_for_m = u_o[po_hit]
-                s_dot = (same_q[m_idx] * ent_scaled[o_for_m]).sum(dim=-1)
+                sq_idx = pole_u_inv[m_idx] if has_u_inv else m_idx
+                s_dot = (same_q[sq_idx] * ent_scaled[o_for_m]).sum(dim=-1)
                 t_pole64 = (
                     same_lw[m_idx].to(torch.float64)
                     + s_dot.to(torch.float64)
-                    - lse_s[m_idx, 0].to(torch.float64)
+                    - lse_s[sq_idx, 0].to(torch.float64)
                 )
                 max_po64 = t_base64.scatter_reduce(0, po_hit, t_pole64, reduce="amax", include_self=True)
                 sum_po64 = (t_base64 - max_po64).exp().index_add(
@@ -814,6 +903,7 @@ class _SparseTargetMultiPoleNLLFn(torch.autograd.Function):
                     comb_t,
                     ent_t,
                     blk,
+                    pole_u_inv,
                 )
                 lse_neg64 = lse_neg64.index_copy(0, fb_loc, lse_fb64)
 
@@ -831,12 +921,15 @@ class _SparseTargetMultiPoleNLLFn(torch.autograd.Function):
         per_query = nll_po64[q_to_po].to(ent_scaled.dtype)
 
         empty = ent_scaled.new_empty(0)
+        empty_i = u_p.new_empty(0)
         ctx.empty = False
         ctx.has_aux = has_aux
+        ctx.has_u_inv = has_u_inv
         ctx.blk = blk
         ctx.save_for_backward(
             ind_q, ind_lw, lse_i,
             same_q, same_lw, same_rows, lse_s,
+            pole_u_inv if has_u_inv else empty_i,
             query_aux if has_aux else empty,
             cand_aux if has_aux else empty,
             ent_scaled,
@@ -860,21 +953,24 @@ class _SparseTargetMultiPoleNLLFn(torch.autograd.Function):
                 torch.zeros(s_qa, dtype=dt, device=dev) if ctx.has_aux else None,
                 torch.zeros(s_ca, dtype=dt, device=dev) if ctx.has_aux else None,
                 torch.zeros(s_ent, dtype=dt, device=dev),
-                None, None, None, None, None, None, None, None, None,
+                None, None, None, None, None, None, None, None, None, None,
             )
 
         (
             ind_q, ind_lw, lse_i,
             same_q, same_lw, same_rows, lse_s,
+            pole_u_inv,
             query_aux, cand_aux, ent_scaled,
             u_p, u_o, q_to_po, is_multi_po, multi_pids, m_po_idx, m_po_mp,
             m_idx, po_hit, t_base64, t_pole64, log_p_po64,
             lse_neg64, lse_denom_mpo64, multi_finite, fb_loc, lse_all_fb64,
         ) = ctx.saved_tensors
         has_aux = ctx.has_aux
+        has_u_inv = ctx.has_u_inv
         blk = ctx.blk
         q_n = int(ind_q.size(0))
-        n_s = int(same_q.size(0))
+        n_u_sq = int(same_q.size(0))
+        n_s = int(pole_u_inv.numel()) if has_u_inv else n_u_sq
         d = int(ent_scaled.size(1))
         n_po = int(u_p.numel())
         n_mp = int(multi_pids.numel())
@@ -947,7 +1043,7 @@ class _SparseTargetMultiPoleNLLFn(torch.autograd.Function):
         else:
             grad_same_lw = same_lw.new_zeros(same_lw.shape)
         w_pole_ma = w_pole_ma64.to(dt)
-        W_pole = W_pole64.to(dt)
+        W_u = W_pole64.new_zeros(n_u_sq).index_add(0, pole_u_inv, W_pole64).to(dt) if (has_u_inv and n_u_sq > 0) else W_pole64.to(dt)
 
         ent_uo = ent_scaled[u_o]
         wb_col = w_base_po.unsqueeze(-1)
@@ -962,11 +1058,12 @@ class _SparseTargetMultiPoleNLLFn(torch.autograd.Function):
             grad_q_aux = None
             grad_cand_aux = None
 
-        if n_s > 0 and m_idx.numel() > 0:
+        if n_s > 0 and n_u_sq > 0 and m_idx.numel() > 0:
             o_for_m = u_o[po_hit]
+            sq_idx = pole_u_inv[m_idx] if has_u_inv else m_idx
             wp_col = w_pole_ma.unsqueeze(-1)
-            grad_same_q = same_q.new_zeros(same_q.shape).index_add(0, m_idx, wp_col * ent_scaled[o_for_m])
-            grad_ent = grad_ent.index_add(0, o_for_m, wp_col * same_q[m_idx])
+            grad_same_q = same_q.new_zeros(same_q.shape).index_add(0, sq_idx, wp_col * ent_scaled[o_for_m])
+            grad_ent = grad_ent.index_add(0, o_for_m, wp_col * same_q[sq_idx])
         else:
             grad_same_q = same_q.new_zeros(same_q.shape)
 
@@ -993,13 +1090,13 @@ class _SparseTargetMultiPoleNLLFn(torch.autograd.Function):
                 grad_ind_q = grad_ind_q + neg_qf
                 grad_ent = grad_ent + grad_comb_neg
 
-        if n_s > 0:
+        if n_u_sq > 0:
             ent_t = ent_scaled.T.contiguous()
             neg_sq_parts = []
-            for st in range(0, n_s, blk):
-                ed = min(st + blk, n_s)
+            for st in range(0, n_u_sq, blk):
+                ed = min(st + blk, n_u_sq)
                 sq_c = same_q[st:ed]
-                wp_c = W_pole[st:ed].unsqueeze(-1)
+                wp_c = W_u[st:ed].unsqueeze(-1)
                 pm_s = ((sq_c @ ent_t) - lse_s[st:ed]).exp()
                 neg_sq_parts.append((-wp_c) * (pm_s @ ent_scaled))
                 grad_ent = grad_ent - (pm_s.T @ (wp_c * sq_c))
@@ -1015,6 +1112,7 @@ class _SparseTargetMultiPoleNLLFn(torch.autograd.Function):
             grad_q_aux,
             grad_cand_aux,
             grad_ent,
+            None,
             None,
             None,
             None,
